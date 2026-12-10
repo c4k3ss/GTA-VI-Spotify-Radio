@@ -49,6 +49,9 @@
 Keep Spotify's **Normalize volume** on (Settings > Playback, level *Normal*): songs then come out as loud as the
 game's. Local files and normalization off play louder.
 
+**Skipping songs:** skip or go back in Spotify or with your keyboard's media keys (Next / Previous Track); the wheel
+follows. There are no in-game buttons on purpose: the d-pad is the turn signals and the phone.
+
 **Your own icon:** any square picture works. With Python and Pillow:
 `python tools/make_icon.py picture.png icon_rgba.bin`, then replace the file in `mods`.
 
