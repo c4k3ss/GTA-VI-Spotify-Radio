@@ -1,0 +1,207 @@
+//! All the artists of the song Spotify is playing, from Spotify's accessibility tree (UI Automation). The media
+//! session (link.rs) only has the first artist. In UIA, Spotify's now-playing bar is a link named after the title
+//! whose value is .../album/<id>, then one link per artist whose value is .../artist/<id>
+//! ("Lil Krazy" -> "Yeat", "Lyfestyle Corporation"). Matched on the URLs, not on labels: works in any UI language, and
+//! an artist with a comma in the name ("Tyler, The Creator") stays one artist. Read on the link thread (MTA) when the
+//! song changes. The first query switches Chromium's accessibility on in Spotify (a little CPU there, none in the game).
+use crate::log;
+use std::time::{Duration, Instant};
+use windows::core::{Interface, BSTR};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::UI::Accessibility::*;
+
+/// UIA calls into a busy or hung Spotify give up after this (the defaults are 2 s / 20 s).
+const TIMEOUT_MS: u32 = 1500;
+
+struct Uia {
+    uia: IUIAutomation,
+    links: IUIAutomationCondition,   // ControlType == Hyperlink
+    cache: IUIAutomationCacheRequest, // Name + Value, fetched with the search
+}
+
+pub struct Artists {
+    uia: Option<Uia>,
+    init_failed: Option<Instant>,
+    bar: Option<IUIAutomationElement>, // the title link's parent last time (Spotify keeps it across songs)
+    last_full: Option<Instant>,
+}
+
+struct Link {
+    name: String,
+    value: String,
+}
+
+impl Artists {
+    pub const fn new() -> Self {
+        Self { uia: None, init_failed: None, bar: None, last_full: None }
+    }
+
+    /// The song's artists, if Spotify shows `title` with `first` (the media session's artist) as its first artist.
+    pub fn read(&mut self, title: &str, first: &str) -> Option<Vec<String>> {
+        if self.uia.is_none() {
+            if self.init_failed.map(|t| t.elapsed() < Duration::from_secs(60)).unwrap_or(false) { return None; }
+            match unsafe { init() } {
+                Ok(u) => self.uia = Some(u),
+                Err(e) => { log(&format!("artists: UI Automation unavailable: {e}")); self.init_failed = Some(Instant::now()); return None; }
+            }
+        }
+        let u = self.uia.as_ref()?;
+        let mut bar_gone = false;
+        if let Some(bar) = &self.bar {
+            match unsafe { bar.FindAllBuildCache(TreeScope_Children, &u.links, &u.cache) } {
+                Ok(arr) => if let Some((_, a)) = find(&collect(&arr), title, first) { return Some(a); },
+                Err(_) => bar_gone = true, // Spotify rebuilt its page
+            }
+        }
+        if bar_gone { self.bar = None; }
+        // a full search costs ~140 ms: at most once a second (usually the bar only lags the media session a moment;
+        // Chromium throttles Spotify's page while the game has the focus)
+        if self.last_full.map(|t| t.elapsed() < Duration::from_secs(1)).unwrap_or(false) { return None; }
+        self.last_full = Some(Instant::now());
+        for hwnd in spotify_windows() {
+            let Ok(root) = (unsafe { u.uia.ElementFromHandle(HWND(hwnd as _)) }) else { continue };
+            let Ok(arr) = (unsafe { root.FindAllBuildCache(TreeScope_Descendants, &u.links, &u.cache) }) else { continue };
+            if let Some((i, a)) = find(&collect(&arr), title, first) {
+                self.bar = unsafe {
+                    u.uia.RawViewWalker().and_then(|w| arr.GetElement(i as i32).and_then(|e| w.GetParentElement(&e)))
+                }.ok();
+                return Some(a);
+            }
+        }
+        None
+    }
+}
+
+unsafe fn init() -> windows::core::Result<Uia> {
+    let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
+    if let Ok(u2) = uia.cast::<IUIAutomation2>() {
+        let _ = u2.SetConnectionTimeout(TIMEOUT_MS);
+        let _ = u2.SetTransactionTimeout(TIMEOUT_MS);
+    }
+    let links = uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_HyperlinkControlTypeId.0))?;
+    let cache = uia.CreateCacheRequest()?;
+    cache.AddProperty(UIA_NamePropertyId)?;
+    cache.AddProperty(UIA_ValueValuePropertyId)?;
+    Ok(Uia { uia, links, cache })
+}
+
+fn collect(arr: &IUIAutomationElementArray) -> Vec<Link> {
+    let n = unsafe { arr.Length() }.unwrap_or(0).max(0);
+    (0..n).map(|i| {
+        let e = unsafe { arr.GetElement(i) }.ok();
+        let name = e.as_ref().and_then(|e| unsafe { e.CachedName() }.ok()).map(|b| b.to_string()).unwrap_or_default();
+        let value = e.as_ref()
+            .and_then(|e| unsafe { e.GetCachedPropertyValue(UIA_ValueValuePropertyId) }.ok())
+            .and_then(|v| BSTR::try_from(&v).ok())
+            .map(|b| b.to_string())
+            .unwrap_or_default();
+        Link { name, value }
+    }).collect()
+}
+
+/// In document order: a title link (.../album/ or .../track/) named `title`, directly followed by artist links.
+/// Returns the title link's index and the artist names.
+fn find(links: &[Link], title: &str, first: &str) -> Option<(usize, Vec<String>)> {
+    let title = title.trim();
+    let first = first.trim();
+    for (i, l) in links.iter().enumerate() {
+        if !(l.value.contains("/album/") || l.value.contains("/track/")) || l.name.trim() != title { continue; }
+        let artists: Vec<String> = links[i + 1..].iter()
+            .take_while(|a| a.value.contains("/artist/"))
+            .map(|a| a.name.trim().to_string())
+            .filter(|a| !a.is_empty())
+            .collect();
+        let Some(a0) = artists.first() else { continue };
+        if first.is_empty() || first == a0 || first.starts_with(a0.as_str()) { return Some((i, artists)); }
+    }
+    None
+}
+
+/// Spotify's top-level, unowned windows with a title (the main one), visible ones first.
+fn spotify_windows() -> Vec<isize> {
+    use windows_sys::Win32::Foundation::{BOOL, HWND as RawHwnd, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    struct Found { pids: Vec<u32>, out: Vec<(bool, isize)> }
+    unsafe extern "system" fn each(h: RawHwnd, lp: LPARAM) -> BOOL {
+        let f = &mut *(lp as *mut Found);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(h, &mut pid);
+        if f.pids.contains(&pid) && GetWindow(h, GW_OWNER).is_null() && GetWindowTextLengthW(h) > 0 {
+            f.out.push((IsWindowVisible(h) != 0, h as isize));
+        }
+        1
+    }
+    let mut f = Found { pids: crate::inject::spotify_pids(), out: Vec::new() };
+    if f.pids.is_empty() { return Vec::new(); }
+    unsafe { EnumWindows(Some(each), &mut f as *mut Found as LPARAM); }
+    f.out.sort_by_key(|&(visible, _)| !visible);
+    f.out.into_iter().map(|(_, h)| h).collect()
+}
+
+/// "A", "A & B", "A, B & C".
+pub fn join(artists: &[String]) -> String {
+    match artists {
+        [] => String::new(),
+        [a] => a.clone(),
+        [rest @ .., last] => format!("{} & {last}", rest.join(", ")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn l(name: &str, value: &str) -> Link { Link { name: name.into(), value: value.into() } }
+    const AL: &str = "https://xpui.app.spotify.com/album/2AyMtdDF0mmc6bI4ljSIaN";
+    const AR: &str = "https://xpui.app.spotify.com/artist/3qiHUAX7zY4Qnjx8TNUzVx";
+
+    #[test]
+    fn bar() {
+        let links = [l("Home", "https://xpui.app.spotify.com/"), l("Lil Krazy", AL), l("Yeat", AR), l("Lyfestyle Corporation", AR),
+                     l("Other", AL)];
+        assert_eq!(find(&links, "Lil Krazy", "Yeat"), Some((1, vec!["Yeat".to_string(), "Lyfestyle Corporation".to_string()])));
+        assert_eq!(find(&links, "Lil Krazy", ""), Some((1, vec!["Yeat".to_string(), "Lyfestyle Corporation".to_string()])));
+        assert_eq!(find(&links, "Lil Krazy", "Someone Else"), None);
+        assert_eq!(find(&links, "Other", "Yeat"), None); // no artist links after it
+    }
+
+    #[test]
+    fn same_title_other_song_first() {
+        let links = [l("Song", AL), l("Nobody", AR), l("Song", AL), l("Yeat", AR)];
+        assert_eq!(find(&links, "Song", "Yeat"), Some((2, vec!["Yeat".to_string()])));
+    }
+
+    #[test]
+    fn joins() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(join(&v(&[])), "");
+        assert_eq!(join(&v(&["A"])), "A");
+        assert_eq!(join(&v(&["A", "B"])), "A & B");
+        assert_eq!(join(&v(&["A", "B", "C"])), "A, B & C");
+    }
+}
+
+#[cfg(test)]
+mod live {
+    /// cargo test --lib artists::live -- --ignored --nocapture (Spotify running)
+    #[test]
+    #[ignore]
+    fn spotify_now() {
+        use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager as Manager;
+        unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED); }
+        let mgr = Manager::RequestAsync().unwrap().join().unwrap();
+        let ss = mgr.GetSessions().unwrap();
+        let s = (0..ss.Size().unwrap()).map(|i| ss.GetAt(i).unwrap())
+            .find(|s| s.SourceAppUserModelId().unwrap().to_string().to_lowercase().contains("spotify")).expect("no Spotify session");
+        let p = s.TryGetMediaPropertiesAsync().unwrap().join().unwrap();
+        let (t, a) = (p.Title().unwrap().to_string(), p.Artist().unwrap().to_string());
+        println!("smtc: {t} / {a}");
+        let mut x = super::Artists::new();
+        for n in 0..3 {
+            let t0 = std::time::Instant::now();
+            let r = x.read(&t, &a);
+            println!("read {n}: {:?} in {} ms (bar cached: {})", r, t0.elapsed().as_millis(), x.bar.is_some());
+        }
+    }
+}
