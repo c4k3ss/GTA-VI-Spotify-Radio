@@ -1,8 +1,9 @@
 name: Release
 
-# Push a tag like v0.1.0 and this builds vi_radio.dll, makes icon_rgba.bin from assets/icon.png, and attaches
-# vi_radio.zip (both files), vi_radio.dll on its own (what installed copies update themselves from, see
-# asi/src/update.rs) and SHA256SUMS.txt to a GitHub release of that tag.
+# Push a tag like v0.1.0 and this builds the DLL, makes icon_rgba.bin from assets/icon.png, and attaches to a GitHub
+# release of that tag: vi_radio.zip (vi_radio.asi + icon_rgba.bin), the DLL on its own as vi_radio.asi and as
+# vi_radio.dll (what installed copies of each kind update themselves from, see asi/src/update.rs; copies installed as
+# vi_radio.dll before 0.3 look for that name) and SHA256SUMS.txt.
 
 on:
   push:
@@ -56,9 +57,10 @@ jobs:
           python -m pip install --disable-pip-version-check pillow
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item asi/target/release/vi_radio.dll dist/
+          Copy-Item asi/target/release/vi_radio.dll dist/vi_radio.asi
           python tools/make_icon.py assets/icon.png dist/icon_rgba.bin
-          Compress-Archive -Path dist/vi_radio.dll, dist/icon_rgba.bin -DestinationPath vi_radio.zip
-          $lines = foreach ($f in @("vi_radio.zip", "dist/vi_radio.dll")) {
+          Compress-Archive -Path dist/vi_radio.asi, dist/icon_rgba.bin -DestinationPath vi_radio.zip
+          $lines = foreach ($f in @("vi_radio.zip", "dist/vi_radio.asi", "dist/vi_radio.dll")) {
             "$((Get-FileHash $f -Algorithm SHA256).Hash.ToLower())  $(Split-Path $f -Leaf)"
           }
           $lines | Out-File -Encoding ascii SHA256SUMS.txt
@@ -70,5 +72,6 @@ jobs:
           generate_release_notes: true
           files: |
             vi_radio.zip
+            dist/vi_radio.asi
             dist/vi_radio.dll
             SHA256SUMS.txt

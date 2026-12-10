@@ -21,16 +21,16 @@ use crate::game::*;
 use crate::{hook, log};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-const FN_STREAM_FOR: usize = 0x1775ab0;
+pub(crate) const FN_STREAM_FOR: usize = 0x1775ab0;
 const FN_STATION_FOR: usize = 0x5103010;
-const FN_STATION_STREAM: usize = 0x5103000;
+pub(crate) const FN_STATION_STREAM: usize = 0x5103000;
 // the dance loop, the level function and the anim picker, plus the conditions that decide whether a ped starts dancing
 // ("danceable music?" 0x20c4d0c and 0x4331a6b, type-4 check 0x20c4bdc) and the beat-info readers (0x245db60,
 // 0x433081e, 0x4342ebf, 0x43e2d25). Left out: 0xfbb7cc and 0x430cde7 (type-5 checks; no stream and a stream without
 // type-5 sections take the same path) and 0x43317c4 (song-ID change tracking).
-const SITES: [usize; 10] = [0x1775609, 0x1775912, 0x4330683, 0x20c4bdc, 0x20c4d0c, 0x245db60, 0x433081e, 0x4331a6b, 0x4342ebf, 0x43e2d25];
+pub(crate) const SITES: [usize; 10] = [0x1775609, 0x1775912, 0x4330683, 0x20c4bdc, 0x20c4d0c, 0x245db60, 0x433081e, 0x4331a6b, 0x4342ebf, 0x43e2d25];
 // `call 0x5103000` (station -> current stream) inside the dance precondition 0xfbb810 and the reason function 0x8dc170
-const DIRECT: [usize; 2] = [0xfbbb52, 0x8dc1dd];
+pub(crate) const DIRECT: [usize; 2] = [0xfbbb52, 0x8dc1dd];
 const NSITES: usize = SITES.len() + DIRECT.len();
 pub const BPM: f32 = 120.0;
 // page layout

@@ -26,6 +26,7 @@ pub struct Artists {
     init_failed: Option<Instant>,
     bar: Option<IUIAutomationElement>, // the title link's parent last time (Spotify keeps it across songs)
     last_full: Option<Instant>,
+    last_local: Option<Instant>,
 }
 
 struct Link {
@@ -35,18 +36,25 @@ struct Link {
 
 impl Artists {
     pub const fn new() -> Self {
-        Self { uia: None, init_failed: None, bar: None, last_full: None }
+        Self { uia: None, init_failed: None, bar: None, last_full: None, last_local: None }
     }
+
+    /// UI Automation is up (tried again a minute after a failure).
+    fn ready(&mut self) -> bool {
+        if self.uia.is_some() { return true; }
+        if self.init_failed.map(|t| t.elapsed() < Duration::from_secs(60)).unwrap_or(false) { return false; }
+        match unsafe { init() } {
+            Ok(u) => { self.uia = Some(u); true }
+            Err(e) => { log(&format!("artists: UI Automation unavailable: {e}")); self.init_failed = Some(Instant::now()); false }
+        }
+    }
+
+    /// Spotify's page can be read (false after UI Automation failed to start, until it starts).
+    pub fn available(&self) -> bool { self.uia.is_some() || self.init_failed.is_none() }
 
     /// The song's artists, if Spotify shows `title` with `first` (the media session's artist) as its first artist.
     pub fn read(&mut self, title: &str, first: &str) -> Option<Vec<String>> {
-        if self.uia.is_none() {
-            if self.init_failed.map(|t| t.elapsed() < Duration::from_secs(60)).unwrap_or(false) { return None; }
-            match unsafe { init() } {
-                Ok(u) => self.uia = Some(u),
-                Err(e) => { log(&format!("artists: UI Automation unavailable: {e}")); self.init_failed = Some(Instant::now()); return None; }
-            }
-        }
+        if !self.ready() { return None; }
         let u = self.uia.as_ref()?;
         let mut bar_gone = false;
         if let Some(bar) = &self.bar {
@@ -68,6 +76,38 @@ impl Artists {
                     u.uia.RawViewWalker().and_then(|w| arr.GetElement(i as i32).and_then(|e| w.GetParentElement(&e)))
                 }.ok();
                 return Some(a);
+            }
+        }
+        None
+    }
+
+    /// Spotify plays a local file: its now-playing bar shows the title and artists as text, not links (a local file
+    /// has no album or artist page; seen 2026-12-10). True when a text named `title` sits in a group that has the
+    /// title in its name ("Now playing: <title> by <artists>"; the words around it follow the UI language) and holds
+    /// no links. None: not seen (yet), or asked less than a second ago (a search costs ~140 ms).
+    pub fn local_bar(&mut self, title: &str) -> Option<bool> {
+        if title.trim().is_empty() || !self.ready() { return None; }
+        if self.last_local.map(|t| t.elapsed() < Duration::from_secs(1)).unwrap_or(false) { return None; }
+        self.last_local = Some(Instant::now());
+        let u = self.uia.as_ref()?;
+        unsafe {
+            let named = u.uia.CreatePropertyCondition(UIA_NamePropertyId, &VARIANT::from(BSTR::from(title))).ok()?;
+            let text = u.uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_TextControlTypeId.0)).ok()?;
+            let cond = u.uia.CreateAndCondition(&named, &text).ok()?;
+            let walker = u.uia.RawViewWalker().ok()?;
+            for hwnd in spotify_windows() {
+                let Ok(root) = u.uia.ElementFromHandle(HWND(hwnd as _)) else { continue };
+                let Ok(arr) = root.FindAll(TreeScope_Descendants, &cond) else { continue };
+                for i in 0..arr.Length().unwrap_or(0) {
+                    let Ok(e) = arr.GetElement(i) else { continue };
+                    let Ok(group) = walker.GetParentElement(&e) else { continue };
+                    if group.CurrentControlType().ok() != Some(UIA_GroupControlTypeId) { continue; }
+                    let name = group.CurrentName().map(|b| b.to_string()).unwrap_or_default();
+                    if !name.contains(title.trim()) { continue; }
+                    if group.FindAll(TreeScope_Descendants, &u.links).and_then(|a| a.Length()).map(|n| n == 0).unwrap_or(false) {
+                        return Some(true);
+                    }
+                }
             }
         }
         None
@@ -196,8 +236,10 @@ mod live {
             .find(|s| s.SourceAppUserModelId().unwrap().to_string().to_lowercase().contains("spotify")).expect("no Spotify session");
         let p = s.TryGetMediaPropertiesAsync().unwrap().join().unwrap();
         let (t, a) = (p.Title().unwrap().to_string(), p.Artist().unwrap().to_string());
-        println!("smtc: {t} / {a}");
+        println!("smtc: {t} / {a} (track number {})", p.TrackNumber().unwrap());
         let mut x = super::Artists::new();
+        let t0 = std::time::Instant::now();
+        println!("local_bar: {:?} in {} ms", x.local_bar(&t), t0.elapsed().as_millis());
         for n in 0..3 {
             let t0 = std::time::Instant::now();
             let r = x.read(&t, &a);

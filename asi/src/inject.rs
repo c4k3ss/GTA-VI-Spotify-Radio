@@ -78,6 +78,8 @@ static COMP: AtomicU32 = AtomicU32::new(0x3f80_0000);
 static HOLD_UNTIL: AtomicU64 = AtomicU64::new(0);
 /// Output gain (f32 bits), vi_inject_gain.
 static GAIN: AtomicU32 = AtomicU32::new(0x3f80_0000);
+/// A local file's loudness gain as applied now (dB, f32 bits), ramping to loud::target_db().
+static NORM_DB: AtomicU32 = AtomicU32::new(0);
 /// Headroom of the carrier song last written over (f32 bits, NaN = none yet), for the log.
 static CARRIER_DB: AtomicU32 = AtomicU32::new(0x7fc0_0000);
 static INFLIGHT: AtomicU32 = AtomicU32::new(0);
@@ -143,6 +145,7 @@ pub fn push(data: Option<&[f32]>, frames: usize, now: f64) {
             return;
         }
     }
+    crate::loud::measure(data, frames, comp);
     let mut w = W.load(Ordering::Relaxed);
     for i in 0..frames {
         let at = (w as usize & (NFR - 1)) * 2;
@@ -169,17 +172,27 @@ unsafe fn build(blk: &mut [f32; FRAMES * 3]) {
             if avail >= FRAMES as u32 { ok = true; } else { PRIMED.store(false, Ordering::Relaxed); UNDERRUNS.fetch_add(1, Ordering::Relaxed); }
         }
     }
+    let want = crate::loud::target_db();
     if ok {
+        // a local file's loudness gain (loud.rs): ramped, across the block sample by sample
+        let cur = f(&NORM_DB);
+        let step = crate::loud::RAMP_DB_PER_S * FRAMES as f32 / SR as f32;
+        let next = if want > cur { (cur + step).min(want) } else { (cur - step).max(want) };
+        NORM_DB.store(next.to_bits(), Ordering::Relaxed);
         let g = f(&GAIN);
+        let g0 = g * 10f32.powf(cur / 20.0);
+        let dg = (g * 10f32.powf(next / 20.0) - g0) / FRAMES as f32;
         for k in 0..FRAMES {
+            let gk = g0 + dg * k as f32;
             let at = ((r as usize + k) & (NFR - 1)) * 2;
-            let (l, rr) = (f32::from_bits(RING[at].load(Ordering::Relaxed)) * g, f32::from_bits(RING[at + 1].load(Ordering::Relaxed)) * g);
+            let (l, rr) = (f32::from_bits(RING[at].load(Ordering::Relaxed)) * gk, f32::from_bits(RING[at + 1].load(Ordering::Relaxed)) * gk);
             blk[k] = l; blk[FRAMES + k] = rr; blk[2 * FRAMES + k] = (l + rr) * 0.5;
         }
         r = r.wrapping_add(FRAMES as u32);
         BLOCKS.fetch_add(1, Ordering::Relaxed);
     } else {
         blk.fill(0.0);
+        NORM_DB.store(want.to_bits(), Ordering::Relaxed); // nothing playing: no ramp to hear
     }
     R.store(r, Ordering::Relaxed);
     let q = w.wrapping_sub(r).min(NFR as u32);
@@ -312,10 +325,10 @@ pub unsafe extern "system" fn vi_inject_gain(p: *const u64) -> u32 {
 }
 
 pub fn stats() -> String {
-    format!("calls {} hits {} blocks {} underruns {} skips {} lost {} gated {} queued {:.0} ms",
+    format!("calls {} hits {} blocks {} underruns {} skips {} lost {} gated {} queued {:.0} ms local-file gain {:+.1} dB",
         CALLS.load(Ordering::Relaxed), HITS.load(Ordering::Relaxed), BLOCKS.load(Ordering::Relaxed), UNDERRUNS.load(Ordering::Relaxed),
         SKIPS.load(Ordering::Relaxed), SPINS_LOST.load(Ordering::Relaxed), GATED.load(Ordering::Relaxed),
-        QUEUED.load(Ordering::Relaxed) as f64 * 1000.0 / SR)
+        QUEUED.load(Ordering::Relaxed) as f64 * 1000.0 / SR, f(&NORM_DB))
 }
 
 // ---- Spotify's own output (runs on the link thread; COM initialized there) ----

@@ -21,7 +21,7 @@ use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION,
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 pub const FN_CREATE_STREAM: usize = 0x245e150;
-const PROLOGUE: [u8; 6] = [0x41, 0x56, 0x56, 0x57, 0x55, 0x53]; // push r14; push rsi; push rdi; push rbp; push rbx
+pub(crate) const PROLOGUE: [u8; 6] = [0x41, 0x56, 0x56, 0x57, 0x55, 0x53]; // push r14; push rsi; push rdi; push rbp; push rbx
 const KEEP_RET: usize = 0;                                       // return address to pass through; 0 = block all
 const MAGIC: u64 = u64::from_le_bytes(*b"VIRSIL01");
 // guard page layout

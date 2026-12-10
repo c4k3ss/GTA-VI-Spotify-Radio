@@ -1,14 +1,15 @@
-//! vi_radio: in-process GTA VI (larp, Xbox build) Spotify radio station: station clone + wheel row + name + music detour
-//! (setup.rs), custom wheel icon (icon.rs), song text (songs.rs), Spotify link (link.rs), in-car dancing (dance.rs),
-//! Spotify's audio through the game (inject.rs).
-//! Loaded by larp at process start from Larp\mods\ (tools/inject.py install), or into a running game by
-//! tools/inject.py load. At start-up it waits (reads only) until the game has everything it patches.
+//! vi_radio: in-process GTA VI (Xbox build 1.0.2.1 on a PC runtime) Spotify radio station: station clone + wheel row +
+//! name + music detour (setup.rs), custom wheel icon or album cover (icon.rs, art.rs), song text (songs.rs), Spotify link
+//! (link.rs), in-car dancing (dance.rs), Spotify's audio through the game (inject.rs).
+//! A plain DLL: vi_radio.asi for any .asi loader (larp's Larp\mods\, VISE's plugins\, ViceASI), vi_radio.dll in
+//! Larp\mods\ as before, or into a running game by tools/inject.py load. It finds the game by its code, not by what the
+//! runtime calls it, and at start-up waits (reads only) until the game has everything it patches.
 #![allow(clippy::missing_safety_doc)]
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, BOOL, ERROR_ALREADY_EXISTS, HANDLE, HMODULE, HINSTANCE, TRUE};
-use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+use windows_sys::Win32::Foundation::{CloseHandle, FreeLibrary, GetLastError, BOOL, ERROR_ALREADY_EXISTS, HANDLE, HMODULE, HINSTANCE, TRUE};
+use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleExW, GetModuleHandleW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS};
 use windows_sys::Win32::System::ProcessStatus::{EnumProcessModules, GetModuleFileNameExW, GetModuleInformation, MODULEINFO};
 use windows_sys::Win32::System::SystemServices::{DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH};
 use windows_sys::Win32::System::Threading::{CreateMutexW, CreateThread, GetCurrentProcess};
@@ -30,13 +31,16 @@ pub mod artists;
 pub mod dance;
 pub mod beat;
 pub mod inject;
+pub mod loud;
+pub mod files;
+pub mod art;
 pub mod update;
 
-/// The game build every address in this DLL is for: the Xbox Series master build 1.0.2.1 as larp maps it
-/// (larp-image-b99f876b74d4a77f.dll), by its PE header. Any other build: the DLL logs it and patches nothing.
+/// The game build every address in this DLL is for: the Xbox Series master build 1.0.2.1 (larp maps it as
+/// larp-image-b99f876b74d4a77f.dll; other runtimes as <runtime>-image-<hash>.dll). Its PE header says this; it is only
+/// logged (a runtime may edit the header). The build is told by its code: signature().
 const GAME_TIMESTAMP: u32 = 0x6af7_83d4;
-const GAME_SIZE: usize = 0xb06_d000;
-/// The check above passed: exports that touch game memory refuse to run before that.
+/// The game image was found by its code (signature()): exports that touch game memory refuse to run before that.
 static BUILD_OK: AtomicBool = AtomicBool::new(false);
 pub fn build_ok() -> bool { BUILD_OK.load(Ordering::SeqCst) }
 
@@ -78,37 +82,87 @@ pub fn our_path() -> std::path::PathBuf {
     std::path::PathBuf::from(String::from_utf16_lossy(&buf[..n]))
 }
 
-/// The process we are loaded into is larp.exe (else: the rundll32 exit guard of inject.rs, which only needs the
-/// vi_guard export and must not start anything).
-fn host_is_larp() -> bool {
+/// The process we are loaded into is rundll32 (the exit guard of inject.rs, which only needs the vi_guard export and
+/// must not start anything). Any other host is a game runtime (larp.exe, or whatever loads .asi files).
+fn host_is_rundll32() -> bool {
     let mut buf = [0u16; 1024];
     let n = unsafe { GetModuleFileNameW(std::ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
-    String::from_utf16_lossy(&buf[..n]).to_lowercase().ends_with("larp.exe")
+    String::from_utf16_lossy(&buf[..n]).to_lowercase().ends_with("\\rundll32.exe")
 }
 
-/// The game image module: the largest larp-image-*.dll (larp maps the game and a few small Xbox system DLLs under
-/// that name; the game is ~185 MB, the others under 1 MB). None until one of 16 MB or more is mapped: (base, size).
-pub fn find_image() -> Option<(usize, usize)> {
-    unsafe {
-        let proc = GetCurrentProcess();
-        let mut mods = [std::ptr::null_mut::<core::ffi::c_void>(); 1024];
-        let mut needed = 0u32;
-        if EnumProcessModules(proc, mods.as_mut_ptr() as *mut HMODULE, (mods.len() * 8) as u32, &mut needed) == 0 { return None; }
-        let n = (needed as usize / 8).min(mods.len());
-        let mut best: Option<(usize, usize)> = None;
-        for &m in &mods[..n] {
-            let mut name = [0u16; 512];
-            let len = GetModuleFileNameExW(proc, m as HMODULE, name.as_mut_ptr(), name.len() as u32) as usize;
-            let s = String::from_utf16_lossy(&name[..len]).to_lowercase();
-            if s.contains("larp-image") {
-                let mut info = MODULEINFO { lpBaseOfDll: std::ptr::null_mut(), SizeOfImage: 0, EntryPoint: std::ptr::null_mut() };
-                if GetModuleInformation(proc, m as HMODULE, &mut info, std::mem::size_of::<MODULEINFO>() as u32) != 0 {
-                    let x = (info.lpBaseOfDll as usize, info.SizeOfImage as usize);
-                    if x.1 >= 0x100_0000 && best.map_or(true, |b| x.1 > b.1) { best = Some(x); }
-                }
-            }
+/// Code bytes of build 1.0.2.1 where this DLL hooks it (function entries and call instructions): (hits, sites) in the
+/// module at `base`. Runtimes patch other places in the image (larp: tex_lock and 13 loads); an earlier copy of this
+/// DLL leaves its music guard in, and another mod may hook a few of these, so most of them is enough (is_game).
+unsafe fn signature(base: usize, size: usize) -> (usize, usize) {
+    let mut sites: Vec<(usize, Vec<u8>)> = vec![
+        (silence::FN_CREATE_STREAM, silence::PROLOGUE.to_vec()),
+        (songs::FN_TEXT_RESOLVE, songs::PRO_RESOLVE.to_vec()),
+        (songs::FN_TITLE_KEY, songs::PRO_KEY.to_vec()),
+        (songs::FN_ARTIST_KEY, songs::PRO_KEY.to_vec()),
+    ];
+    for s in dance::SITES { sites.push((s, hook::rel32_call(base + s, base + dance::FN_STREAM_FOR).to_vec())); }
+    for s in dance::DIRECT { sites.push((s, hook::rel32_call(base + s, base + dance::FN_STATION_STREAM).to_vec())); }
+    let hits = sites.iter().filter(|(rva, want)| {
+        rva + want.len() <= size && probe::readable(base + rva, want.len())
+            && std::slice::from_raw_parts((base + rva) as *const u8, want.len()) == want.as_slice()
+    }).count();
+    (hits, sites.len())
+}
+fn is_game((hits, sites): (usize, usize)) -> bool { hits * 4 >= sites * 3 }
+
+/// The module list: the game image (found by its code), or else whether a module of 16 MB or more named like a
+/// runtime's game image (`*-image-*`) is there with other code (another game build, or not filled in yet).
+enum Scan { Game { base: usize, size: usize, name: String, sig: (usize, usize) }, Other { name: String, sig: (usize, usize) }, Nothing }
+
+unsafe fn scan_modules() -> Scan {
+    let proc = GetCurrentProcess();
+    let mut mods = [std::ptr::null_mut::<core::ffi::c_void>(); 1024];
+    let mut needed = 0u32;
+    if EnumProcessModules(proc, mods.as_mut_ptr() as *mut HMODULE, (mods.len() * 8) as u32, &mut needed) == 0 { return Scan::Nothing; }
+    let n = (needed as usize / 8).min(mods.len());
+    let mut other = Scan::Nothing;
+    for &m in &mods[..n] {
+        // a reference of our own while it is looked at: the module cannot be unloaded under the reads (gone: skipped)
+        let mut held: HMODULE = std::ptr::null_mut();
+        if GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, m as *const u16, &mut held) == 0 || held != m as HMODULE {
+            if !held.is_null() { FreeLibrary(held); }
+            continue;
         }
-        best
+        let r = look_at(proc, held);
+        FreeLibrary(held);
+        match r {
+            Some(Scan::Game { base, size, name, sig }) => return Scan::Game { base, size, name, sig },
+            Some(o) => other = o,
+            None => {}
+        }
+    }
+    other
+}
+
+/// One module, held by the caller: the game, a runtime image module with other code, or None.
+unsafe fn look_at(proc: HANDLE, m: HMODULE) -> Option<Scan> {
+    let mut info = MODULEINFO { lpBaseOfDll: std::ptr::null_mut(), SizeOfImage: 0, EntryPoint: std::ptr::null_mut() };
+    if GetModuleInformation(proc, m, &mut info, std::mem::size_of::<MODULEINFO>() as u32) == 0 { return None; }
+    let (base, size) = (info.lpBaseOfDll as usize, info.SizeOfImage as usize);
+    if size < 0x100_0000 { return None; } // the game is ~185 MB; a runtime's small Xbox system DLLs are under 1 MB
+    let mut buf = [0u16; 512];
+    let len = GetModuleFileNameExW(proc, m, buf.as_mut_ptr(), buf.len() as u32) as usize;
+    let path = String::from_utf16_lossy(&buf[..len]);
+    let name = path.rsplit(['\\', '/']).next().unwrap_or(&path).to_string();
+    let sig = signature(base, size);
+    if is_game(sig) { return Some(Scan::Game { base, size, name, sig }); }
+    if name.to_lowercase().contains("-image-") { Some(Scan::Other { name, sig }) } else { None }
+}
+
+static FOUND: std::sync::Mutex<Option<(usize, usize)>> = std::sync::Mutex::new(None);
+
+/// The game image (base, size), once found by its code; it stays mapped for the life of the process.
+pub fn find_image() -> Option<(usize, usize)> {
+    let found = FOUND.lock().ok().and_then(|f| *f);
+    if found.is_some() { return found; }
+    match unsafe { scan_modules() } {
+        Scan::Game { base, size, .. } => { if let Ok(mut f) = FOUND.lock() { *f = Some((base, size)); } Some((base, size)) }
+        _ => None,
     }
 }
 
@@ -178,21 +232,42 @@ unsafe extern "system" fn main_thread(_: *mut core::ffi::c_void) -> u32 {
         return 1;
     }
     INSTANCE = h; ACTIVE.store(true, Ordering::SeqCst);
-    // a just-updated version that keeps failing: the previous one is back from the next start (update.rs)
-    if !update::on_boot() { RUNNING.store(false, Ordering::SeqCst); return 1; }
-    let (base, size) = loop {
-        if let Some(x) = find_image() { break x; }
+    // the game image, by its code. A process with none (a launcher that also loads .asi files) never gets past this and
+    // is not counted as a start by the updater. A runtime's image module with other code for a minute: another build.
+    let mut booted = false;
+    let mut other_since: Option<std::time::Instant> = None;
+    let mut waited_logged = false;
+    let t0 = std::time::Instant::now();
+    let (base, _size) = loop {
+        let scan = scan_modules();
+        if !booted && !matches!(scan, Scan::Nothing) {
+            booted = true;
+            // a just-updated version that keeps failing: the previous one is back from the next start (update.rs)
+            if !update::on_boot() { RUNNING.store(false, Ordering::SeqCst); return 1; }
+        }
+        match scan {
+            Scan::Game { base, size, name, sig } => {
+                log(&format!("game image {name} at {base:#x} size {size:#x}: code of build 1.0.2.1 ({}/{} sites)", sig.0, sig.1));
+                if let Ok(mut f) = FOUND.lock() { *f = Some((base, size)); }
+                break (base, size);
+            }
+            Scan::Other { name, sig } => {
+                let since = *other_since.get_or_insert_with(std::time::Instant::now);
+                if since.elapsed().as_secs() >= 60 {
+                    log(&format!("unsupported game build: {name} has other code ({}/{} sites of the Xbox build 1.0.2.1); \
+                                  nothing patched, the radio stays as it is", sig.0, sig.1));
+                    update::on_unsupported();
+                    RUNNING.store(false, Ordering::SeqCst);
+                    return 1;
+                }
+            }
+            Scan::Nothing => other_since = None,
+        }
+        if !waited_logged && t0.elapsed().as_secs() >= 60 { log("waiting for the game image (none loaded yet)"); waited_logged = true; }
         if !nap(1) { RUNNING.store(false, Ordering::SeqCst); return 1; }
     };
     let ts = pe_timestamp(base);
-    log(&format!("image {:#x} size {:#x} timestamp {:#x}", base, size, ts));
-    if ts != GAME_TIMESTAMP || size != GAME_SIZE {
-        log(&format!("unsupported game build (wanted timestamp {GAME_TIMESTAMP:#x} size {GAME_SIZE:#x}: the Xbox build 1.0.2.1); \
-                      nothing patched, the radio stays as it is"));
-        update::on_unsupported();
-        RUNNING.store(false, Ordering::SeqCst);
-        return 1;
-    }
+    log(&format!("image header timestamp {ts:#x}{}", if ts == GAME_TIMESTAMP { "" } else { " (not 1.0.2.1's; edited by the runtime?)" }));
     BUILD_OK.store(true, Ordering::SeqCst);
     let Some(r) = wait_ready(base) else { log("start-up stopped (unload requested or radio object gone)"); RUNNING.store(false, Ordering::SeqCst); return 1; };
     if !update::on_start() { RUNNING.store(false, Ordering::SeqCst); return 1; }
@@ -240,8 +315,8 @@ unsafe extern "system" fn main_thread(_: *mut core::ffi::c_void) -> u32 {
     // from here on: keep our icon in The Vault's slot (the game streams that icon in when the wheel first shows our
     // row, and may stream it again later) until an unload asks us to stop (vi_link_stop -> QUIT)
     while !QUIT.load(Ordering::SeqCst) {
-        icon::keep(base);
-        for _ in 0..3 { if QUIT.load(Ordering::SeqCst) { break; } std::thread::sleep(std::time::Duration::from_millis(100)); }
+        icon::keep(base); // 10 times a second: a new cover goes up within 0.1 s of being read
+        std::thread::sleep(std::time::Duration::from_millis(100));
     }
     RUNNING.store(false, Ordering::SeqCst);
     0
@@ -251,7 +326,7 @@ unsafe extern "system" fn main_thread(_: *mut core::ffi::c_void) -> u32 {
 pub unsafe extern "system" fn DllMain(hinst: HINSTANCE, reason: u32, _: *mut core::ffi::c_void) -> BOOL {
     if reason == DLL_PROCESS_ATTACH {
         OUR_MODULE = hinst as HMODULE;
-        if !host_is_larp() { return TRUE; } // ACTIVE stays false: detach touches nothing
+        if host_is_rundll32() { return TRUE; } // ACTIVE stays false: detach touches nothing
         if !RUNNING.swap(true, Ordering::SeqCst) {
             let _ = CreateThread(std::ptr::null(), 0, Some(main_thread), std::ptr::null(), 0, std::ptr::null_mut());
         }
@@ -275,3 +350,25 @@ pub unsafe extern "system" fn DllMain(hinst: HINSTANCE, reason: u32, _: *mut cor
 // keep GetModuleHandleW referenced for later steps (hook installation) without a warning
 #[allow(dead_code)]
 fn _unused() { let _ = unsafe { GetModuleHandleW(std::ptr::null()) }; }
+
+/// Signature check on image files (mapped read-only as image resources, nothing runs):
+/// VI_IMAGES="<file>;<file>" cargo test --lib live_signature -- --ignored --nocapture
+#[cfg(test)]
+mod live_signature {
+    #[test]
+    #[ignore]
+    fn image_files() {
+        use windows_sys::Win32::Foundation::FreeLibrary;
+        use windows_sys::Win32::System::LibraryLoader::{LoadLibraryExW, LOAD_LIBRARY_AS_IMAGE_RESOURCE, LOAD_LIBRARY_AS_DATAFILE};
+        for p in std::env::var("VI_IMAGES").unwrap_or_default().split(';').filter(|p| !p.is_empty()) {
+            let w: Vec<u16> = p.encode_utf16().chain(Some(0)).collect();
+            let h = unsafe { LoadLibraryExW(w.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_AS_IMAGE_RESOURCE | LOAD_LIBRARY_AS_DATAFILE) };
+            if h.is_null() { println!("{p}: not mapped"); continue; }
+            let base = h as usize & !3;
+            let size = unsafe { let e = core::ptr::read_unaligned((base + 0x3c) as *const u32) as usize; core::ptr::read_unaligned((base + e + 0x50) as *const u32) as usize };
+            let sig = unsafe { super::signature(base, size) };
+            println!("{p}: size {size:#x} timestamp {:#x} signature {}/{} game={}", unsafe { super::pe_timestamp(base) }, sig.0, sig.1, super::is_game(sig));
+            unsafe { FreeLibrary(h) };
+        }
+    }
+}

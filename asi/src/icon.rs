@@ -7,6 +7,8 @@
 use crate::game::*;
 use crate::{log, probe};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::System::Memory::{VirtualAlloc, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE};
 
 pub const FN_TLS_INIT: usize = 0x55db994;   // sub_1455DB994(): the calling thread's static TLS block
@@ -17,10 +19,30 @@ pub const G_SLOTS: usize = 0x9c3e108;       // g_tex_mip_slots: pointer to the 1
 pub const VAULT_ICON_KEY: u64 = 0x718dc4e912037335;
 pub const W: usize = 256; pub const H: usize = 256; pub const PIXELS: usize = W * H * 4;
 
+/// The texture keep() puts in The Vault's slot: the Spotify icon (ICON_TEX) or the song's cover (art.rs).
 pub static TEX: AtomicUsize = AtomicUsize::new(0);
+pub static ICON_TEX: AtomicUsize = AtomicUsize::new(0);
 pub static SLOT_ENTRY: AtomicUsize = AtomicUsize::new(0);
 pub static OLD_TEX: AtomicUsize = AtomicUsize::new(0);
 pub static OLD_ROW_ICON: AtomicUsize = AtomicUsize::new(0);
+/// Every texture we made: never taken for the game's own when keep() swaps (OLD_TEX).
+static OURS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+/// Covers (art.rs): each its own pixel buffer and texture, kept for when the cover comes back (the next song of the
+/// album). larp reads a texture's pixels when a view is made over them, at the next frame's submission at the latest;
+/// once MAX_COVERS are kept, the one shown longest ago gets the new cover's pixels and a new texture over them (its
+/// pixels were read MAX_COVERS covers ago, a minute or more). The buffer written is never the one on the wheel.
+struct Cover { hash: u64, buf: usize, tex: usize, used: u64 }
+struct Art {
+    want: Option<Option<(u64, Vec<u8>)>>, // asked for, not shown yet: Some(None) = the Spotify icon
+    shown: Option<u64>,                    // the cover on the wheel (None: the Spotify icon)
+    covers: Vec<Cover>,
+    uses: u64,
+    at: Option<Instant>,
+}
+static ART: Mutex<Art> = Mutex::new(Art { want: None, shown: None, covers: Vec::new(), uses: 0, at: None });
+const MAX_COVERS: usize = 32; // 8 MB of pixels
+/// Covers go up at most this often.
+const ART_EVERY: Duration = Duration::from_millis(250);
 
 #[inline] unsafe fn wq(a: usize, v: usize) { core::ptr::write_unaligned(a as *mut usize, v) }
 
@@ -63,20 +85,105 @@ unsafe fn vault_entry(image: usize) -> Option<usize> {
     if rq(e) == 0 { None } else { Some(e) }
 }
 
+/// rage_tex_desc: The Vault icon's class description with the format changed to R8G8B8A8_UNORM (0x1c) and the swizzle
+/// byte (+8) zeroed: tex_desc_to_d3d_desc then writes layout word 0x100 (swizzle 0), larp's linear layout (rows aligned
+/// to 256 bytes: our 1024-byte rows as they are). A nonzero swizzle gives 0x100|swizzle, tiled.
+const DESC: [u8; 16] = [0x00, 0x01, 0x00, 0x01, 0x01, 0x00, 0x01, 0x1c, 0x00, 0x00, 0x01, 0x00, 0x40, 0x00, 0x00, 0x00];
+const BIND: u64 = 8; // shader resource, as the mip sites pass it
+
+/// A texture of ours over `buf` (PIXELS bytes, filled before: the view's creation is when larp reads them). 0 = failed.
+unsafe fn create_over(image: usize, buf: usize) -> usize {
+    let mut placement = [0u8; 48];
+    placement[0x10..0x18].copy_from_slice(&(buf as u64).to_le_bytes());
+    placement[0x18..0x20].copy_from_slice(&(PIXELS as u64).to_le_bytes());
+    let clear = [0u8; 16];
+    let create: unsafe extern "system" fn(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) -> u64 = std::mem::transmute(image + FN_CREATE);
+    let t = create(VAULT_ICON_KEY, DESC.as_ptr() as u64, 1, 2, placement.as_ptr() as u64, BIND, 0, clear.as_ptr() as u64, 0, 0) as usize;
+    if t != 0 { if let Ok(mut o) = OURS.lock() { o.push(t); } }
+    t
+}
+
+fn ours(t: usize) -> bool { OURS.lock().map(|o| o.contains(&t)).unwrap_or(false) }
+
+/// art.rs: show this cover (`hash` of its pixels; 256x256 RGBA8, PIXELS bytes) on the wheel, or the Spotify icon again
+/// (None). keep() does it.
+pub fn show_art(cover: Option<(u64, Vec<u8>)>) {
+    if cover.as_ref().is_some_and(|(_, p)| p.len() != PIXELS) { return; }
+    if let Ok(mut a) = ART.lock() { a.want = Some(cover); }
+}
+
+/// What the wheel shows or is about to: the hash of a cover, or None for the Spotify icon. A cover that could not be
+/// made is not shown, so art.rs asks for it again at its next read.
+pub fn art_target() -> Option<u64> {
+    let Ok(a) = ART.lock() else { return None };
+    match &a.want { Some(w) => w.as_ref().map(|(h, _)| *h), None => a.shown }
+}
+
+/// The cover art.rs asked for, made into a texture keep() then puts in the slot (on keep()'s thread, as the install).
+unsafe fn art(image: usize) {
+    let icon = ICON_TEX.load(Ordering::SeqCst); if icon == 0 { return; }
+    let Ok(mut a) = ART.lock() else { return };
+    if a.at.is_some_and(|t| t.elapsed() < ART_EVERY) { return; }
+    let Some(want) = a.want.take() else { return };
+    a.at = Some(Instant::now());
+    let Some((hash, px)) = want else {
+        a.shown = None;
+        if TEX.swap(icon, Ordering::SeqCst) != icon { log("icon: no cover: the Spotify icon again"); }
+        return;
+    };
+    a.uses += 1;
+    let now = a.uses;
+    // a cover kept from before: its texture as it is
+    if let Some(c) = a.covers.iter_mut().find(|c| c.tex != 0 && c.hash == hash) {
+        c.used = now;
+        let t = c.tex;
+        a.shown = Some(hash);
+        TEX.store(t, Ordering::SeqCst);
+        log(&format!("icon: cover -> texture {t:#x} (kept)"));
+        return;
+    }
+    let shown = TEX.load(Ordering::SeqCst);
+    let slot = if a.covers.len() < MAX_COVERS {
+        let buf = VirtualAlloc(std::ptr::null(), 0x40000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as usize;
+        if buf == 0 { log("icon: no memory for a cover"); return; }
+        a.covers.push(Cover { hash: 0, buf, tex: 0, used: 0 });
+        a.covers.len() - 1
+    } else {
+        // the one shown longest ago, never the one on the wheel
+        match a.covers.iter().enumerate().filter(|(_, c)| c.tex != shown).min_by_key(|(_, c)| c.used) {
+            Some((i, _)) => i,
+            None => return,
+        }
+    };
+    let c = &mut a.covers[slot];
+    // the slot's old cover goes (a failed creation below leaves the slot empty, never with pixels it does not show)
+    c.hash = 0; c.tex = 0;
+    std::ptr::copy_nonoverlapping(px.as_ptr(), c.buf as *mut u8, PIXELS);
+    let t = create_over(image, c.buf);
+    if t == 0 { log("icon: cover texture not made; the wheel keeps what it shows"); return; }
+    *c = Cover { hash, buf: c.buf, tex: t, used: now };
+    a.shown = Some(hash);
+    TEX.store(t, Ordering::SeqCst);
+    log(&format!("icon: cover -> texture {t:#x} (buffer {slot})"));
+}
+
 /// Keep our texture in The Vault's slot (lib.rs calls this a few times a second): swap it in once the game has
 /// streamed the icon in, again if the game reloads it or gives it another slot; forget the slot if it is released.
 pub unsafe fn keep(image: usize) {
-    let t = TEX.load(Ordering::SeqCst); if t == 0 { return; }
+    if TEX.load(Ordering::SeqCst) == 0 { return; }
     tls_ready(image);
+    art(image);
+    let t = TEX.load(Ordering::SeqCst);
     let e = SLOT_ENTRY.load(Ordering::SeqCst);
     match vault_entry(image) {
         Some(ne) => {
             let cur = rq(ne);
             if ne != e || cur != t {
-                if cur != t { OLD_TEX.store(cur, Ordering::SeqCst); } // the game's own texture (put back on unload)
+                // the game's own texture (put back on unload); not one of ours (the icon or an earlier cover)
+                if cur != t && !ours(cur) { OLD_TEX.store(cur, Ordering::SeqCst); }
                 SLOT_ENTRY.store(ne, Ordering::SeqCst);
                 wq(ne, t);
-                let why = if e == 0 { "" } else if ne != e { " (slot moved)" } else { " (game reloaded it)" };
+                let why = if e == 0 { "" } else if ne != e { " (slot moved)" } else if ours(cur) { "" } else { " (game reloaded it)" };
                 log(&format!("icon: slot entry {ne:#x}: texture {cur:#x} -> ours {t:#x}{why}"));
             }
         }
@@ -101,28 +208,19 @@ pub unsafe extern "system" fn vi_icon_install(_: *const u64) -> u32 {
     let buf = VirtualAlloc(std::ptr::null(), 0x40000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as usize;
     if buf == 0 { return 4; }
     std::ptr::copy_nonoverlapping(data.as_ptr(), buf as *mut u8, PIXELS);
-    // rage_tex_desc: The Vault icon's class description with the format changed to R8G8B8A8_UNORM (0x1c) and the
-    // swizzle byte (+8) zeroed: tex_desc_to_d3d_desc then writes layout word 0x100 (swizzle 0), larp's linear layout
-    // (rows aligned to 256 bytes: our 1024-byte rows as they are). A nonzero swizzle gives 0x100|swizzle, tiled.
-    let desc: [u8; 16] = [0x00, 0x01, 0x00, 0x01, 0x01, 0x00, 0x01, 0x1c, 0x00, 0x00, 0x01, 0x00, 0x40, 0x00, 0x00, 0x00];
-    let mut placement = [0u8; 48];
-    placement[0x10..0x18].copy_from_slice(&(buf as u64).to_le_bytes());
-    placement[0x18..0x20].copy_from_slice(&(PIXELS as u64).to_le_bytes());
-    let clear = [0u8; 16];
-    let create: unsafe extern "system" fn(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) -> u64 = std::mem::transmute(image + FN_CREATE);
-    let bind: u64 = 8;   // shader resource, as the mip sites pass it
     // the D3D description the title derives: word 11 is the layout; 0x100 = swizzle 0 = larp's linear rows
     let mut d3d = [0u32; 14];
     let to_d3d: unsafe extern "system" fn(u64, u64, u64, u64) -> u64 = std::mem::transmute(image + FN_D3D_DESC);
-    to_d3d(d3d.as_mut_ptr() as u64, desc.as_ptr() as u64, bind, 1);
+    to_d3d(d3d.as_mut_ptr() as u64, DESC.as_ptr() as u64, BIND, 1);
     log(&format!("icon: d3d desc {:x?}", d3d));
     if d3d[11] != 0x100 { log("icon: layout word is not 0x100 (linear); not creating"); return 9; }
-    let t = create(VAULT_ICON_KEY, desc.as_ptr() as u64, 1, 2, placement.as_ptr() as u64, bind, 0, clear.as_ptr() as u64, 0, 0) as usize;
+    let t = create_over(image, buf);
     log(&format!("icon: tex_create_thunk -> {t:#x} (pixels at {buf:#x})"));
     if t == 0 { return 5; }
     probe::dump(image, t, 0x70, "icon: texture");
     let view = rq(t + 0x28);
     if view != 0 { probe::dump(image, view, 0x20, "icon: view object"); }
+    ICON_TEX.store(t, Ordering::SeqCst);
     TEX.store(t, Ordering::SeqCst);
     // our wheel row: The Vault's icon key (showing the row is what makes the game stream that icon in)
     if rq(row + 8) != VAULT_ICON_KEY as usize { OLD_ROW_ICON.store(rq(row + 8), Ordering::SeqCst); }

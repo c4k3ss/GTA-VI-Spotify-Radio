@@ -1,21 +1,22 @@
-//! Self-update from the project's GitHub releases, for installed copies only (a DLL in a `mods` folder, not the
-//! `dev` build). Once per game start, a minute after the station is in: ask GitHub for the latest release; if it is
-//! newer than this build, download its `vi_radio.dll` (size and SHA-256 must match what GitHub reports for it, it
-//! must be an x64 DLL, and every function it imports must exist on this PC), rename this DLL to `vi_radio.dll.old`
-//! (Windows allows renaming a loaded DLL) and put the new one in its place. It loads at the next game start. larp
-//! loads only `.dll` / `.asi` from `mods`, so the old copy and the download (`vi_radio.dll.new`) are never loaded.
+//! Self-update from the project's GitHub releases, for installed copies only (`vi_radio.asi` anywhere, or a DLL in a
+//! `mods` folder; not the `dev` build). Once per game start, a minute after the station is in: ask GitHub for the
+//! latest release; if it is newer than this build, download its asset of this file's name (`vi_radio.asi` or
+//! `vi_radio.dll`, the same DLL; size and SHA-256 must match what GitHub reports for it, it must be an x64 DLL, and
+//! every function it imports must exist on this PC), rename this file to `<name>.old` (Windows allows renaming a loaded
+//! DLL) and put the new one in its place. It loads at the next game start. Loaders take only `.dll` / `.asi` files, so
+//! the old copy and the download (`<name>.new`) are never loaded.
 //!
-//! The new version deletes `vi_radio.dll.old` once it has run a minute with the station in. Until then it counts its
+//! The new version deletes `<name>.old` once it has run a minute with the station in. Until then it counts its
 //! starts; it puts the old DLL back (from the next game start; that start patches nothing) and never downloads that
 //! version again when it: rejects the game build the old one ran on, got the game ready twice without running a
-//! minute, was loaded four times without the game getting ready, or cannot record those counts (without them it
-//! could never roll back). `vi_radio_update.txt` keeps that state.
+//! minute, was loaded four times in a game process without the game getting ready, or cannot record those counts
+//! (without them it could never roll back). `vi_radio_update.txt` keeps that state.
 //! `auto_update = false` in `vi_radio.toml` next to the DLL turns the download off.
 //!
-//! Not covered: the process dying between the two renames of a swap (microseconds) leaves only `vi_radio.dll.old`
-//! (and `.new` / `.bad`): rename it back to `vi_radio.dll` by hand.
+//! Not covered: the process dying between the two renames of a swap (microseconds) leaves only `<name>.old`
+//! (and `.new` / `.bad`): rename it back to `<name>` by hand.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 use std::thread::JoinHandle;
@@ -29,9 +30,11 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const API_HOST: &str = "api.github.com";
 const API_PATH: &str = "/repos/c4k3ss/GTA-VI-Spotify-Radio/releases/latest";
 const DL_HOST: &str = "github.com";
-/// Release assets are only fetched from here: `<DL_PREFIX><tag>/vi_radio.dll`.
+/// Release assets are only fetched from here: `<DL_PREFIX><tag>/<asset>`.
 const DL_PREFIX: &str = "/c4k3ss/GTA-VI-Spotify-Radio/releases/download/";
-const ASSET: &str = "vi_radio.dll";
+/// The release's copies of the DLL: `.asi` for .asi loaders, `.dll` for copies installed as vi_radio.dll (before 0.3).
+const ASSET_ASI: &str = "vi_radio.asi";
+const ASSET_DLL: &str = "vi_radio.dll";
 /// The DLL is under 1 MB; anything this big is a mistake, not an update.
 const MAX_DLL: usize = 16 << 20;
 const MAX_JSON: usize = 1 << 20;
@@ -45,10 +48,22 @@ const CONFIRM_AFTER: Duration = Duration::from_secs(60);
 
 static THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 
-/// A copy in larp's `mods` folder, release build: the only one that updates (or rolls back) itself.
+/// A release build installed for play: `vi_radio.asi` (wherever its loader takes it from), or a DLL in a `mods` folder
+/// (larp's). The only copies that update (or roll back) themselves; a dev copy loaded by tools/inject.py does not.
 fn installed() -> bool {
-    !cfg!(feature = "dev") && crate::our_dir().file_name().is_some_and(|n| n.eq_ignore_ascii_case("mods"))
+    let me = crate::our_path();
+    !cfg!(feature = "dev") && (is_asi(&me) || crate::our_dir().file_name().is_some_and(|n| n.eq_ignore_ascii_case("mods")))
 }
+fn is_asi(me: &Path) -> bool { me.extension().is_some_and(|e| e.eq_ignore_ascii_case("asi")) }
+/// The release asset this copy updates from: the one of its own kind.
+fn asset_for(me: &Path) -> &'static str { if is_asi(me) { ASSET_ASI } else { ASSET_DLL } }
+/// `<me>.<what>` next to it: `vi_radio.asi.old`, `vi_radio.dll.new`, ...
+fn aside(me: &Path, what: &str) -> PathBuf {
+    let mut s = me.as_os_str().to_owned();
+    s.push("."); s.push(what);
+    PathBuf::from(s)
+}
+fn file_name(me: &Path) -> String { me.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() }
 
 /// `auto_update = false` (any spacing, `#` comments) in `vi_radio.toml`.
 fn opted_out(toml: &str) -> bool {
@@ -118,11 +133,11 @@ impl State {
     fn forget_pending(&mut self) { self.installed = None; self.starts = 0; self.boots = 0; }
 }
 
-/// The state if version `current` was just installed and is not yet confirmed; stale state is cleared.
-fn pending(dir: &Path, current: &str) -> Option<State> {
+/// The state if version `current` was just installed in place of `me` and is not yet confirmed; stale state is cleared.
+fn pending(dir: &Path, me: &Path, current: &str) -> Option<State> {
     let mut st = State::load(dir);
     let ver = st.installed.clone()?;
-    if parse_version(&ver) != parse_version(current) || !dir.join("vi_radio.dll.old").exists() {
+    if parse_version(&ver) != parse_version(current) || !aside(me, "old").exists() {
         // the DLL was replaced by hand (or the old copy removed): nothing to watch any more
         st.forget_pending();
         let _ = st.save(dir);
@@ -134,7 +149,7 @@ fn pending(dir: &Path, current: &str) -> Option<State> {
 /// Put the previous DLL back in place of `me` (it loads from the next game start) and skip this version. True = done.
 fn roll_back(dir: &Path, me: &Path, mut st: State, why: &str) -> bool {
     let ver = st.installed.clone().unwrap_or_default();
-    let (old, bad) = (dir.join("vi_radio.dll.old"), dir.join("vi_radio.dll.bad"));
+    let (old, bad) = (aside(me, "old"), aside(me, "bad"));
     let _ = std::fs::remove_file(&bad);
     if let Err(e) = std::fs::rename(me, &bad) {
         log(&format!("update: {ver} {why}, but it cannot be moved aside ({e}); it keeps running"));
@@ -143,8 +158,8 @@ fn roll_back(dir: &Path, me: &Path, mut st: State, why: &str) -> bool {
     if let Err(e) = std::fs::rename(&old, me) {
         match std::fs::rename(&bad, me) {
             Ok(()) => log(&format!("update: {ver} {why}, but the previous version cannot be put back ({e}); {ver} keeps running")),
-            Err(e2) => log(&format!("update: ROLLBACK FAILED ({e}; {e2}): rename vi_radio.dll.old (or vi_radio.dll.bad) in \
-                                     {} back to vi_radio.dll by hand", dir.display())),
+            Err(e2) => { let n = file_name(me); log(&format!("update: ROLLBACK FAILED ({e}; {e2}): rename {n}.old (or {n}.bad) in \
+                                     {} back to {n} by hand", dir.display())) }
         }
         return false;
     }
@@ -162,9 +177,9 @@ pub fn on_boot() -> bool {
     boot_check(&crate::our_dir(), &crate::our_path(), VERSION)
 }
 fn boot_check(dir: &Path, me: &Path, current: &str) -> bool {
-    let _ = std::fs::remove_file(dir.join("vi_radio.dll.bad")); // a rolled-back version, no longer loaded
-    let _ = std::fs::remove_file(dir.join("vi_radio.dll.new")); // a download that was never put in place
-    let Some(mut st) = pending(dir, current) else { return true };
+    let _ = std::fs::remove_file(aside(me, "bad")); // a rolled-back version, no longer loaded
+    let _ = std::fs::remove_file(aside(me, "new")); // a download that was never put in place
+    let Some(mut st) = pending(dir, me, current) else { return true };
     if st.boots >= MAX_BOOTS {
         return !roll_back(dir, me, st, &format!("was loaded {MAX_BOOTS} times without the game getting ready"));
     }
@@ -178,9 +193,9 @@ fn boot_check(dir: &Path, me: &Path, current: &str) -> bool {
 /// The game-build check failed: a just-installed version rejecting the build the previous one ran on goes back.
 pub fn on_unsupported() {
     if !installed() { return; }
-    let dir = crate::our_dir();
-    if let Some(st) = pending(&dir, VERSION) {
-        roll_back(&dir, &crate::our_path(), st, "does not accept this game build");
+    let (dir, me) = (crate::our_dir(), crate::our_path());
+    if let Some(st) = pending(&dir, &me, VERSION) {
+        roll_back(&dir, &me, st, "does not accept this game build");
     }
 }
 
@@ -190,7 +205,7 @@ pub fn on_start() -> bool {
     start_check(&crate::our_dir(), &crate::our_path(), VERSION)
 }
 fn start_check(dir: &Path, me: &Path, current: &str) -> bool {
-    let Some(mut st) = pending(dir, current) else { return true };
+    let Some(mut st) = pending(dir, me, current) else { return true };
     if st.starts >= MAX_STARTS {
         return !roll_back(dir, me, st, &format!("got the game ready {MAX_STARTS} times without running a minute"));
     }
@@ -237,39 +252,39 @@ fn run() {
         if quit() { return; }
         std::thread::sleep(Duration::from_millis(200));
     }
-    let dir = crate::our_dir();
-    confirm(&dir, VERSION);
+    let (dir, me) = (crate::our_dir(), crate::our_path());
+    confirm(&dir, &me, VERSION);
     let st = State::load(&dir);
     if opted_out(&std::fs::read_to_string(dir.join("vi_radio.toml")).unwrap_or_default()) {
         log("update: auto_update = false in vi_radio.toml; not checking");
         return;
     }
-    match check_and_apply(&dir, &crate::our_path(), VERSION, st.skip.as_deref()) {
+    match check_and_apply(&dir, &me, VERSION, st.skip.as_deref()) {
         Ok(msg) => log(&format!("update: {msg}")),
         Err(e) => log(&format!("update: check failed ({e}); this version keeps running")),
     }
 }
 
 /// This version has run a minute with the station in: it is good, the old copy goes.
-fn confirm(dir: &Path, current: &str) {
-    let Some(mut st) = pending(dir, current) else { return };
+fn confirm(dir: &Path, me: &Path, current: &str) {
+    let Some(mut st) = pending(dir, me, current) else { return };
     st.forget_pending();
     if let Err(e) = st.save(dir) { log(&format!("update: could not record that {current} runs fine ({e})")); return; }
-    let _ = std::fs::remove_file(dir.join("vi_radio.dll.old"));
+    let _ = std::fs::remove_file(aside(me, "old"));
     log(&format!("update: {current} ran a minute; the previous version's copy is removed"));
 }
 
 struct Release { tag: String, path: String, size: u64, sha256: String }
 
-/// The latest release's tag and its `vi_radio.dll` asset, from the API's JSON; None = no such asset.
-fn parse_release(json: &[u8]) -> Result<Option<Release>, String> {
+/// The latest release's tag and its `asset` (vi_radio.asi / vi_radio.dll), from the API's JSON; None = no such asset.
+fn parse_release(json: &[u8], asset: &str) -> Result<Option<Release>, String> {
     let v: serde_json::Value = serde_json::from_slice(json).map_err(|e| format!("bad JSON: {e}"))?;
     let tag = v["tag_name"].as_str().ok_or("no tag_name")?.to_string();
     if parse_version(&tag).is_none() { return Err(format!("tag {tag:?} is not a version")); }
-    let Some(a) = v["assets"].as_array().and_then(|a| a.iter().find(|x| x["name"].as_str() == Some(ASSET))) else { return Ok(None) };
+    let Some(a) = v["assets"].as_array().and_then(|a| a.iter().find(|x| x["name"].as_str() == Some(asset))) else { return Ok(None) };
     let url = a["browser_download_url"].as_str().ok_or("asset without a URL")?;
     // only this repository's own release download for this very tag
-    let want = format!("https://{DL_HOST}{DL_PREFIX}{tag}/{ASSET}");
+    let want = format!("https://{DL_HOST}{DL_PREFIX}{tag}/{asset}");
     if url != want { return Err(format!("unexpected asset URL {url}")); }
     let size = a["size"].as_u64().ok_or("asset without a size")?;
     let sha256 = a["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")).ok_or("asset without a SHA-256 digest")?;
@@ -364,10 +379,11 @@ fn imports_resolve(data: &[u8]) -> Result<(), String> {
 }
 
 /// One check: a newer release's DLL is downloaded, verified and put in place of `me` (the old one kept as
-/// `vi_radio.dll.old`). Returns what happened.
+/// `<name>.old`). Returns what happened.
 fn check_and_apply(dir: &Path, me: &Path, current: &str, skip: Option<&str>) -> Result<String, String> {
     let json = unsafe { http_get(API_HOST, API_PATH, "application/vnd.github+json", MAX_JSON)? };
-    let Some(rel) = parse_release(&json)? else { return Ok(format!("the latest release has no {ASSET}; staying on {current}")) };
+    let asset = asset_for(me);
+    let Some(rel) = parse_release(&json, asset)? else { return Ok(format!("the latest release has no {asset}; staying on {current}")) };
     if !newer(&rel.tag, current) { return Ok(format!("up to date ({current}, latest release {})", rel.tag)); }
     if skip.is_some_and(|s| parse_version(s) == parse_version(&rel.tag)) {
         return Ok(format!("{} is out but was rolled back once; staying on {current}", rel.tag));
@@ -377,15 +393,15 @@ fn check_and_apply(dir: &Path, me: &Path, current: &str, skip: Option<&str>) -> 
     verify(&rel, &data)?;
     imports_resolve(&data).map_err(|e| format!("{} would not load here: {e}", rel.tag))?;
     install(dir, me, &rel.tag, &data)?;
-    Ok(format!("{} downloaded (SHA-256 checked); it loads at the next game start ({current} kept as vi_radio.dll.old \
-                until it has run a minute)", rel.tag))
+    Ok(format!("{} downloaded (SHA-256 checked); it loads at the next game start ({current} kept as {}.old \
+                until it has run a minute)", rel.tag, file_name(me)))
 }
 
 /// Put `data` (version `tag`) in place of `me`. The pending state is written first: an update it cannot record
 /// (and so could not roll back) is not applied.
 fn install(dir: &Path, me: &Path, tag: &str, data: &[u8]) -> Result<(), String> {
-    let fresh = dir.join("vi_radio.dll.new");
-    let old = dir.join("vi_radio.dll.old");
+    let fresh = aside(me, "new");
+    let old = aside(me, "old");
     std::fs::write(&fresh, data).map_err(|e| format!("cannot write {}: {e}", fresh.display()))?;
     let before = State::load(dir);
     let mut st = before.clone();
@@ -405,8 +421,9 @@ fn install(dir: &Path, me: &Path, tag: &str, data: &[u8]) -> Result<(), String> 
     if let Err(e) = std::fs::rename(me, &old) { return undo(format!("cannot move this DLL aside: {e}")); }
     if let Err(e) = std::fs::rename(&fresh, me) {
         if let Err(e2) = std::fs::rename(&old, me) {
-            return undo(format!("cannot put the new DLL in place ({e}) nor this one back ({e2}): rename vi_radio.dll.old \
-                                 in {} back to vi_radio.dll by hand", dir.display()));
+            let n = file_name(me);
+            return undo(format!("cannot put the new DLL in place ({e}) nor this one back ({e2}): rename {n}.old \
+                                 in {} back to {n} by hand", dir.display()));
         }
         return undo(format!("cannot put the new DLL in place: {e}"));
     }
@@ -487,22 +504,56 @@ mod tests {
     }
 
     fn release_json(tag: &str, url: &str, digest: &str) -> Vec<u8> {
+        let name = url.rsplit('/').next().unwrap_or("");
         format!(r#"{{"tag_name":"{tag}","assets":[{{"name":"vi_radio.zip","browser_download_url":"x","size":1}},
-            {{"name":"vi_radio.dll","browser_download_url":"{url}","size":448512,"digest":"{digest}"}}]}}"#).into_bytes()
+            {{"name":"{name}","browser_download_url":"{url}","size":448512,"digest":"{digest}"}}]}}"#).into_bytes()
+    }
+
+    fn parse_release_dll(json: &[u8]) -> Result<Option<Release>, String> { parse_release(json, ASSET_DLL) }
+
+    #[test]
+    fn asset_of_each_kind() {
+        let d = format!("sha256:{}", "ab".repeat(32));
+        let asi = release_json("v0.3.0", "https://github.com/c4k3ss/GTA-VI-Spotify-Radio/releases/download/v0.3.0/vi_radio.asi", &d);
+        // an .asi copy takes the .asi asset, a .dll copy the .dll one (absent here: no update for it)
+        assert_eq!(parse_release(&asi, asset_for(Path::new(r"C:\g\plugins\vi_radio.asi"))).unwrap().unwrap().path,
+                   "/c4k3ss/GTA-VI-Spotify-Radio/releases/download/v0.3.0/vi_radio.asi");
+        assert!(parse_release(&asi, asset_for(Path::new(r"C:\g\Larp\mods\vi_radio.dll"))).unwrap().is_none());
+        // the .asi asset's URL must name the .asi file
+        let wrong = format!(r#"{{"tag_name":"v0.3.0","assets":[{{"name":"vi_radio.asi","browser_download_url":"https://github.com/c4k3ss/GTA-VI-Spotify-Radio/releases/download/v0.3.0/vi_radio.dll","size":1,"digest":"{d}"}}]}}"#);
+        assert!(parse_release(wrong.as_bytes(), ASSET_ASI).is_err());
+        assert_eq!(aside(Path::new(r"C:\g\vi_radio.asi"), "old"), Path::new(r"C:\g\vi_radio.asi.old"));
+        assert!(is_asi(Path::new("x/VI_RADIO.ASI")) && !is_asi(Path::new("x/vi_radio.dll")));
+    }
+
+    #[test]
+    fn asi_update_round_trip() {
+        // the whole pending/rollback cycle with an .asi copy: its own .old/.bad names
+        let dir = temp_mods("asi");
+        let me = dir.join("vi_radio.asi");
+        std::fs::write(&me, b"new").unwrap();
+        std::fs::write(dir.join("vi_radio.asi.old"), b"old").unwrap();
+        State { installed: Some("v0.3.0".into()), starts: MAX_STARTS, ..State::default() }.save(&dir).unwrap();
+        assert!(!start_check(&dir, &me, "0.3.0"));
+        assert_eq!(std::fs::read(&me).unwrap(), b"old");
+        assert_eq!(std::fs::read(dir.join("vi_radio.asi.bad")).unwrap(), b"new");
+        assert!(boot_check(&dir, &me, "0.2.0"));
+        assert!(!dir.join("vi_radio.asi.bad").exists());
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 
     #[test]
     fn release_parsing() {
         let d = format!("sha256:{}", "ab".repeat(32));
-        let ok = parse_release(&release_json("v0.2.0", "https://github.com/c4k3ss/GTA-VI-Spotify-Radio/releases/download/v0.2.0/vi_radio.dll", &d)).unwrap().unwrap();
+        let ok = parse_release_dll(&release_json("v0.2.0", "https://github.com/c4k3ss/GTA-VI-Spotify-Radio/releases/download/v0.2.0/vi_radio.dll", &d)).unwrap().unwrap();
         assert_eq!(ok.path, "/c4k3ss/GTA-VI-Spotify-Radio/releases/download/v0.2.0/vi_radio.dll");
         assert_eq!((ok.size, ok.sha256.len()), (448512, 64));
         // another repository, another tag, no digest, a broken digest: refused
-        assert!(parse_release(&release_json("v0.2.0", "https://github.com/someone/else/releases/download/v0.2.0/vi_radio.dll", &d)).is_err());
-        assert!(parse_release(&release_json("v0.2.0", "https://github.com/c4k3ss/GTA-VI-Spotify-Radio/releases/download/v0.1.0/vi_radio.dll", &d)).is_err());
-        assert!(parse_release(&release_json("v0.2.0", "https://github.com/c4k3ss/GTA-VI-Spotify-Radio/releases/download/v0.2.0/vi_radio.dll", "")).is_err());
-        assert!(parse_release(&release_json("v0.2.0", "https://github.com/c4k3ss/GTA-VI-Spotify-Radio/releases/download/v0.2.0/vi_radio.dll", "sha256:zz")).is_err());
-        assert!(parse_release(br#"{"tag_name":"v0.2.0","assets":[]}"#).unwrap().is_none());
+        assert!(parse_release_dll(&release_json("v0.2.0", "https://github.com/someone/else/releases/download/v0.2.0/vi_radio.dll", &d)).is_err());
+        assert!(parse_release_dll(&release_json("v0.2.0", "https://github.com/c4k3ss/GTA-VI-Spotify-Radio/releases/download/v0.1.0/vi_radio.dll", &d)).is_err());
+        assert!(parse_release_dll(&release_json("v0.2.0", "https://github.com/c4k3ss/GTA-VI-Spotify-Radio/releases/download/v0.2.0/vi_radio.dll", "")).is_err());
+        assert!(parse_release_dll(&release_json("v0.2.0", "https://github.com/c4k3ss/GTA-VI-Spotify-Radio/releases/download/v0.2.0/vi_radio.dll", "sha256:zz")).is_err());
+        assert!(parse_release_dll(br#"{"tag_name":"v0.2.0","assets":[]}"#).unwrap().is_none());
     }
 
     fn fake_dll(n: usize) -> Vec<u8> {
@@ -582,7 +633,7 @@ mod tests {
         std::fs::write(dir.join("vi_radio.dll.old"), b"old").unwrap();
         State { installed: Some("v0.3.0".into()), skip: Some("v0.2.5".into()), ..State::default() }.save(&dir).unwrap();
         assert!(boot_check(&dir, &me, "0.3.0") && start_check(&dir, &me, "0.3.0"));
-        confirm(&dir, "0.3.0");
+        confirm(&dir, &me, "0.3.0");
         assert!(!dir.join("vi_radio.dll.old").exists());
         assert_eq!(State::load(&dir), State { skip: Some("v0.2.5".into()), ..State::default() });
         // pending for another version (DLL replaced by hand): forgotten, nothing moved

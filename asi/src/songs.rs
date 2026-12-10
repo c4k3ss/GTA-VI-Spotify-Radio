@@ -22,8 +22,8 @@ use windows_sys::Win32::System::Memory::{VirtualAlloc, MEM_COMMIT, MEM_RESERVE, 
 pub const FN_TITLE_KEY: usize = 0x4c0bbd0;
 pub const FN_ARTIST_KEY: usize = 0x4c0bd00;
 pub const FN_TEXT_RESOLVE: usize = 0x37580d0;
-const PRO_KEY: [u8; 5] = [0x56, 0x48, 0x83, 0xec, 0x50];             // push rsi; sub rsp, 0x50
-const PRO_RESOLVE: [u8; 6] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55];   // push r15; push r14; push r13
+pub(crate) const PRO_KEY: [u8; 5] = [0x56, 0x48, 0x83, 0xec, 0x50];             // push rsi; sub rsp, 0x50
+pub(crate) const PRO_RESOLVE: [u8; 6] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55];   // push r15; push r14; push r13
 pub const BUF_MAX: usize = 0x200;
 const GEN_OFF: usize = 0x40;     // u32 song generation in the data page, bumped by radio_link
 const NKEYS: u32 = 64;
