@@ -1,6 +1,6 @@
 [package]
 name = "vi_radio"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "A Spotify station on GTA VI's radio wheel (Xbox build 1.0.2.1 under larp), played through the game's own audio"
 license = "MIT"
@@ -22,8 +22,12 @@ windows-sys = { version = "0.59", features = [
 # WinRT media session API (the Spotify link, link.rs); 0.62 is the cached version
 # + WASAPI process loopback (beat.rs: Spotify's audio for the dance tempo); the implement macro needs windows-core
 windows = { version = "0.62", features = ["Media_Control", "Foundation_Collections", "Win32_Foundation", "Win32_Media_Audio",
-  "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_System_Ole", "Win32_UI_Accessibility"] }
+  "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_System_Ole", "Win32_UI_Accessibility",
+  "Win32_Networking_WinHttp"] }
 windows-core = "0.62"
+# self-update (update.rs): the release JSON and the download's SHA-256
+serde_json = "1"
+sha2 = "0.10"
 
 [profile.release]
 opt-level = 2

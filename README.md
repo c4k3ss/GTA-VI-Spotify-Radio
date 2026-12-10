@@ -29,6 +29,7 @@
 * **Song and artists on the wheel** - the title and every artist of what's playing, live
 * **Dances to the beat** - your character's in-car dance follows the real tempo of the song
 * **One DLL** - no script hook, menu or launcher needed; larp loads it from its `mods` folder
+* **Updates itself** - new releases download in the background and load at the next game start (from v0.2.0 on)
 
 ## Requirements
 
@@ -55,6 +56,13 @@ follows. There are no in-game buttons on purpose: the d-pad is the turn signals 
 **Your own icon:** any square picture works. With Python and Pillow:
 `python tools/make_icon.py picture.png icon_rgba.bin`, then replace the file in `mods`.
 
+**Updates:** about a minute into each game, it checks this repository's latest release. A newer `vi_radio.dll` is
+downloaded, checked against the size and SHA-256 GitHub reports for it, and put in place for the next game start; the
+previous one stays as `vi_radio.dll.old` until the new one has run a minute. If a new version doesn't get going (it
+rejects your game build, or a few starts go by without it running a minute), the previous one comes back by itself
+and that version is skipped. To turn updates off, put `auto_update = false` in
+a `vi_radio.toml` file in `mods`. Your own `icon_rgba.bin` is never replaced.
+
 **Uninstall:** delete `vi_radio.dll` and `icon_rgba.bin` from `mods` (and the `vi_radio*` files it wrote there).
 
 ## What It Touches
@@ -68,11 +76,14 @@ follows. There are no in-game buttons on purpose: the d-pad is the turn signals 
   Spotify in the volume mixer yourself).
 * **Spotify's playback**: it plays and pauses Spotify through Windows' media controls (the ones your keyboard's media
   keys use), and reads the song from them and the artists from Spotify's window (UI Automation, read-only). No
-  Spotify account, keys or internet access.
+  Spotify account or keys.
 * **Spotify's mute**: muting Spotify in the volume mixer would silence it in the game too, so it is unmuted while the
   station plays and muted again afterwards.
+* **The internet, for updates only**: once per game start it asks GitHub's API for this repository's latest release
+  and, if there is a newer one, downloads its `vi_radio.dll` from GitHub. Nothing else is fetched, and nothing is sent but a plain
+  HTTPS request (user agent `vi_radio/<version>`). Turned off with `auto_update = false` in `vi_radio.toml`.
 * **Files next to the DLL**: `vi_radio.log` (what it did; look here if something is off), `vi_radio_state.json`,
-  `vi_radio_spotify_volume.txt`.
+  `vi_radio_spotify_volume.txt`; after an update `vi_radio.dll.old` and `vi_radio_update.txt` for a while.
 
 ## How It Works
 

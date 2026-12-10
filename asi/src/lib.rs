@@ -30,6 +30,7 @@ pub mod artists;
 pub mod dance;
 pub mod beat;
 pub mod inject;
+pub mod update;
 
 /// The game build every address in this DLL is for: the Xbox Series master build 1.0.2.1 as larp maps it
 /// (larp-image-b99f876b74d4a77f.dll), by its PE header. Any other build: the DLL logs it and patches nothing.
@@ -177,6 +178,8 @@ unsafe extern "system" fn main_thread(_: *mut core::ffi::c_void) -> u32 {
         return 1;
     }
     INSTANCE = h; ACTIVE.store(true, Ordering::SeqCst);
+    // a just-updated version that keeps failing: the previous one is back from the next start (update.rs)
+    if !update::on_boot() { RUNNING.store(false, Ordering::SeqCst); return 1; }
     let (base, size) = loop {
         if let Some(x) = find_image() { break x; }
         if !nap(1) { RUNNING.store(false, Ordering::SeqCst); return 1; }
@@ -186,11 +189,13 @@ unsafe extern "system" fn main_thread(_: *mut core::ffi::c_void) -> u32 {
     if ts != GAME_TIMESTAMP || size != GAME_SIZE {
         log(&format!("unsupported game build (wanted timestamp {GAME_TIMESTAMP:#x} size {GAME_SIZE:#x}: the Xbox build 1.0.2.1); \
                       nothing patched, the radio stays as it is"));
+        update::on_unsupported();
         RUNNING.store(false, Ordering::SeqCst);
         return 1;
     }
     BUILD_OK.store(true, Ordering::SeqCst);
     let Some(r) = wait_ready(base) else { log("start-up stopped (unload requested or radio object gone)"); RUNNING.store(false, Ordering::SeqCst); return 1; };
+    if !update::on_start() { RUNNING.store(false, Ordering::SeqCst); return 1; }
     let mut s = String::new();
     let _ = write!(s, "radio object {:#x}: stations {} wheel {} current {:#x} radio_on {}", r, game::station_count(r),
                    game::wheel_count(r), game::current_station(r), game::radio_on(r));
@@ -230,6 +235,8 @@ unsafe extern "system" fn main_thread(_: *mut core::ffi::c_void) -> u32 {
     log(&format!("step 2 done: clone {clone:#x}, state file written"));
     // step 5: the Spotify link (play/pause by station, song text, dance gate), in-process
     if tbuf != 0 { link::start(); }
+    // self-update from GitHub releases (installed copies only, see update.rs)
+    update::start();
     // from here on: keep our icon in The Vault's slot (the game streams that icon in when the wheel first shows our
     // row, and may stream it again later) until an unload asks us to stop (vi_link_stop -> QUIT)
     while !QUIT.load(Ordering::SeqCst) {

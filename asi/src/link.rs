@@ -50,6 +50,7 @@ pub unsafe extern "system" fn vi_link_stop(_: *const u64) -> u32 {
         std::thread::sleep(Duration::from_millis(50));
     }
     std::thread::sleep(Duration::from_millis(100)); // its last instructions after clearing RUNNING
+    if !crate::update::stop() { return 1; }
     if !crate::beat::stop() { return 1; }
     STOP.store(true, Ordering::SeqCst);
     let h = match THREAD.lock() { Ok(mut t) => t.take(), Err(_) => return 1 };

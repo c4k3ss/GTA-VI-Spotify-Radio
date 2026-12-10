@@ -1,7 +1,8 @@
 name: Release
 
 # Push a tag like v0.1.0 and this builds vi_radio.dll, makes icon_rgba.bin from assets/icon.png, and attaches
-# vi_radio.zip (both files) and SHA256SUMS.txt to a GitHub release of that tag.
+# vi_radio.zip (both files), vi_radio.dll on its own (what installed copies update themselves from, see
+# asi/src/update.rs) and SHA256SUMS.txt to a GitHub release of that tag.
 
 on:
   push:
@@ -34,6 +35,17 @@ jobs:
         working-directory: asi
         run: cargo test --release --locked
 
+      # an update that does not load cannot roll itself back on players' PCs (asi/src/update.rs): never publish one
+      - name: Check the DLL loads
+        shell: pwsh
+        run: |
+          Add-Type -Namespace W -Name K -MemberDefinition '[DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] public static extern System.IntPtr LoadLibraryW(string path);'
+          $p = (Resolve-Path asi/target/release/vi_radio.dll).Path
+          if ([W.K]::LoadLibraryW($p) -eq [System.IntPtr]::Zero) {
+            Write-Error "vi_radio.dll does not load (error $([System.Runtime.InteropServices.Marshal]::GetLastWin32Error()))"; exit 1
+          }
+          "vi_radio.dll loads"
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -46,8 +58,10 @@ jobs:
           Copy-Item asi/target/release/vi_radio.dll dist/
           python tools/make_icon.py assets/icon.png dist/icon_rgba.bin
           Compress-Archive -Path dist/vi_radio.dll, dist/icon_rgba.bin -DestinationPath vi_radio.zip
-          $h = (Get-FileHash vi_radio.zip -Algorithm SHA256).Hash.ToLower()
-          "$h  vi_radio.zip" | Out-File -Encoding ascii SHA256SUMS.txt
+          $lines = foreach ($f in @("vi_radio.zip", "dist/vi_radio.dll")) {
+            "$((Get-FileHash $f -Algorithm SHA256).Hash.ToLower())  $(Split-Path $f -Leaf)"
+          }
+          $lines | Out-File -Encoding ascii SHA256SUMS.txt
 
       - name: Release
         uses: softprops/action-gh-release@v2
@@ -56,4 +70,5 @@ jobs:
           generate_release_notes: true
           files: |
             vi_radio.zip
+            dist/vi_radio.dll
             SHA256SUMS.txt
