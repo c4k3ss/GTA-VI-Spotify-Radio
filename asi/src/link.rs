@@ -99,6 +99,7 @@ struct Link {
     hold_until: Option<Instant>,    // new song: the old text stays until the list is in or this passes (one change, not two)
     last_early: u32,
     last_carrier: u32,
+    last_sid: u32,
 }
 
 /// Asking Spotify's page again after a miss (a bar check is < 1 ms; artists.rs limits full searches to one a second).
@@ -118,7 +119,7 @@ fn run() {
                        last_song: (String::new(), String::new()), last_err: String::new(),
                        artists: crate::artists::Artists::new(), raw: (String::new(), String::new()), all: None, read_until: None,
                        next_read: Instant::now(), hold_until: None, last_early: 0,
-                       last_carrier: f32::NAN.to_bits() };
+                       last_carrier: f32::NAN.to_bits(), last_sid: 0x10000 };
     while !STOP.load(Ordering::SeqCst) {
         if let Err(e) = l.tick() {
             let s = format!("{e}");
@@ -194,6 +195,11 @@ impl Link {
             log(&format!("songs: {} retune frame(s) given our text (emitter state {}), {early} in all",
                 early.wrapping_sub(self.last_early), songs::EARLY_STATE.load(Ordering::Relaxed)));
             self.last_early = early;
+        }
+        let sid = crate::inject::sound_id();
+        if sid != self.last_sid {
+            if sid <= 0xffff && self.last_sid <= 0xffff { log(&format!("inject: station sound id {:#x} -> {sid:#x}", self.last_sid)); }
+            self.last_sid = sid;
         }
         let cdb = crate::inject::carrier_db();
         if crate::inject::feeding() && !cdb.is_nan() && cdb.to_bits() != self.last_carrier {

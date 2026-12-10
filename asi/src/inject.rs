@@ -66,8 +66,10 @@ const OUT_LATENCY: f64 = 0.03;           // the game's mix -> speakers (guess), 
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 static IMAGE: AtomicUsize = AtomicUsize::new(0);
 static SLOT: AtomicUsize = AtomicUsize::new(0);
-/// Station sound id whose wave players get our audio (0x10000 = none).
-static TARGET: AtomicU32 = AtomicU32::new(0x10000);
+/// Our station (the clone); its wave players get our audio (0 = none). Its sound id (+0x8) is read live: the game
+/// gives the station one the first time it plays (0xffff until then, the value unused wave players carry too, so a
+/// copy taken at start-up matched thousands of other wave players and never ours; 2026-12-10).
+static CLONE: AtomicUsize = AtomicUsize::new(0);
 /// The capture thread writes into the ring (our station is on, Spotify is lowered).
 static FEED: AtomicBool = AtomicBool::new(false);
 /// Capture gain: 1/V_LOW while Spotify is lowered, else 1 (f32 bits). beat.rs multiplies every sample by it.
@@ -111,6 +113,12 @@ pub fn feeding() -> bool { FEED.load(Ordering::Relaxed) }
 
 /// Multiply captured samples by this (1/V_LOW while Spotify is lowered).
 pub fn capture_gain() -> f32 { f(&COMP) }
+
+/// Our station's sound id as the game has it now (0xffff = none yet; 0x10000 = hook not in).
+pub fn sound_id() -> u32 {
+    let clone = CLONE.load(Ordering::Relaxed);
+    if clone == 0 { 0x10000 } else { unsafe { core::ptr::read_unaligned((clone + ST_SOUND_ID) as *const u16) as u32 } }
+}
 
 /// Headroom (dB) of the carrier song our audio last went out on; NaN before the first block.
 pub fn carrier_db() -> f32 { f(&CARRIER_DB) }
@@ -181,8 +189,10 @@ unsafe fn build(blk: &mut [f32; FRAMES * 3]) {
 }
 
 unsafe fn replace(wp: usize) {
-    let target = TARGET.load(Ordering::Relaxed);
-    if target > 0xffff || (core::ptr::read_unaligned((wp + WP_SOUND_ID) as *const u16) as u32) != target { return; }
+    let clone = CLONE.load(Ordering::Relaxed);
+    if clone == 0 { return; }
+    let target = core::ptr::read_unaligned((clone + ST_SOUND_ID) as *const u16);
+    if target == 0xffff || core::ptr::read_unaligned((wp + WP_SOUND_ID) as *const u16) != target { return; }
     let image = IMAGE.load(Ordering::Relaxed);
     let g = rq(image + G_OUT); if g == 0 { return; }
     let ob = rq(g + OUT_BUFS); if ob == 0 { return; }
@@ -266,12 +276,13 @@ pub unsafe fn install(image: usize, clone: usize) -> Result<(), String> {
     }
     IMAGE.store(image, Ordering::SeqCst);
     SLOT.store(slot, Ordering::SeqCst);
-    TARGET.store(sid, Ordering::SeqCst);
+    CLONE.store(clone, Ordering::SeqCst);
     if !write_slot(slot, generate_hook as *const () as usize) { return Err("VirtualProtect on the vtable failed".into()); }
     INSTALLED.store(true, Ordering::SeqCst);
     // the carrier: let our station's music stream be created (we overwrite everything it plays)
     crate::silence::set_pass(true);
-    log(&format!("inject: wave player hook in (vtable image+{VT_WAVE_PLAYER:#x}), station sound id {sid:#x}, guard passes the clone's streams"));
+    let when = if sid == 0xffff { " (none yet: the game gives one when the station first plays)" } else { "" };
+    log(&format!("inject: wave player hook in (vtable image+{VT_WAVE_PLAYER:#x}), station sound id {sid:#x}{when}, guard passes the clone's streams"));
     Ok(())
 }
 
@@ -282,7 +293,7 @@ pub unsafe fn teardown() {
     crate::silence::set_pass(false);
     let image = IMAGE.load(Ordering::SeqCst);
     write_slot(SLOT.load(Ordering::SeqCst), image + FN_GENERATE);
-    TARGET.store(0x10000, Ordering::SeqCst);
+    CLONE.store(0, Ordering::SeqCst);
     let t0 = Instant::now();
     while INFLIGHT.load(Ordering::SeqCst) != 0 && t0.elapsed() < Duration::from_millis(500) { std::thread::sleep(Duration::from_millis(1)); }
     std::thread::sleep(Duration::from_millis(20)); // a call that read the slot just before the write
