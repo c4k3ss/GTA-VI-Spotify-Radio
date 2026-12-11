@@ -1,5 +1,7 @@
 //! Step 3: a custom wheel icon. The wheel resolves a row's 64-bit icon key through the asset registry to a texture
 //! slot index (`g_tex_mip_slots`, 16-byte entries {texture, refs, flags}) and draws that texture's view (+0x28).
+//! The open wheel can retain that texture/view, so they stay stable; covers change the view's descriptor pointer
+//! (+0x18), never the descriptor records or resources a submitted draw might still use.
 //! We create our own texture with the title's creation thunk (larp's `tex_create_thunk(owner, desc, 1, 2, placement,
 //! bind, 0, clear, 0, 0)`), placed over a buffer of ours holding 256x256 RGBA8 pixels in row-major layout (bind bit 5
 //! -> D3D layout word 1 = linear, which larp uploads without detiling), then swap The Vault's slot (an off-wheel
@@ -19,9 +21,13 @@ pub const G_SLOTS: usize = 0x9c3e108;       // g_tex_mip_slots: pointer to the 1
 pub const VAULT_ICON_KEY: u64 = 0x718dc4e912037335;
 pub const W: usize = 256; pub const H: usize = 256; pub const PIXELS: usize = W * H * 4;
 
-/// The texture keep() puts in The Vault's slot: the Spotify icon (ICON_TEX) or the song's cover (art.rs).
+/// Desired content: the base Spotify texture or a cover. The slot itself always holds ICON_TEX.
 pub static TEX: AtomicUsize = AtomicUsize::new(0);
 pub static ICON_TEX: AtomicUsize = AtomicUsize::new(0);
+// Original descriptor record of the stable view, restored when a song has no artwork.
+static ICON_RECORD: AtomicUsize = AtomicUsize::new(0);
+// Keep the base pixels alive, but create their texture only once the wheel's donor slot is loaded.
+static ICON_BUF: AtomicUsize = AtomicUsize::new(0);
 pub static SLOT_ENTRY: AtomicUsize = AtomicUsize::new(0);
 pub static OLD_TEX: AtomicUsize = AtomicUsize::new(0);
 pub static OLD_ROW_ICON: AtomicUsize = AtomicUsize::new(0);
@@ -125,6 +131,20 @@ unsafe fn create_over(image: usize, buf: usize) -> usize {
 
 fn ours(t: usize) -> bool { OURS.lock().map(|o| o.contains(&t)).unwrap_or(false) }
 
+/// The game's draw path (image+0x3a0c3) reads texture+0x28 -> view+0x18 -> descriptor record.
+unsafe fn view_record(texture: usize) -> usize {
+    if texture == 0 { return 0; }
+    let view = rq(texture + 0x28);
+    if view == 0 { 0 } else { rq(view + 0x18) }
+}
+
+/// One aligned pointer swap. Cached texture/view pointers remain valid; old descriptor records stay untouched.
+unsafe fn retarget_view(view: usize, record: usize) -> bool {
+    if view == 0 || record == 0 || rq(view + 0x18) == record { return false; }
+    wq(view + 0x18, record);
+    true
+}
+
 /// art.rs: show this cover (`hash` of its pixels; 256x256 RGBA8, PIXELS bytes) on the wheel, or the Spotify icon again
 /// (None). keep() does it.
 pub fn show_art(cover: Option<(u64, Vec<u8>)>) {
@@ -180,7 +200,7 @@ unsafe fn art(image: usize) {
     c.hash = 0; c.tex = 0;
     std::ptr::copy_nonoverlapping(px.as_ptr(), c.buf as *mut u8, PIXELS);
     let t = create_over(image, c.buf);
-    if t == 0 { log("icon: cover texture not made; the wheel keeps what it shows"); return; }
+    if t == 0 || view_record(t) == 0 { log("icon: cover texture/view not ready; not cached, the wheel keeps what it shows"); return; }
     *c = Cover { hash, buf: c.buf, tex: t, used: now };
     a.shown = Some(hash);
     TEX.store(t, Ordering::SeqCst);
@@ -190,10 +210,33 @@ unsafe fn art(image: usize) {
 /// Keep our texture in The Vault's slot (lib.rs calls this a few times a second): swap it in once the game has
 /// streamed the icon in, again if the game reloads it or gives it another slot; forget the slot if it is released.
 pub unsafe fn keep(image: usize) {
-    if TEX.load(Ordering::SeqCst) == 0 { return; }
+    if ICON_BUF.load(Ordering::SeqCst) == 0 { return; }
     tls_ready(image);
+    if ICON_TEX.load(Ordering::SeqCst) == 0 {
+        // A non-null texture from startup need not be usable when the wheel starts streaming. Create it at the
+        // same point we can actually publish it, after the game's original slot has finished loading.
+        if vault_entry(image).is_none() { return; }
+        let buf = ICON_BUF.load(Ordering::SeqCst);
+        let t = create_over(image, buf);
+        if t == 0 { log("icon: texture creation failed after the wheel loaded; disabling icon"); ICON_BUF.store(0, Ordering::SeqCst); return; }
+        let record = view_record(t);
+        if record == 0 { log("icon: base texture view not ready; disabling icon"); ICON_BUF.store(0, Ordering::SeqCst); return; }
+        ICON_RECORD.store(record, Ordering::SeqCst);
+        ICON_TEX.store(t, Ordering::SeqCst);
+        TEX.store(t, Ordering::SeqCst);
+        // Publish the base by itself first. A cover already queued during startup must not be created and cached
+        // in the same tick as the initial texture/slot setup (the first cover could otherwise stay blank forever).
+        if let Ok(mut a) = ART.lock() { a.at = Some(Instant::now()); }
+        log(&format!("icon: wheel loaded; texture {t:#x} created over pixels {buf:#x}"));
+        probe::dump(image, t, 0x70, "icon: texture");
+    }
     art(image);
-    let t = TEX.load(Ordering::SeqCst);
+    let content = TEX.load(Ordering::SeqCst);
+    let t = ICON_TEX.load(Ordering::SeqCst); // stable texture, including while the menu remains open
+    let record = if content == t { ICON_RECORD.load(Ordering::SeqCst) } else { view_record(content) };
+    if retarget_view(rq(t + 0x28), record) {
+        log(&format!("icon: live view -> descriptor {record:#x} (content {content:#x})"));
+    }
     let e = SLOT_ENTRY.load(Ordering::SeqCst);
     match vault_entry(image) {
         Some(ne) => {
@@ -211,16 +254,30 @@ pub unsafe fn keep(image: usize) {
     }
 }
 
-/// Make our texture and point our wheel row at The Vault's icon key; the slot swap itself is keep()'s job.
+/// A valid legacy/custom RGBA file wins; missing or broken overrides use the embedded PNG.
+fn load_pixels(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    match std::fs::read(path) {
+        Ok(data) if data.len() == PIXELS => return Ok(data),
+        Ok(data) => log(&format!("icon: {} has {} bytes, want {PIXELS}; using built-in icon", path.display(), data.len())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
+        Err(e) => log(&format!("icon: {}: {e}; using built-in icon", path.display())),
+    }
+    crate::art::decode_icon(include_bytes!("../../assets/icon.png"))
+        .map_err(|e| format!("built-in icon: {e}"))?
+        .ok_or_else(|| "built-in icon: no usable picture".to_string())
+}
+
+/// Prepare the pixels and point our row at The Vault's icon key; keep() creates the texture once its slot is loaded.
 #[no_mangle]
 pub unsafe extern "system" fn vi_icon_install(_: *const u64) -> u32 {
     if !crate::build_ok() { return 1; }
     let image = match crate::find_image() { Some((b, _)) => b, None => return 1 };
     let r = radio_object(image); if r == 0 { return 2; }
-    if TEX.load(Ordering::SeqCst) != 0 { log("icon: already installed"); return 0; }
-    // pixels: asi/out/icon_rgba.bin next to the DLL
+    if ICON_BUF.load(Ordering::SeqCst) != 0 { log("icon: already installed or waiting for the wheel"); return 0; }
     let path = crate::our_dir().join("icon_rgba.bin");
-    let data = match std::fs::read(&path) { Ok(d) if d.len() == PIXELS => d, Ok(d) => { log(&format!("icon: {} has {} bytes, want {PIXELS}", path.display(), d.len())); return 3; } Err(e) => { log(&format!("icon: {e}")); return 3; } };
+    let data = match load_pixels(&path) { Ok(data) => data, Err(e) => { log(&format!("icon: {e}")); return 3; } };
+    use sha2::{Digest, Sha256};
+    log(&format!("icon: {} pixels SHA-256 {:x}", if path.is_file() { "override/fallback" } else { "built-in" }, Sha256::digest(&data)));
     // the title's thread-local block, as larp makes it before calling title code from its own threads
     tls_ready(image);
     // our row must exist before anything is made, so a failed try leaves nothing behind (lib.rs retries 8)
@@ -240,34 +297,83 @@ pub unsafe extern "system" fn vi_icon_install(_: *const u64) -> u32 {
     }
     spare_used("desc (d3d)", &desc, DESC.len());
     if d3d[11] != 0x100 { log("icon: layout word is not 0x100 (linear); not creating"); return 9; }
-    let t = create_over(image, buf);
-    log(&format!("icon: tex_create_thunk -> {t:#x} (pixels at {buf:#x})"));
-    if t == 0 { return 5; }
-    probe::dump(image, t, 0x70, "icon: texture");
-    let view = rq(t + 0x28);
-    if view != 0 { probe::dump(image, view, 0x20, "icon: view object"); }
-    ICON_TEX.store(t, Ordering::SeqCst);
-    TEX.store(t, Ordering::SeqCst);
+    ICON_BUF.store(buf, Ordering::SeqCst);
     // our wheel row: The Vault's icon key (showing the row is what makes the game stream that icon in)
     if rq(row + 8) != VAULT_ICON_KEY as usize { OLD_ROW_ICON.store(rq(row + 8), Ordering::SeqCst); }
     wq(row + 8, VAULT_ICON_KEY as usize); set_changed(r);
     log(&format!("icon: row {row:#x} icon key -> {VAULT_ICON_KEY:#x}"));
     // the slot: now if The Vault's icon is already loaded (a reload mid-game), else as soon as it is
     keep(image);
-    if SLOT_ENTRY.load(Ordering::SeqCst) == 0 { log("icon: The Vault's icon not loaded yet; swapping in ours once the wheel shows it"); }
+    if SLOT_ENTRY.load(Ordering::SeqCst) == 0 { log("icon: The Vault's icon not loaded yet; creating and swapping in ours once the wheel shows it"); }
     0
 }
 
 /// Undo the swap (the texture itself stays; nothing frees it).
 #[no_mangle]
 pub unsafe extern "system" fn vi_icon_remove(_: *const u64) -> u32 {
-    // never installed (no icon file, or start-up stopped early, e.g. on another game build): touch nothing
+    // never installed (icon decoding failed, or start-up stopped early, e.g. on another game build): touch nothing
     if TEX.load(Ordering::SeqCst) == 0 && SLOT_ENTRY.load(Ordering::SeqCst) == 0 && OLD_ROW_ICON.load(Ordering::SeqCst) == 0 { return 0; }
     let image = match crate::find_image() { Some((b, _)) => b, None => return 1 };
     let r = radio_object(image); if r == 0 { return 2; }
+    let display = ICON_TEX.load(Ordering::SeqCst);
+    if display != 0 { retarget_view(rq(display + 0x28), ICON_RECORD.load(Ordering::SeqCst)); }
     let e = SLOT_ENTRY.swap(0, Ordering::SeqCst);
     if e != 0 { wq(e, OLD_TEX.load(Ordering::SeqCst)); }
     if let Some(row) = our_row(r) { let old = OLD_ROW_ICON.load(Ordering::SeqCst); if old != 0 { wq(row + 8, old); set_changed(r); } }
     log("icon: removed (slot + row restored)");
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_view_changes_content_without_replacing_its_identity() {
+        // A draw already submitted with the old descriptor must still have its old content.
+        let old_record = [11usize; 4];
+        let new_record = [22usize; 4];
+        let old = old_record.as_ptr() as usize;
+        let new = new_record.as_ptr() as usize;
+        let mut view = [0usize, 123, 456, old];
+        let cached_view = view.as_mut_ptr() as usize;
+        let queued_draw_record = view[3];
+        unsafe {
+            assert!(retarget_view(cached_view, new));
+            assert_eq!(view, [0, 123, 456, new]);
+            assert_eq!(*(queued_draw_record as *const usize), 11);
+            assert_eq!(*(view[3] as *const usize), 22);
+            assert!(!retarget_view(cached_view, new));
+            assert!(!retarget_view(cached_view, 0));
+            assert!(retarget_view(cached_view, old)); // no cover -> original Spotify descriptor
+            assert_eq!(view[3], old);
+        }
+        assert_eq!(old_record, [11; 4]);
+        assert_eq!(new_record, [22; 4]);
+    }
+
+    #[test]
+    fn embedded_icon_and_optional_overrides() {
+        let dir = std::env::temp_dir().join(format!("vi-radio-icon-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&dir).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+        let _cleanup = Cleanup(dir.clone());
+        let path = dir.join("icon_rgba.bin");
+        let built_in = load_pixels(&path).expect("missing override uses embedded PNG on a fresh thread");
+        assert_eq!(built_in.len(), PIXELS);
+        // SHA-256 of assets/icon.png's original RGBA pixels, identical to the legacy make_icon.py output.
+        use sha2::{Digest, Sha256};
+        assert_eq!(format!("{:x}", Sha256::digest(&built_in)),
+            "b019615b7fd3b1c23531c7cfd9be1d501642f887399d83e9c39d7dc759f34e97",
+            "embedded decoder must preserve the working legacy icon byte for byte");
+        assert!(built_in.iter().skip(3).step_by(4).any(|&a| a < 255), "icon transparency is preserved");
+        let custom = vec![37; PIXELS];
+        std::fs::write(&path, &custom).unwrap();
+        assert_eq!(load_pixels(&path).unwrap(), custom, "valid custom icon wins unchanged");
+        std::fs::write(&path, [1, 2, 3]).unwrap();
+        assert_eq!(load_pixels(&path).unwrap(), built_in, "invalid size falls back");
+        assert_eq!(load_pixels(&dir).unwrap(), built_in, "unreadable override falls back");
+    }
 }

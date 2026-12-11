@@ -73,10 +73,20 @@ fn opted_out(toml: &str) -> bool {
     })
 }
 
-/// `(major, minor, patch)` of `1.2.3` or `v1.2.3`.
-fn parse_version(s: &str) -> Option<(u64, u64, u64)> {
-    let mut it = s.trim().trim_start_matches('v').split('.').map(|p| p.parse::<u64>().ok());
-    let v = (it.next()??, it.next()??, it.next()??);
+/// Stable versions sort after release candidates with the same major/minor/patch.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Stage { Rc(u64), Stable }
+
+/// The release tags we publish: `1.2.3`, `v1.2.3`, or either with `-rc.N`.
+fn parse_version(s: &str) -> Option<(u64, u64, u64, Stage)> {
+    let s = s.trim().trim_start_matches('v');
+    let (base, stage) = match s.split_once("-rc.") {
+        Some((base, rc)) if !rc.is_empty() && rc.bytes().all(|b| b.is_ascii_digit()) => (base, Stage::Rc(rc.parse().ok()?)),
+        Some(_) => return None,
+        None => (s, Stage::Stable),
+    };
+    let mut it = base.split('.').map(|p| p.parse::<u64>().ok());
+    let v = (it.next()??, it.next()??, it.next()??, stage);
     if it.next().is_some() { return None; }
     Some(v)
 }
@@ -280,7 +290,11 @@ struct Release { tag: String, path: String, size: u64, sha256: String }
 fn parse_release(json: &[u8], asset: &str) -> Result<Option<Release>, String> {
     let v: serde_json::Value = serde_json::from_slice(json).map_err(|e| format!("bad JSON: {e}"))?;
     let tag = v["tag_name"].as_str().ok_or("no tag_name")?.to_string();
-    if parse_version(&tag).is_none() { return Err(format!("tag {tag:?} is not a version")); }
+    let version = parse_version(&tag).ok_or_else(|| format!("tag {tag:?} is not a version"))?;
+    // Auto-update stays on stable releases, even when this installed build is a manually selected RC.
+    if v["prerelease"].as_bool() == Some(true) || v["draft"].as_bool() == Some(true) || matches!(version.3, Stage::Rc(_)) {
+        return Ok(None);
+    }
     let Some(a) = v["assets"].as_array().and_then(|a| a.iter().find(|x| x["name"].as_str() == Some(asset))) else { return Ok(None) };
     let url = a["browser_download_url"].as_str().ok_or("asset without a URL")?;
     // only this repository's own release download for this very tag
@@ -483,6 +497,14 @@ mod tests {
         assert!(!newer("v0.1.0", "0.2.0"));
         assert!(!newer("latest", "0.1.0"));
         assert!(!newer("v0.2.0.1", "0.1.0"));
+        assert!(!newer("v0.3.1", "0.3.2-rc.1"));
+        assert!(newer("v0.3.2", "0.3.2-rc.1"));
+        assert!(newer("v0.3.2-rc.2", "0.3.2-rc.1"));
+        assert!(newer("v0.3.2-rc.10", "0.3.2-rc.2"));
+        assert!(!newer("v0.3.2-rc.1", "0.3.2"));
+        assert!(!newer("v0.3.2-rc.no", "0.3.1"));
+        assert!(!newer("v0.3.2-rc.1.2", "0.3.1"));
+        assert!(parse_version("0.3.2-rc.1").is_some());
     }
 
     #[test]
@@ -540,6 +562,20 @@ mod tests {
         assert!(boot_check(&dir, &me, "0.2.0"));
         assert!(!dir.join("vi_radio.asi.bad").exists());
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn auto_update_rejects_prereleases_and_drafts() {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let stable = release_json("v0.3.2", "https://github.com/c4k3ss/GTA-VI-Spotify-Radio/releases/download/v0.3.2/vi_radio.dll", &digest);
+        assert!(parse_release_dll(&stable).unwrap().is_some());
+        for field in ["prerelease", "draft"] {
+            let mut json: serde_json::Value = serde_json::from_slice(&stable).unwrap();
+            json[field] = true.into();
+            assert!(parse_release_dll(&serde_json::to_vec(&json).unwrap()).unwrap().is_none());
+        }
+        let rc = release_json("v0.3.2-rc.1", "https://github.com/c4k3ss/GTA-VI-Spotify-Radio/releases/download/v0.3.2-rc.1/vi_radio.dll", &digest);
+        assert!(parse_release_dll(&rc).unwrap().is_none()); // reject RC tags even if GitHub's flag were missing
     }
 
     #[test]

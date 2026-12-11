@@ -1,6 +1,6 @@
 [package]
 name = "vi_radio"
-version = "0.3.1"
+version = "0.3.2-rc.1"
 edition = "2021"
 description = "A Spotify station on GTA VI's radio wheel (Xbox build 1.0.2.1 under larp), played through the game's own audio"
 license = "MIT"
@@ -32,4 +32,4 @@ sha2 = "0.10"
 [profile.release]
 opt-level = 2
 debug = 1
-panic = "abort"
+panic = "unwind" # a panic ends only its own thread, not the game (lib.rs log_panics)

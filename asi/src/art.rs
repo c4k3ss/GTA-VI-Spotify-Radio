@@ -12,7 +12,7 @@ use windows::Graphics::Imaging::{
     ColorManagementMode, ExifOrientationMode,
 };
 use windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties as Props;
-use windows::Storage::Streams::{DataReader, IRandomAccessStream};
+use windows::Storage::Streams::{DataReader, DataWriter, InMemoryRandomAccessStream, IRandomAccessStream};
 use windows_core::Interface;
 
 /// When a song's cover is read, after the song is seen. The last read decides "no cover".
@@ -67,7 +67,7 @@ impl Art {
             Some((raw, stream)) => {
                 // the same bytes as the last decode, and that cover on the wheel: nothing to do
                 if self.decoded.is_some_and(|(r, p)| r == raw && crate::icon::art_target() == Some(p)) { return Ok(Some(None)); }
-                Ok(decode(&stream)?.map(|px| Some((raw, px))))
+                Ok(decode(&stream, true)?.map(|px| Some((raw, px))))
             }
         });
         match r {
@@ -104,8 +104,34 @@ fn thumbnail(props: &Props) -> windows::core::Result<Option<(u64, IRandomAccessS
     Ok(Some((h, stream.cast()?)))
 }
 
-/// A thumbnail as 256x256 opaque RGBA8, row-major (None: no usable picture).
-fn decode(stream: &IRandomAccessStream) -> windows::core::Result<Option<Vec<u8>>> {
+/// Decode the built-in station PNG on the calling thread, preserving its transparency.
+/// The startup thread does not otherwise use COM; balance our initialization after all WinRT objects drop.
+pub(crate) fn decode_icon(bytes: &[u8]) -> windows::core::Result<Option<Vec<u8>>> {
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+    let initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    if initialized == windows::Win32::Foundation::RPC_E_CHANGED_MODE {
+        // A development caller may already be STA. Keep its apartment and decode on a fresh MTA worker instead.
+        let failed = |message: String| windows::core::Error::new(windows::core::HRESULT(0x80004005u32 as i32), message);
+        return std::thread::scope(|scope| {
+            let worker = std::thread::Builder::new().name("icon decode".to_string())
+                .spawn_scoped(scope, || decode_icon(bytes)).map_err(|e| failed(format!("icon worker: {e}")))?;
+            worker.join().map_err(|_| failed("icon worker panicked".to_string()))?
+        });
+    }
+    initialized.ok()?;
+    struct Apartment;
+    impl Drop for Apartment { fn drop(&mut self) { unsafe { CoUninitialize(); } } }
+    let _apartment = Apartment;
+    let stream = InMemoryRandomAccessStream::new()?;
+    let writer = DataWriter::CreateDataWriter(&stream)?;
+    writer.WriteBytes(bytes)?;
+    writer.StoreAsync()?.join()?;
+    writer.DetachStream()?;
+    decode(&stream.cast()?, false)
+}
+
+/// A picture as 256x256 RGBA8, row-major (None: no usable picture).
+fn decode(stream: &IRandomAccessStream, opaque: bool) -> windows::core::Result<Option<Vec<u8>>> {
     stream.Seek(0)?;
     let dec = BitmapDecoder::CreateAsync(stream)?.join()?;
     let (w, h) = (dec.PixelWidth()?, dec.PixelHeight()?);
@@ -122,7 +148,7 @@ fn decode(stream: &IRandomAccessStream) -> windows::core::Result<Option<Vec<u8>>
         .join()?.DetachPixelData()?;
     if data.len() != crate::icon::PIXELS { return Ok(None); }
     let mut px = data.to_vec();
-    for a in px.iter_mut().skip(3).step_by(4) { *a = 255; } // opaque, as the Spotify icon
+    if opaque { for a in px.iter_mut().skip(3).step_by(4) { *a = 255; } } // album covers stay opaque
     Ok(Some(px))
 }
 
@@ -144,6 +170,20 @@ fn hash(px: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_icon_from_sta() {
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap(); }
+        struct Apartment;
+        impl Drop for Apartment { fn drop(&mut self) { unsafe { CoUninitialize(); } } }
+        let _apartment = Apartment;
+        let pixels = decode_icon(include_bytes!("../../assets/icon.png")).unwrap().unwrap();
+        assert_eq!(pixels.len(), crate::icon::PIXELS);
+        // The helper must leave the caller's STA initialized, without changing its apartment.
+        assert_eq!(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }, windows::core::HRESULT(1));
+        unsafe { CoUninitialize(); }
+    }
 
     #[test]
     fn crops_to_the_middle_square() {
@@ -181,7 +221,7 @@ mod live {
             let t0 = std::time::Instant::now();
             let (raw, stream) = super::thumbnail(&p).unwrap().expect("a thumbnail");
             let t1 = t0.elapsed();
-            let px = super::decode(&stream).unwrap();
+            let px = super::decode(&stream, true).unwrap();
             println!("{} / {}: bytes hash {raw:#x} read in {t1:?}; {:?} decoded in {:?}", p.Title().unwrap(), p.Artist().unwrap(),
                      px.as_ref().map(|v| v.len()), t0.elapsed() - t1);
             let (raw2, _) = super::thumbnail(&p).unwrap().unwrap();

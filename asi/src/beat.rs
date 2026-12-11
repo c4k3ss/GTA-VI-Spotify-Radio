@@ -11,7 +11,7 @@
 //! Unload: stop() waits for the thread; called from vi_link_stop before FreeLibrary.
 use crate::log;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::core::{implement, Interface, Ref, HRESULT, IUnknown};
@@ -21,7 +21,7 @@ use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, IAgileObject, IAgileObject_Impl, COINIT_MULTITHREADED};
 use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
-use windows_sys::Win32::System::Threading::{CreateEventW, OpenProcess, SetEvent, WaitForSingleObject, PROCESS_SYNCHRONIZE};
+use windows_sys::Win32::System::Threading::{CreateEventW, GetCurrentThreadId, OpenProcess, SetEvent, WaitForSingleObject, PROCESS_SYNCHRONIZE};
 
 const SR: u32 = 48000;
 const N: usize = 1024;           // FFT size (21 ms)
@@ -43,6 +43,42 @@ pub static BEAT_AT: AtomicU64 = AtomicU64::new(0);
 pub static UPDATED: AtomicU64 = AtomicU64::new(0);
 static STOP: AtomicBool = AtomicBool::new(false);
 static THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+/// The capture stopped for good after bugs of ours (run): nothing feeds the game any more, so link.rs must not lower
+/// Spotify (it would be heard nowhere); it is heard from the desktop instead.
+static DEAD: AtomicBool = AtomicBool::new(false);
+static CAPTURE_READY: AtomicBool = AtomicBool::new(false);
+// An activation may finish after our 30s wait expires. Its callback owns the event and keeps unload blocked.
+static ACTIVATIONS: AtomicU32 = AtomicU32::new(0);
+// Once an activation is abandoned or finalized off-thread, COM cleanup may still execute DLL code after a count
+// reaches zero. Conservatively keep this session loaded; only exiting the game resets this sticky guard.
+static UNLOAD_BLOCKED: AtomicBool = AtomicBool::new(false);
+/// Panics in the capture (lib.rs log_panics) restarted with a fresh tracker before it stops for good.
+const RESTARTS: u32 = 3;
+
+pub fn available() -> bool { CAPTURE_READY.load(Ordering::SeqCst) && !DEAD.load(Ordering::SeqCst) }
+
+struct CaptureReady<'a>(&'a AtomicBool);
+impl<'a> CaptureReady<'a> {
+    fn new(ready: &'a AtomicBool) -> Self { ready.store(true, Ordering::SeqCst); Self(ready) }
+}
+impl Drop for CaptureReady<'_> {
+    fn drop(&mut self) { self.0.store(false, Ordering::SeqCst); }
+}
+
+fn activations_idle() -> bool { ACTIVATIONS.load(Ordering::SeqCst) == 0 }
+// Read the count FIRST: observing its final decrement must also observe the preceding sticky block.
+fn can_unload() -> bool { activations_idle() && !UNLOAD_BLOCKED.load(Ordering::SeqCst) }
+
+struct ActivationWait<'a> { blocked: &'a AtomicBool, completed: bool }
+impl Drop for ActivationWait<'_> {
+    fn drop(&mut self) { if !self.completed { self.blocked.store(true, Ordering::SeqCst); } }
+}
+
+/// Marks the capture dead when the thread unwinds past run's own catch (a panic outside capture()).
+struct DeadOnPanic;
+impl Drop for DeadOnPanic {
+    fn drop(&mut self) { if std::thread::panicking() { DEAD.store(true, Ordering::SeqCst); } }
+}
 
 /// Seconds on the QPC clock (the clock WASAPI stamps its packets with).
 pub fn now_s() -> f64 {
@@ -65,6 +101,8 @@ pub fn start() {
     let mut t = match THREAD.lock() { Ok(t) => t, Err(_) => return };
     if t.is_some() { return; }
     STOP.store(false, Ordering::SeqCst);
+    DEAD.store(false, Ordering::SeqCst);
+    CAPTURE_READY.store(false, Ordering::SeqCst);
     match std::thread::Builder::new().name("vi_radio beat".into()).spawn(run) {
         Ok(h) => { *t = Some(h); log("beat: thread started"); }
         Err(e) => log(&format!("beat: thread spawn failed: {e}")),
@@ -75,7 +113,7 @@ pub fn start() {
 pub fn stop() -> bool {
     STOP.store(true, Ordering::SeqCst);
     let h = match THREAD.lock() { Ok(mut t) => t.take(), Err(_) => return false };
-    let Some(h) = h else { return true };
+    let Some(h) = h else { return can_unload() };
     use std::os::windows::io::AsRawHandle;
     if unsafe { WaitForSingleObject(h.as_raw_handle() as _, 5000) } != WAIT_OBJECT_0 {
         log("beat: thread did not stop within 5 s");
@@ -84,10 +122,11 @@ pub fn stop() -> bool {
     }
     let _ = h.join();
     log("beat: thread stopped");
+    if !can_unload() { log("beat: audio activation pending or abandoned; keeping DLL loaded until game exit"); return false; }
     true
 }
 
-pub fn running() -> bool { THREAD.try_lock().map(|t| t.is_some()).unwrap_or(true) }
+pub fn running() -> bool { !can_unload() || THREAD.try_lock().map(|t| t.is_some()).unwrap_or(true) }
 
 fn nap(ms: u64) -> bool {
     let t0 = Instant::now();
@@ -99,10 +138,12 @@ fn nap(ms: u64) -> bool {
 }
 
 fn run() {
+    let _dead = DeadOnPanic;
     unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
     let mut dsp = Dsp::new();
     let mut last_err = String::new();
     let mut announced = 0u32;
+    let mut restarts = 0u32;
     while !STOP.load(Ordering::SeqCst) {
         let Some(pid) = spotify_root() else {
             if announced != 1 { log("beat: Spotify is not running; waiting"); announced = 1; }
@@ -110,11 +151,24 @@ fn run() {
             continue;
         };
         if announced != pid { log(&format!("beat: capturing Spotify's audio (process tree of pid {pid})")); announced = pid; }
-        match unsafe { capture(pid, &mut dsp) } {
-            Ok(()) => {}
-            Err(e) => {
+        // a panic in here (logged by the hook) drops the capture's COM objects on the way out; the tracker it left
+        // half-updated is replaced
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { capture(pid, &mut dsp) })) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
                 if e != last_err { log(&format!("beat: capture error: {e}")); last_err = e; }
                 if !nap(2000) { break; }
+            }
+            Err(_) => {
+                restarts += 1;
+                if restarts > RESTARTS {
+                    DEAD.store(true, Ordering::SeqCst);
+                    log("beat: capture stopped after repeated bugs; Spotify is heard from the desktop, not through the game");
+                    break;
+                }
+                log(&format!("beat: capture restarted after the bug above ({restarts} of {RESTARTS})"));
+                dsp = Dsp::new();
+                if !nap(1000) { break; }
             }
         }
     }
@@ -142,11 +196,37 @@ fn spotify_root() -> Option<u32> {
     procs.iter().find(|(_, parent)| !procs.iter().any(|(p, _)| p == parent)).map(|(p, _)| *p)
 }
 
+/// Shared by the waiting capture thread and the COM completion handler. A late callback still owns a valid event.
+struct Activation { event: usize, owner: u32 }
+impl Activation {
+    fn new() -> Result<Arc<Self>, String> {
+        let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) } as usize;
+        if event == 0 { return Err("CreateEvent for activation failed".into()); }
+        ACTIVATIONS.fetch_add(1, Ordering::SeqCst);
+        Ok(Arc::new(Self { event, owner: unsafe { GetCurrentThreadId() } }))
+    }
+}
+impl Drop for Activation {
+    fn drop(&mut self) {
+        // If a Windows callback drops the last Arc, its COM Release epilogue still follows this destructor.
+        if unsafe { GetCurrentThreadId() } != self.owner { UNLOAD_BLOCKED.store(true, Ordering::SeqCst); }
+        unsafe { CloseHandle(self.event as _); }
+        ACTIVATIONS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 #[implement(IActivateAudioInterfaceCompletionHandler, IAgileObject)]
-struct Done(usize);
+struct Done(Arc<Activation>);
+impl Drop for Done {
+    fn drop(&mut self) {
+        // Mark before the handler's Arc field and generated COM Release epilogue run, even if the waiter still
+        // holds another Arc. A zero Activation count later must never re-enable unload after off-thread cleanup.
+        if unsafe { GetCurrentThreadId() } != self.0.owner { UNLOAD_BLOCKED.store(true, Ordering::SeqCst); }
+    }
+}
 impl IActivateAudioInterfaceCompletionHandler_Impl for Done_Impl {
     fn ActivateCompleted(&self, _op: Ref<IActivateAudioInterfaceAsyncOperation>) -> windows::core::Result<()> {
-        unsafe { SetEvent(self.0 as _); }
+        unsafe { SetEvent(self.0.event as _); }
         Ok(())
     }
 }
@@ -160,15 +240,21 @@ struct BlobVariant { vt: u16, r1: u16, r2: u16, r3: u16, cb: u32, _pad: u32, p: 
 unsafe fn capture(pid: u32, dsp: &mut Dsp) -> Result<(), String> {
     let proc_h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
     if proc_h.is_null() { return Err(format!("OpenProcess({pid}) failed")); }
-    let done = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
     let ev = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
-    let r = capture_with(pid, proc_h as usize, done as usize, ev as usize, dsp);
-    CloseHandle(ev); CloseHandle(done); CloseHandle(proc_h);
-    r
+    let _close = Handles([ev, proc_h]); // also when a panic leaves capture_with (run restarts the capture)
+    capture_with(pid, proc_h as usize, ev as usize, dsp)
 }
 
-unsafe fn capture_with(pid: u32, proc_h: usize, done: usize, ev: usize, dsp: &mut Dsp) -> Result<(), String> {
-    if done == 0 || ev == 0 { return Err("CreateEvent failed".into()); }
+/// Closes capture()'s handles on every way out of it.
+struct Handles([windows_sys::Win32::Foundation::HANDLE; 2]);
+impl Drop for Handles {
+    fn drop(&mut self) { for &h in &self.0 { if !h.is_null() { unsafe { CloseHandle(h); } } } }
+}
+
+unsafe fn capture_with(pid: u32, proc_h: usize, ev: usize, dsp: &mut Dsp) -> Result<(), String> {
+    if ev == 0 { return Err("CreateEvent failed".into()); }
+    let activation = Activation::new()?;
+    let done = activation.event;
     let params = AUDIOCLIENT_ACTIVATION_PARAMS {
         ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
         Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 { ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
@@ -176,10 +262,11 @@ unsafe fn capture_with(pid: u32, proc_h: usize, done: usize, ev: usize, dsp: &mu
     };
     let pv = BlobVariant { vt: 65 /* VT_BLOB */, r1: 0, r2: 0, r3: 0, cb: std::mem::size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
                            _pad: 0, p: &params as *const _ as *const u8 };
-    let handler: IActivateAudioInterfaceCompletionHandler = Done(done).into();
+    let handler: IActivateAudioInterfaceCompletionHandler = Done(activation.clone()).into();
     let op = ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, &IAudioClient::IID,
         Some(&pv as *const BlobVariant as *const PROPVARIANT), &handler).map_err(|e| format!("ActivateAudioInterfaceAsync: {e}"))?;
-    // the completion normally comes at once; keep waiting (the handler and `op` must outlive it)
+    // A timeout/panic abandons the waiter. Do not infer unload safety from a later zero callback count.
+    let mut wait = ActivationWait { blocked: &UNLOAD_BLOCKED, completed: false };
     let t0 = Instant::now();
     while WaitForSingleObject(done as _, 200) != WAIT_OBJECT_0 {
         if t0.elapsed() > Duration::from_secs(30) { return Err("audio activation did not complete in 30 s".into()); }
@@ -189,6 +276,7 @@ unsafe fn capture_with(pid: u32, proc_h: usize, done: usize, ev: usize, dsp: &mu
     op.GetActivateResult(&mut hr, &mut unk).map_err(|e| format!("GetActivateResult: {e}"))?;
     hr.ok().map_err(|e| format!("process loopback activation: {e}"))?;
     let client: IAudioClient = unk.ok_or("no audio client")?.cast().map_err(|e| format!("IAudioClient: {e}"))?;
+    wait.completed = true;
     // 32-bit float: while Spotify is lowered to -80 dB for item 3 (inject.rs) the signal is 10000x smaller, which 16 bits
     // would not hold; float keeps it exact
     let fmt = WAVEFORMATEX { wFormatTag: 3 /* WAVE_FORMAT_IEEE_FLOAT */, nChannels: 2, nSamplesPerSec: SR, nAvgBytesPerSec: SR * 8,
@@ -198,8 +286,10 @@ unsafe fn capture_with(pid: u32, proc_h: usize, done: usize, ev: usize, dsp: &mu
     client.SetEventHandle(HANDLE(ev as *mut _)).map_err(|e| format!("SetEventHandle: {e}"))?;
     let cap: IAudioCaptureClient = client.GetService().map_err(|e| format!("GetService: {e}"))?;
     client.Start().map_err(|e| format!("Start: {e}"))?;
+    let _ready = CaptureReady::new(&CAPTURE_READY); // cleared on errors, normal exit and panic
     let mut res = Ok(());
     let mut mono: Vec<f32> = Vec::with_capacity(4096);
+    let mut stereo: Vec<f32> = Vec::with_capacity(8192);
     while !STOP.load(Ordering::SeqCst) {
         if WaitForSingleObject(proc_h as _, 0) == WAIT_OBJECT_0 { log("beat: Spotify exited"); break; }
         WaitForSingleObject(ev as _, 100);
@@ -216,16 +306,86 @@ unsafe fn capture_with(pid: u32, proc_h: usize, done: usize, ev: usize, dsp: &mu
                 crate::inject::push(None, frames as usize, now);
             } else {
                 let s = std::slice::from_raw_parts(data as *const f32, frames as usize * 2);
-                mono.extend(s.chunks_exact(2).map(|c| (c[0] + c[1]) * 0.5 * comp));
-                crate::inject::push(Some(s), frames as usize, now);
+                clean_samples(s, &mut stereo);
+                mono.extend(stereo.chunks_exact(2).map(|c| (c[0] * 0.5 + c[1] * 0.5) * comp));
+                crate::inject::push(Some(&stereo), frames as usize, now);
             }
             let _ = cap.ReleaseBuffer(frames);
             dsp.push(&mono, qpc as f64 * 1e-7, flags & (AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32) != 0);
         }
         if res.is_err() { break; }
     }
+    drop(_ready); // restore desktop output even if the client's Stop call takes time
     let _ = client.Stop();
     res
+}
+
+/// Sanitize before BOTH injection/loudness and mono beat analysis, preserving finite samples unchanged.
+fn clean_samples(input: &[f32], output: &mut Vec<f32>) {
+    output.clear();
+    output.extend(input.iter().map(|&x| if x.is_finite() { x } else { 0.0 }));
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    #[test]
+    fn callback_retains_event_and_blocks_unload_after_waiter_leaves() {
+        let activation = Activation::new().unwrap();
+        let weak = Arc::downgrade(&activation);
+        let handler: IActivateAudioInterfaceCompletionHandler = Done(activation.clone()).into();
+        drop(activation); // the waiter timed out, but Windows still retains the handler
+        assert!(weak.upgrade().is_some());
+        assert!(!activations_idle());
+        let owned = weak.upgrade().unwrap();
+        assert_ne!(unsafe { SetEvent(owned.event as _) }, 0); // handle is still open
+        drop(owned);
+        drop(handler);
+        assert!(weak.upgrade().is_none());
+        assert!(activations_idle());
+        // Cleanup on a Windows callback thread blocks unloading before any owned state can disappear.
+        let activation = Activation::new().unwrap();
+        let done = Done(activation.clone());
+        std::thread::spawn(move || drop(done)).join().unwrap();
+        assert!(UNLOAD_BLOCKED.load(Ordering::SeqCst));
+        drop(activation);
+        assert!(activations_idle());
+        assert!(!can_unload());
+    }
+
+    #[test]
+    fn abandoned_activation_blocks_unload_even_after_callback_cleanup() {
+        let blocked = AtomicBool::new(false);
+        { let _wait = ActivationWait { blocked: &blocked, completed: false }; }
+        assert!(blocked.load(Ordering::SeqCst));
+        // A subsequent successful activation/zero outstanding count must not clear the sticky safeguard.
+        { let _wait = ActivationWait { blocked: &blocked, completed: true }; }
+        assert!(blocked.load(Ordering::SeqCst));
+        let successful = AtomicBool::new(false);
+        { let _wait = ActivationWait { blocked: &successful, completed: true }; }
+        assert!(!successful.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn capture_readiness_clears_on_exit_and_panic() {
+        let ready = AtomicBool::new(false);
+        { let _running = CaptureReady::new(&ready); assert!(ready.load(Ordering::SeqCst)); }
+        assert!(!ready.load(Ordering::SeqCst));
+        let _ = std::panic::catch_unwind(|| {
+            let _running = CaptureReady::new(&ready);
+            panic!("simulated capture failure");
+        });
+        assert!(!ready.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn stereo_is_finite_before_injection_and_measurement() {
+        let mut output = vec![99.0];
+        clean_samples(&[0.5, f32::NAN, f32::INFINITY, -0.5, f32::NEG_INFINITY, 0.0], &mut output);
+        assert_eq!(output, [0.5, 0.0, 0.0, -0.5, 0.0, 0.0]);
+        assert!(output.iter().all(|x| x.is_finite()));
+    }
 }
 
 /// Offline check (tools/beat_probe file): the same analysis over mono 48 kHz samples. Returns (time s, BPM, beat time s)
@@ -329,6 +489,7 @@ impl Dsp {
         }
         self.anchor = (self.samples, t);
         for &v in x {
+            let v = if v.is_finite() { v } else { 0.0 }; // a NaN would spread through every estimate after it
             self.ring[self.pos] = v; self.pos = (self.pos + 1) % N;
             self.samples += 1; self.since_hop += 1;
             self.rms_acc += (v * v) as f64; self.rms_n += 1;
@@ -391,16 +552,21 @@ impl Dsp {
         // the period between frames: the r peak near 4L (bar) divided by 4, else the peak near L
         let peak_near = |c: usize, tol: usize| -> Option<f64> {
             if c + tol + 1 > nr || c < tol + 1 { return None; }
-            let i = (c - tol..=c + tol).max_by(|a, b| r[*a].partial_cmp(&r[*b]).unwrap())?;
+            let i = (c - tol..=c + tol).max_by(|a, b| r[*a].total_cmp(&r[*b]))?;
             let (a, b, cc) = (r[i - 1], r[i], r[i + 1]);
             let d = a - 2.0 * b + cc;
-            Some(if d < 0.0 { i as f64 + 0.5 * (a - cc) / d } else { i as f64 })
+            // the vertex of the parabola through the three, only when b is their top, and within half a frame of i: at
+            // the window's edge a neighbour can be higher, and a near-straight run (d close to 0) put the vertex
+            // anywhere, thousands of frames off or below 0 (v0.3.1: an empty phase list, a panic, the game gone)
+            let off = if d < 0.0 && b >= a && b >= cc { (0.5 * (a - cc) / d).clamp(-0.5, 0.5) } else { 0.0 };
+            Some(i as f64 + off)
         };
         let mean_r = r[lmin..=lmax].iter().sum::<f64>() / (lmax - lmin + 1) as f64;
         let lf = match peak_near(4 * best, 4) {
             Some(p4) if r[p4.round() as usize] > mean_r => p4 / 4.0,
             _ => peak_near(best, 1).unwrap_or(best as f64),
         };
+        if !lf.is_finite() || lf < (lmin / 2).max(1) as f64 || lf > (2 * lmax) as f64 { return; } // no usable period
         let bpm_m = 60.0 * FPS / lf;
         // phase: comb at the period over the snare/clap band, newest beats weighted most (on the renders: on the beat
         // in 90% of estimates, against 84% for the full band, which locked two tracks half a beat off)
@@ -413,7 +579,7 @@ impl Dsp {
         };
         let np = p.ceil() as usize;
         let ps: Vec<f64> = (0..np).map(|i| phase_score(i as f64)).collect();
-        let (bi, &pb) = ps.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap();
+        let Some((bi, &pb)) = ps.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)) else { return };
         let pm = ps.iter().sum::<f64>() / np as f64;
         let conf = if pm > 0.0 { pb / pm } else { 0.0 };
         let (a, c) = (ps[(bi + np - 1) % np], ps[(bi + 1) % np]);

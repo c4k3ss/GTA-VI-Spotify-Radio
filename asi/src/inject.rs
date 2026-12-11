@@ -489,6 +489,23 @@ impl SpotifyVolume {
     }
 }
 
+impl Drop for SpotifyVolume {
+    /// A panic in the link thread (lib.rs log_panics) unwinds past link.rs's shutdown(): put the volume back here, or
+    /// Spotify stays at -80 dB until the game exits and the exit guard does it. COM is still up on the thread then.
+    /// A failed put-back (Spotify between sessions, an audio device change, the file lock busy) is normally tried
+    /// again by the next link tick; none comes now, so it is tried here a few more times first.
+    fn drop(&mut self) {
+        if !std::thread::panicking() { return; }
+        self.shutdown();
+        for _ in 0..4 {
+            if self.saved.is_none() { return; }
+            std::thread::sleep(Duration::from_secs(1));
+            self.restore_now();
+        }
+        if self.saved.is_some() { log("inject: Spotify volume not put back; the exit guard does it when the game exits"); }
+    }
+}
+
 /// A named mutex shared by the game and every guard, held around each read, write and delete of the volume file
 /// (and a guard's restore), so no one sees a half-written file or restores between another's check and write.
 /// None after 3 s or on an error: the caller skips the file step and tries again later (a timeout is no ownership).

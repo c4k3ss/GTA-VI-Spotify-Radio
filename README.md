@@ -63,7 +63,7 @@ And with `album_art = true`, showing the cover of the song:
 
 1. Download `vi_radio.zip` from [Releases](../../releases) and check its SHA-256 against `SHA256SUMS.txt`.
 2. Close the game.
-3. Copy `vi_radio.asi` and `icon_rgba.bin` into the folder your runtime loads .asi files from:
+3. Copy `vi_radio.asi` into the folder your runtime loads .asi files from:
    * **larp**: its `mods` folder, `Larp\mods\`, next to `Larp\bin\` (make it if it isn't there).
    * **Other runtimes** (untested): an .asi loader such as [VISE](https://github.com/letilav0/VISE) (its `plugins\`
      folder) or [ViceASI](https://github.com/PEVsufferer/ViceASI) (its own folder, `plugins\` or `scripts\`).
@@ -84,8 +84,9 @@ measured while it plays instead: then it settles within a few seconds the first 
 Streamed songs are never changed. In `vi_radio.toml`: `normalize_local_files = false` turns this off, and
 `local_files_lufs = -11` (Spotify's *Loud*) or `-19` (*Quiet*) matches another Spotify volume level.
 
-**Skipping songs:** skip or go back in Spotify or with your keyboard's media keys (Next / Previous Track); the wheel
-follows. There are no in-game buttons on purpose: the d-pad is the turn signals and the phone.
+**Skipping songs:** on a controller, hold d-pad left (the radio wheel) and press **B** for the next song or **X** to
+go back, while the radio plays the Spotify station. Or skip in Spotify or with your keyboard's media keys (Next /
+Previous Track). The wheel follows. `controller_skip = false` in `vi_radio.toml` turns the controller buttons off.
 
 **Spotify already playing when the game starts:** it is paused once the game world has loaded, so your music only
 plays through the station. To keep it playing on your PC instead, put `pause_on_start = false` in `vi_radio.toml`;
@@ -94,8 +95,10 @@ the station then takes it over while you listen and gives it back playing when y
 **Album cover:** `album_art = true` in `vi_radio.toml` shows the cover of the song that's playing as the station's icon
 (the one Spotify gives Windows for its media controls, cropped square). A song without a cover shows the Spotify icon.
 
-**Your own icon:** any square picture works. With Python and Pillow:
-`python tools/make_icon.py picture.png icon_rgba.bin`, then replace the file next to `vi_radio.asi`.
+**Your own icon:** the Spotify icon is built into `vi_radio.asi`; no separate icon file is needed. An optional
+`icon_rgba.bin` next to it overrides the built-in icon, so existing icons keep working. Any square picture works:
+with Python and Pillow, run `python tools/make_icon.py picture.png icon_rgba.bin`, then put the file next to
+`vi_radio.asi`. A missing, unreadable or incorrectly sized override falls back to the built-in icon.
 
 **Updates:** about a minute into each game, it checks this repository's latest release. A newer `vi_radio.asi` (or
 `vi_radio.dll`, for a copy installed under that name) is downloaded, checked against the size and SHA-256 GitHub
@@ -104,7 +107,7 @@ one has run a minute. If a new version doesn't get going (it rejects your game b
 running a minute), the previous one comes back by itself and that version is skipped. To turn updates off, put
 `auto_update = false` in `vi_radio.toml`. Your own `icon_rgba.bin` is never replaced.
 
-**Uninstall:** delete `vi_radio.asi` and `icon_rgba.bin` (and the `vi_radio*` files it wrote next to them).
+**Uninstall:** delete `vi_radio.asi`, any optional `icon_rgba.bin`, and the `vi_radio*` files it wrote next to them.
 
 ## What It Touches
 
@@ -123,6 +126,8 @@ running a minute), the previous one comes back by itself and that version is ski
 * **Your local files**, read-only: it reads Spotify's list of them (`local-files.bnk` in Spotify's folder) and decodes
   each file once, with Windows' own decoders at background priority, to measure its loudness. Nothing is written to
   them.
+* **Your controller**, read-only: while the game window is in front it reads the buttons through XInput (Windows'
+  controller API, the one larp uses too) to see d-pad left + X / B. Nothing is sent to the controller.
 * **Spotify's mute**: muting Spotify in the volume mixer would silence it in the game too, so it is unmuted while the
   station plays and muted again afterwards.
 * **The internet, for updates only**: once per game start it asks GitHub's API for this repository's latest release

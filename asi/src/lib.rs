@@ -35,6 +35,7 @@ pub mod loud;
 pub mod files;
 pub mod art;
 pub mod update;
+pub mod pad;
 
 /// The game build every address in this DLL is for: the Xbox Series master build 1.0.2.1 (larp maps it as
 /// larp-image-b99f876b74d4a77f.dll; other runtimes as <runtime>-image-<hash>.dll). Its PE header says this; it is only
@@ -220,7 +221,30 @@ fn retry<T>(what: &str, tries: u32, secs: u64, mut f: impl FnMut() -> Result<T, 
     None
 }
 
+/// A bug of ours that panics is logged, and ends only the thread it happened on: the background threads (std threads:
+/// link, files, update) and the start-up thread (main_thread catches it) stop, the game goes on; the beat capture
+/// restarts a few times first (beat.rs run), and the link thread puts Spotify's volume back (inject.rs). Release builds
+/// unwind for this (Cargo.toml); with panic = "abort" up to v0.3.1 any such slip ended the whole game, without a larp
+/// crash report (v0.3.1: the beat thread, after a long session). A panic inside a game hook still ends the game: it
+/// cannot unwind into the game's code.
+fn log_panics() {
+    let print = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let name = std::thread::current().name().unwrap_or("start-up").to_string();
+        log(&format!("BUG (please report it with this log): the {name} thread panicked: {info}"));
+        print(info);
+    }));
+}
+
 unsafe extern "system" fn main_thread(_: *mut core::ffi::c_void) -> u32 {
+    log_panics();
+    match std::panic::catch_unwind(|| start_up()) {
+        Ok(rc) => rc,
+        Err(_) => { RUNNING.store(false, Ordering::SeqCst); 1 } // logged by the hook; what is in stays in
+    }
+}
+
+fn start_up() -> u32 { unsafe {
     log(&format!("vi_radio loaded from {}", our_dir().display()));
     // one active copy per game process
     let name: Vec<u16> = format!("Local\\vi_radio_{}", std::process::id()).encode_utf16().chain(Some(0)).collect();
@@ -293,7 +317,7 @@ unsafe extern "system" fn main_thread(_: *mut core::ffi::c_void) -> u32 {
     if let Err(e) = inject::install(base, clone) { log(&format!("inject: {e}")); }
     // item 5: the dance follows the Spotify song's tempo (beat.rs captures Spotify's audio, and feeds inject's ring)
     beat::start();
-    // step 3: the wheel icon (icon_rgba.bin next to the DLL, made by tools/make_icon.py); 1/2/8 = not there yet.
+    // step 3: the wheel icon (embedded PNG, optionally overridden by icon_rgba.bin next to the DLL); 1/2/8 = not there yet.
     // The slot swap follows in the loop at the end (icon::keep).
     retry("icon", 24, 5, || match icon::vi_icon_install(std::ptr::null()) {
         0 => Ok(()),
@@ -320,7 +344,7 @@ unsafe extern "system" fn main_thread(_: *mut core::ffi::c_void) -> u32 {
     }
     RUNNING.store(false, Ordering::SeqCst);
     0
-}
+} }
 
 #[no_mangle]
 pub unsafe extern "system" fn DllMain(hinst: HINSTANCE, reason: u32, _: *mut core::ffi::c_void) -> BOOL {

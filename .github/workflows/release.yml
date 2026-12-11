@@ -1,7 +1,7 @@
 name: Release
 
-# Push a tag like v0.1.0 and this builds the DLL, makes icon_rgba.bin from assets/icon.png, and attaches to a GitHub
-# release of that tag: vi_radio.zip (vi_radio.asi + icon_rgba.bin), the DLL on its own as vi_radio.asi and as
+# Push a tag like v0.1.0 and this builds the DLL (with assets/icon.png embedded) and attaches to a GitHub
+# release of that tag: vi_radio.zip (vi_radio.asi), the DLL on its own as vi_radio.asi and as
 # vi_radio.dll (what installed copies of each kind update themselves from, see asi/src/update.rs; copies installed as
 # vi_radio.dll before 0.3 look for that name), vi_radio.pdb (its symbols, for crash reports: larp names the faulting
 # address as vi_radio.asi+0x...) and SHA256SUMS.txt.
@@ -58,30 +58,34 @@ jobs:
           }
           "vi_radio.dll loads"
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
       - name: Package
         shell: pwsh
         run: |
-          python -m pip install --disable-pip-version-check pillow
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item asi/target/release/vi_radio.dll dist/
           Copy-Item asi/target/release/vi_radio.dll dist/vi_radio.asi
           Copy-Item asi/target/release/vi_radio.pdb dist/
-          python tools/make_icon.py assets/icon.png dist/icon_rgba.bin
-          Compress-Archive -Path dist/vi_radio.asi, dist/icon_rgba.bin -DestinationPath vi_radio.zip
+          Compress-Archive -Path dist/vi_radio.asi -DestinationPath vi_radio.zip
           $lines = foreach ($f in @("vi_radio.zip", "dist/vi_radio.asi", "dist/vi_radio.dll")) {
             "$((Get-FileHash $f -Algorithm SHA256).Hash.ToLower())  $(Split-Path $f -Leaf)"
           }
           $lines | Out-File -Encoding ascii SHA256SUMS.txt
 
+      - name: Select release notes
+        id: notes
+        shell: pwsh
+        run: |
+          $path = ".github/release-notes/$env:GITHUB_REF_NAME.md"
+          if (Test-Path -LiteralPath $path) { "path=$path" >> $env:GITHUB_OUTPUT }
+
       - name: Release
         uses: softprops/action-gh-release@v2
         with:
           name: GTA VI Spotify Radio ${{ github.ref_name }}
+          body_path: ${{ steps.notes.outputs.path }}
           generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          make_latest: ${{ contains(github.ref_name, '-') && 'false' || 'true' }}
           files: |
             vi_radio.zip
             dist/vi_radio.asi
