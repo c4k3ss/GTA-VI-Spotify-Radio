@@ -3,7 +3,8 @@ name: Release
 # Push a tag like v0.1.0 and this builds the DLL, makes icon_rgba.bin from assets/icon.png, and attaches to a GitHub
 # release of that tag: vi_radio.zip (vi_radio.asi + icon_rgba.bin), the DLL on its own as vi_radio.asi and as
 # vi_radio.dll (what installed copies of each kind update themselves from, see asi/src/update.rs; copies installed as
-# vi_radio.dll before 0.3 look for that name) and SHA256SUMS.txt.
+# vi_radio.dll before 0.3 look for that name), vi_radio.pdb (its symbols, for crash reports: larp names the faulting
+# address as vi_radio.asi+0x...) and SHA256SUMS.txt.
 
 on:
   push:
@@ -26,7 +27,17 @@ jobs:
           $cargo = (Select-String -Path asi/Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
           if ($tag -ne $cargo) { Write-Error "tag $tag but asi/Cargo.toml says $cargo"; exit 1 }
 
-      - uses: dtolnay/rust-toolchain@stable
+      # the compiler pinned in asi/rust-toolchain.toml: releases are built with the one they were tested with
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+
+      - name: Check the toolchain matches asi/rust-toolchain.toml
+        shell: pwsh
+        run: |
+          $pinned = (Select-String -Path asi/rust-toolchain.toml -Pattern '^channel = "(.+)"').Matches[0].Groups[1].Value
+          if ($pinned -ne "1.100.1") { Write-Error "asi/rust-toolchain.toml pins $pinned; update the workflow too"; exit 1 }
+          rustc --version
 
       - name: Build
         working-directory: asi
@@ -58,6 +69,7 @@ jobs:
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item asi/target/release/vi_radio.dll dist/
           Copy-Item asi/target/release/vi_radio.dll dist/vi_radio.asi
+          Copy-Item asi/target/release/vi_radio.pdb dist/
           python tools/make_icon.py assets/icon.png dist/icon_rgba.bin
           Compress-Archive -Path dist/vi_radio.asi, dist/icon_rgba.bin -DestinationPath vi_radio.zip
           $lines = foreach ($f in @("vi_radio.zip", "dist/vi_radio.asi", "dist/vi_radio.dll")) {
@@ -74,4 +86,5 @@ jobs:
             vi_radio.zip
             dist/vi_radio.asi
             dist/vi_radio.dll
+            dist/vi_radio.pdb
             SHA256SUMS.txt

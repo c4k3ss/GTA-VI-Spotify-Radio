@@ -13,7 +13,7 @@ use windows_sys::Win32::System::Memory::{VirtualAlloc, MEM_COMMIT, MEM_RESERVE, 
 
 pub const FN_TLS_INIT: usize = 0x55db994;   // sub_1455DB994(): the calling thread's static TLS block
 pub const G_TLS_INDEX: usize = 0x6e08b2c;   // u32: the title's static TLS slot
-pub const FN_D3D_DESC: usize = 0xc4b010;    // tex_desc_to_d3d_desc_thunk(out[56], desc, bind, 1)
+pub const FN_D3D_DESC: usize = 0xc4b010;    // tex_desc_to_d3d_desc_thunk(out[64], desc, bind, 1): writes 64 bytes, see SPARE
 pub const FN_CREATE: usize = 0x5204e60;     // tex_create_thunk(owner, desc, cpu, mapping, placement, bind, gpu, clear, packed, existing) -> texture
 pub const G_SLOTS: usize = 0x9c3e108;       // g_tex_mip_slots: pointer to the 16-byte slots
 pub const VAULT_ICON_KEY: u64 = 0x718dc4e912037335;
@@ -91,14 +91,34 @@ unsafe fn vault_entry(image: usize) -> Option<usize> {
 const DESC: [u8; 16] = [0x00, 0x01, 0x00, 0x01, 0x01, 0x00, 0x01, 0x1c, 0x00, 0x00, 0x01, 0x00, 0x40, 0x00, 0x00, 0x00];
 const BIND: u64 = 8; // shader resource, as the mip sites pass it
 
+/// Every buffer handed to title code is this big and zeroed past what it is known to use, so a title function that
+/// reads or writes further than that stays inside it. tex_desc_to_d3d_desc writes 64 bytes (its last store is a zero
+/// qword at +0x38), not the 56 this DLL gave it up to v0.3.0: the 8 bytes past the end zeroed whatever the compiler
+/// put next on the stack. The rustc 1.93 builds put nothing that mattered there; the rustc 1.100 release build put our
+/// wheel row there, and read address 0x8 a few lines later (the v0.3.0 crash as the game world loads, issue #1).
+const SPARE: usize = 256;
+
+/// The title wrote into the spare part of a buffer (past `used` bytes, all zeros before): logged once per call site.
+fn spare_used(what: &str, buf: &[u8], used: usize) {
+    if let Some(i) = buf[used..].iter().position(|&b| b != 0) {
+        log(&format!("icon: {what} has bytes written past its first {used} (at +{:#x}); kept inside the spare room", used + i));
+    }
+}
+
 /// A texture of ours over `buf` (PIXELS bytes, filled before: the view's creation is when larp reads them). 0 = failed.
 unsafe fn create_over(image: usize, buf: usize) -> usize {
-    let mut placement = [0u8; 48];
+    let mut desc = [0u8; SPARE];
+    desc[..DESC.len()].copy_from_slice(&DESC);
+    let mut placement = [0u8; SPARE];
     placement[0x10..0x18].copy_from_slice(&(buf as u64).to_le_bytes());
     placement[0x18..0x20].copy_from_slice(&(PIXELS as u64).to_le_bytes());
-    let clear = [0u8; 16];
+    let mut clear = [0u8; SPARE];
     let create: unsafe extern "system" fn(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) -> u64 = std::mem::transmute(image + FN_CREATE);
-    let t = create(VAULT_ICON_KEY, DESC.as_ptr() as u64, 1, 2, placement.as_ptr() as u64, BIND, 0, clear.as_ptr() as u64, 0, 0) as usize;
+    let t = create(VAULT_ICON_KEY, desc.as_mut_ptr() as u64, 1, 2, placement.as_mut_ptr() as u64, BIND, 0,
+                   clear.as_mut_ptr() as u64, 0, 0) as usize;
+    // once: what the title does with them is the same for every texture
+    static CHECKED: std::sync::Once = std::sync::Once::new();
+    CHECKED.call_once(|| { spare_used("desc", &desc, DESC.len()); spare_used("placement", &placement, 48); spare_used("clear", &clear, 16); });
     if t != 0 { if let Ok(mut o) = OURS.lock() { o.push(t); } }
     t
 }
@@ -209,10 +229,16 @@ pub unsafe extern "system" fn vi_icon_install(_: *const u64) -> u32 {
     if buf == 0 { return 4; }
     std::ptr::copy_nonoverlapping(data.as_ptr(), buf as *mut u8, PIXELS);
     // the D3D description the title derives: word 11 is the layout; 0x100 = swizzle 0 = larp's linear rows
-    let mut d3d = [0u32; 14];
+    let mut d3d = [0u32; SPARE / 4]; // the title writes 64 bytes (16 words); see SPARE
+    let mut desc = [0u8; SPARE];
+    desc[..DESC.len()].copy_from_slice(&DESC);
     let to_d3d: unsafe extern "system" fn(u64, u64, u64, u64) -> u64 = std::mem::transmute(image + FN_D3D_DESC);
-    to_d3d(d3d.as_mut_ptr() as u64, DESC.as_ptr() as u64, BIND, 1);
-    log(&format!("icon: d3d desc {:x?}", d3d));
+    to_d3d(d3d.as_mut_ptr() as u64, desc.as_mut_ptr() as u64, BIND, 1);
+    log(&format!("icon: d3d desc {:x?}", &d3d[..16]));
+    if let Some(i) = d3d[16..].iter().position(|&w| w != 0) {
+        log(&format!("icon: d3d desc has words written past its first 16 (word {}); kept inside the spare room", 16 + i));
+    }
+    spare_used("desc (d3d)", &desc, DESC.len());
     if d3d[11] != 0x100 { log("icon: layout word is not 0x100 (linear); not creating"); return 9; }
     let t = create_over(image, buf);
     log(&format!("icon: tex_create_thunk -> {t:#x} (pixels at {buf:#x})"));

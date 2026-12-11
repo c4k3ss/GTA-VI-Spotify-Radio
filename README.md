@@ -154,7 +154,9 @@ this repository; every address they refer to is in the source.
 
 ## Building From Source
 
-Needs Rust (stable, MSVC toolchain).
+Needs Rust (MSVC toolchain) installed through rustup. `asi/rust-toolchain.toml` pins the compiler the releases are
+built and tested with (rustc 1.100.1), and rustup uses it in `asi/`. A standalone Rust install ignores that file and
+builds with whatever version it is.
 
 ```
 cd asi

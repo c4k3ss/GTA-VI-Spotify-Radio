@@ -16,6 +16,7 @@
 /asi/*
 !/asi/Cargo.toml
 !/asi/Cargo.lock
+!/asi/rust-toolchain.toml
 !/asi/src/
 
 !/tools/
