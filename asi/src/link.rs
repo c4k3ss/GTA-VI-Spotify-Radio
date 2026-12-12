@@ -400,7 +400,7 @@ impl Link {
                     }
                     Some(wait) => if Instant::now() >= self.next_read {
                         self.next_read = Instant::now() + wait;
-                        if let Some(a) = self.artists.read(&title, &artist) {
+                        if let Some(a) = self.artists.read(&title, &artist, &album) {
                             if age >= READ_FAST_FOR { log(&format!("link: all artists of {title} found after {} s", age.as_secs())); }
                             self.all = Some(a);
                             self.read_since = None;

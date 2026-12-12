@@ -27,6 +27,7 @@ pub struct Artists {
     bar: Option<IUIAutomationElement>, // the title link's parent last time (Spotify keeps it across songs)
     last_full: Option<Instant>,
     last_local: Option<Instant>,
+    last: Option<(String, String, String)>, // the song read last: title, album (media session's), title link's value
 }
 
 struct Link {
@@ -36,7 +37,7 @@ struct Link {
 
 impl Artists {
     pub const fn new() -> Self {
-        Self { uia: None, init_failed: None, bar: None, last_full: None, last_local: None }
+        Self { uia: None, init_failed: None, bar: None, last_full: None, last_local: None, last: None }
     }
 
     /// UI Automation is up (tried again a minute after a failure).
@@ -53,32 +54,44 @@ impl Artists {
     pub fn available(&self) -> bool { self.uia.is_some() || self.init_failed.is_none() }
 
     /// The song's artists, if Spotify shows `title` with `first` (the media session's artist) among its artists.
-    pub fn read(&mut self, title: &str, first: &str) -> Option<Vec<String>> {
+    /// `album` (the media session's) tells this song from the one read before it when both have the same title.
+    pub fn read(&mut self, title: &str, first: &str, album: &str) -> Option<Vec<String>> {
         if !self.ready() { return None; }
+        let stale = stale_link(&self.last, title, album).map(str::to_string);
         let u = self.uia.as_ref()?;
         let mut bar_gone = false;
+        let mut found: Option<(Vec<String>, String)> = None; // the artists and the title link's value
         if let Some(bar) = &self.bar {
             match unsafe { bar.FindAllBuildCache(TreeScope_Children, &u.links, &u.cache) } {
-                Ok(arr) => if let Some((_, a)) = find(&collect(&arr), title, first) { return Some(a); },
+                Ok(arr) => {
+                    let links = collect(&arr);
+                    found = find(&links, title, first, stale.as_deref()).map(|(i, a)| (a, links[i].value.clone()));
+                }
                 Err(_) => bar_gone = true, // Spotify rebuilt its page
             }
         }
         if bar_gone { self.bar = None; }
-        // a full search costs ~140 ms: at most once a second (usually the bar only lags the media session a moment;
-        // Chromium throttles Spotify's page while the game has the focus)
-        if self.last_full.map(|t| t.elapsed() < Duration::from_secs(1)).unwrap_or(false) { return None; }
-        self.last_full = Some(Instant::now());
-        for hwnd in spotify_windows() {
-            let Ok(root) = (unsafe { u.uia.ElementFromHandle(HWND(hwnd as _)) }) else { continue };
-            let Ok(arr) = (unsafe { root.FindAllBuildCache(TreeScope_Descendants, &u.links, &u.cache) }) else { continue };
-            if let Some((i, a)) = find(&collect(&arr), title, first) {
-                self.bar = unsafe {
-                    u.uia.RawViewWalker().and_then(|w| arr.GetElement(i as i32).and_then(|e| w.GetParentElement(&e)))
-                }.ok();
-                return Some(a);
+        if found.is_none() {
+            // a full search costs ~140 ms: at most once a second (usually the bar only lags the media session a moment;
+            // Chromium throttles Spotify's page while the game has the focus)
+            if self.last_full.map(|t| t.elapsed() < Duration::from_secs(1)).unwrap_or(false) { return None; }
+            self.last_full = Some(Instant::now());
+            for hwnd in spotify_windows() {
+                let Ok(root) = (unsafe { u.uia.ElementFromHandle(HWND(hwnd as _)) }) else { continue };
+                let Ok(arr) = (unsafe { root.FindAllBuildCache(TreeScope_Descendants, &u.links, &u.cache) }) else { continue };
+                let links = collect(&arr);
+                if let Some((i, a)) = find(&links, title, first, stale.as_deref()) {
+                    self.bar = unsafe {
+                        u.uia.RawViewWalker().and_then(|w| arr.GetElement(i as i32).and_then(|e| w.GetParentElement(&e)))
+                    }.ok();
+                    found = Some((a, links[i].value.clone()));
+                    break;
+                }
             }
         }
-        None
+        let (artists, link) = found?;
+        self.last = Some((title.trim().to_string(), album.trim().to_string(), link));
+        Some(artists)
     }
 
     /// Spotify plays a local file: its now-playing bar shows the title and artists as text, not links (a local file
@@ -146,12 +159,14 @@ fn collect(arr: &IUIAutomationElementArray) -> Vec<Link> {
 /// Spotify's Now Playing view open, the bar's artists are directly followed by that view's cards for the song's artists
 /// ("rexv2" -> "slayr" -> "rexv2 Verified account", same .../artist/<id>; seen 2026-12-12). The media session's
 /// artist (`first`) need not be the first one: for a song by "¥$, Kanye West, Ty Dolla $ign" it said "¥$" once
-/// and "Kanye West" when the song came round again (2026-12-12).
-fn find(links: &[Link], title: &str, first: &str) -> Option<(usize, Vec<String>)> {
+/// and "Kanye West" when the song came round again (2026-12-12). The first run in page order wins: Spotify's
+/// now-playing bar comes before playlist rows. A title link whose value is `stale` (stale_link) does not count.
+fn find(links: &[Link], title: &str, first: &str, stale: Option<&str>) -> Option<(usize, Vec<String>)> {
     let title = title.trim();
     let first = first.trim();
     for (i, l) in links.iter().enumerate() {
         if !(l.value.contains("/album/") || l.value.contains("/track/")) || l.name.trim() != title { continue; }
+        if stale == Some(l.value.as_str()) { continue; }
         let mut seen: Vec<&str> = Vec::new();
         let artists: Vec<String> = links[i + 1..].iter()
             .take_while(|a| {
@@ -166,6 +181,15 @@ fn find(links: &[Link], title: &str, first: &str) -> Option<(usize, Vec<String>)
         if first.is_empty() || artists.iter().any(|a| a == first) || first.starts_with(a0.as_str()) { return Some((i, artists)); }
     }
     None
+}
+
+/// The title link of the song read last, if it had this title but another album (a remix or another version played
+/// next): Spotify's page still showing that one must not count for this song. The same song again (same title and
+/// album, e.g. skipped back to) is not refused, nor is anything when either album is unknown (empty).
+fn stale_link<'a>(last: &'a Option<(String, String, String)>, title: &str, album: &str) -> Option<&'a str> {
+    let album = album.trim();
+    last.as_ref().filter(|(t, a, _)| t == title.trim() && !a.is_empty() && !album.is_empty() && a != album)
+        .map(|(_, _, link)| link.as_str())
 }
 
 /// Spotify's top-level, unowned windows with a title (the main one), visible ones first.
@@ -210,10 +234,10 @@ mod tests {
     fn bar() {
         let links = [l("Home", "https://xpui.app.spotify.com/"), l("Lil Krazy", AL), l("Yeat", AR), l("Lyfestyle Corporation", AR_B),
                      l("Other", AL)];
-        assert_eq!(find(&links, "Lil Krazy", "Yeat"), Some((1, vec!["Yeat".to_string(), "Lyfestyle Corporation".to_string()])));
-        assert_eq!(find(&links, "Lil Krazy", ""), Some((1, vec!["Yeat".to_string(), "Lyfestyle Corporation".to_string()])));
-        assert_eq!(find(&links, "Lil Krazy", "Someone Else"), None);
-        assert_eq!(find(&links, "Other", "Yeat"), None); // no artist links after it
+        assert_eq!(find(&links, "Lil Krazy", "Yeat", None), Some((1, vec!["Yeat".to_string(), "Lyfestyle Corporation".to_string()])));
+        assert_eq!(find(&links, "Lil Krazy", "", None), Some((1, vec!["Yeat".to_string(), "Lyfestyle Corporation".to_string()])));
+        assert_eq!(find(&links, "Lil Krazy", "Someone Else", None), None);
+        assert_eq!(find(&links, "Other", "Yeat", None), None); // no artist links after it
     }
 
     #[test]
@@ -221,7 +245,7 @@ mod tests {
         const AR2: &str = "https://xpui.app.spotify.com/artist/0SL3lfuoGLMnvdtfbVRkRS";
         let links = [l("Now playing: bowling by rexv2, slayr", AL), l("bowling", AL), l("rexv2", AR), l("slayr", AR2),
                      l("rexv2 Verified account", AR), l("Dec 13 Mesa", "https://xpui.app.spotify.com/concert/x")];
-        assert_eq!(find(&links, "bowling", "rexv2"), Some((1, vec!["rexv2".to_string(), "slayr".to_string()])));
+        assert_eq!(find(&links, "bowling", "rexv2", None), Some((1, vec!["rexv2".to_string(), "slayr".to_string()])));
     }
 
     #[test]
@@ -230,15 +254,30 @@ mod tests {
         const AR3: &str = "https://xpui.app.spotify.com/artist/7c0XG5cIJTrrAgEC3ULPiq";
         let links = [l("FUK SUMN", AL), l("¥$", AR), l("Kanye West", AR2), l("Ty Dolla $ign", AR3), l("Kanye West", AR2)];
         let all = Some((0, vec!["¥$".to_string(), "Kanye West".to_string(), "Ty Dolla $ign".to_string()]));
-        assert_eq!(find(&links, "FUK SUMN", "Kanye West"), all);
-        assert_eq!(find(&links, "FUK SUMN", "¥$"), all);
-        assert_eq!(find(&links, "FUK SUMN", "Kanye"), None); // a whole name, not a part of one
+        assert_eq!(find(&links, "FUK SUMN", "Kanye West", None), all);
+        assert_eq!(find(&links, "FUK SUMN", "¥$", None), all);
+        assert_eq!(find(&links, "FUK SUMN", "Kanye", None), None); // a whole name, not a part of one
+    }
+
+    #[test]
+    fn stale_link_refused() {
+        let links = [l("Song", AL), l("A", AR)];
+        assert_eq!(find(&links, "Song", "A", Some(AL)), None);
+        assert_eq!(find(&links, "Song", "A", Some("https://xpui.app.spotify.com/album/other")), Some((0, vec!["A".to_string()])));
+        let last = Some(("Song".to_string(), "Album 1".to_string(), AL.to_string()));
+        assert_eq!(stale_link(&last, "Song", "Album 2"), Some(AL)); // same title, other album: the page may lag
+        assert_eq!(stale_link(&last, " Song ", "Album 1"), None);     // the same song again (skipped back to)
+        assert_eq!(stale_link(&last, "Other", "Album 2"), None);
+        assert_eq!(stale_link(&None, "Song", "Album 2"), None);
+        assert_eq!(stale_link(&last, "Song", ""), None); // album unknown: never refused
+        let no_album = Some(("Song".to_string(), String::new(), AL.to_string()));
+        assert_eq!(stale_link(&no_album, "Song", "Album 2"), None);
     }
 
     #[test]
     fn same_title_other_song_first() {
         let links = [l("Song", AL), l("Nobody", AR), l("Song", AL), l("Yeat", AR)];
-        assert_eq!(find(&links, "Song", "Yeat"), Some((2, vec!["Yeat".to_string()])));
+        assert_eq!(find(&links, "Song", "Yeat", None), Some((2, vec!["Yeat".to_string()])));
     }
 
     #[test]
@@ -271,7 +310,7 @@ mod live {
         println!("local_bar: {:?} in {} ms", x.local_bar(&t), t0.elapsed().as_millis());
         for n in 0..3 {
             let t0 = std::time::Instant::now();
-            let r = x.read(&t, &a);
+            let r = x.read(&t, &a, &p.AlbumTitle().unwrap().to_string());
             println!("read {n}: {:?} in {} ms (bar cached: {})", r, t0.elapsed().as_millis(), x.bar.is_some());
         }
     }
