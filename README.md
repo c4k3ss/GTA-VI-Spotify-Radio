@@ -14,6 +14,7 @@
   <a href="#requirements">Requirements</a> •
   <a href="#install">Install</a> •
   <a href="#tested-layers">Tested Layers</a> •
+  <a href="#linux">Linux</a> •
   <a href="#what-it-touches">What It Touches</a> •
   <a href="#how-it-works">How It Works</a> •
   <a href="#building-from-source">Building From Source</a> •
@@ -138,19 +139,17 @@ game by its code, so it should work on any of them. Only a real run shows it doe
 with your `vi_radio.log`. A working run helps as much as a broken one. The first report for each runtime or runtime
 version gets a row here, with your GitHub name and a link to your report.
 
-**Linux / Proton:** tested on CachyOS with larp v1.3.1-linux and Spotify (Launcher) installed from pacman. An opt-in companion path is available for Spotify on the Linux desktop. Start
-`vi_radio_linux.py` before the game, then pass `VI_RADIO_LINUX_BRIDGE=1` into the Proton game process (linux.env file). The helper requires `playerctl`,
-`pactl`, and `parec`; PipeWire users need its PulseAudio compatibility service (`pipewire-pulse`). For cover art, install Python Pillow or `ffmpeg` on Linux so the helper can decode album art to RGBA without Wine codecs. It creates a temporary null sink and moves Spotify's stream there only while the custom station is selected, then restores its previous sink. The ASI receives captured 48 kHz audio over localhost UDP and gets playback state/song text over localhost HTTP. UI Automation artist enrichment and local-file loudness analysis still use Windows APIs and are not provided by this Linux bridge. Album art is fetched from Spotify's MPRIS art URL when `album_art = true`.
+## Linux
 
-Quick start from the repository root:
-
-```sh
-python3 vi_radio_linux.py
-```
-
-Set `VI_RADIO_LINUX_BRIDGE=1` in the environment used to launch LARP/Proton. The helper listens only on localhost;
-if your LARP setup reads a `linux.env` file, put the variable there. Press Ctrl+C to stop the helper. If the game exits
-normally, the ASI asks it to restore Spotify's original output route.
+* **Tested on** CachyOS with Larp v1.3.1-linux and Spotify (Launcher) installed from pacman.
+* **For this to work**, you are going to need ```playerctl```, ```pactl```, ```parec```, ```pillow``` and of course ```Python 3```.
+In the ```linux.env``` file from Larp configuration, add at the very bottom ```VI_RADIO_LINUX_BRIDGE=1```.
+From the releases, you need to get ```vi_radio.asi```, ```vi_radio_linux.py``` and ```vi_radio.toml``` then shove them near where Larp lives, in a folder named ```mods```.
+For example, if Larp is at 
+```/mnt/T700/Games/Other/GTA VI by TyuTheSavage v1.0.2.1 XboxToPC/Linux/runtime/larp/bin/larp.exe```
+then your files need to be at ```/mnt/T700/Games/Other/GTA VI by TyuTheSavage v1.0.2.1 XboxToPC/Linux/runtime/larp/mods/vi_radio.asi```
+* **For it to run**, you need to start the python session too, with ```python vi_radio_linux.py```.
+Logs are at ```vi_radio.log``` near the ```vi_radio.asi``` in a unified file that grows larger.
 
 ## What It Touches
 
