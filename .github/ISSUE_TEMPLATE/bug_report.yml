@@ -1,0 +1,77 @@
+name: Bug or crash
+description: Something doesn't work, or the game crashed with the mod in.
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. The most useful part is `vi_radio.log`: it sits next to `vi_radio.asi` (for larp, in `Larp\mods\`) and says what the mod did.
+  - type: input
+    id: mod-version
+    attributes:
+      label: Mod version
+      description: The release you installed, or the version in the `update:` line of `vi_radio.log`.
+      placeholder: "v0.3.1"
+    validations:
+      required: true
+  - type: input
+    id: runtime
+    attributes:
+      label: Runtime (layer) and its version
+      description: What runs the game on your PC.
+      placeholder: "larp 1.3.0, VODKA 0.6.3, ..."
+    validations:
+      required: true
+  - type: dropdown
+    id: loader
+    attributes:
+      label: How the mod is loaded
+      options:
+        - "The runtime's own mods folder (larp, VODKA)"
+        - "VISE (its plugins folder)"
+        - "ViceASI"
+        - "Something else (say what below)"
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+      placeholder: "Got in a car, picked Spotify on the wheel, but no sound came out."
+    validations:
+      required: true
+  - type: dropdown
+    id: crashed
+    attributes:
+      label: Did the game crash?
+      options:
+        - "No"
+        - "Yes"
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: vi_radio.log
+      description: |
+        Drag the file into this box. It shows the folder the mod is in, the songs you played, and the path of any local music file it couldn't read. Replace anything you'd rather keep private (such as your Windows user name in a path) before attaching it.
+        No `vi_radio.log` at all? Write that here instead: it means the mod never loaded.
+    validations:
+      required: true
+  - type: textarea
+    id: crash-log
+    attributes:
+      label: The runtime's crash log (if the game crashed)
+      description: "For larp: `Larp\\data\\7952987A\\crashes.log` and `Larp\\logs\\play.log`. For other runtimes, whatever log they write."
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version
+      placeholder: "Windows 11 24H2"
+  - type: textarea
+    id: other-mods
+    attributes:
+      label: Other mods
+      description: Other .asi or .dll mods, trainers or loaders you have installed.

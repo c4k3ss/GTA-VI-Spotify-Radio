@@ -1,0 +1,78 @@
+name: Tested on a runtime (layer)
+description: Tell us how the mod runs on your runtime, working or not. Reports fill the README's Tested Layers table.
+title: "[Tested on] "
+labels: ["tested-on"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Only larp is tested here, so every report helps: a working run as much as a broken one. Reports go in the [Tested Layers](https://github.com/c4k3ss/GTA-VI-Spotify-Radio#tested-layers) table. The first report for a runtime, or for a new version of one, gets a row there with your GitHub name and a link to your report.
+  - type: input
+    id: runtime
+    attributes:
+      label: Runtime (layer) and its version
+      description: What runs the game on your PC.
+      placeholder: "VODKA 0.6.3"
+    validations:
+      required: true
+  - type: input
+    id: mod-version
+    attributes:
+      label: Mod version
+      description: The release you installed, or the version in the `update:` line of `vi_radio.log`.
+      placeholder: "v0.3.1"
+    validations:
+      required: true
+  - type: dropdown
+    id: loader
+    attributes:
+      label: How the mod is loaded
+      options:
+        - "The runtime's own mods folder (larp, VODKA)"
+        - "VISE (its plugins folder)"
+        - "ViceASI"
+        - "Something else (say what below)"
+    validations:
+      required: true
+  - type: dropdown
+    id: result
+    attributes:
+      label: Result
+      options:
+        - "Works"
+        - "Works, with problems (say which below)"
+        - "Doesn't work"
+    validations:
+      required: true
+  - type: checkboxes
+    id: worked
+    attributes:
+      label: What you saw working
+      description: Tick what you tried and saw work. Leave the rest empty.
+      options:
+        - label: "The Spotify station shows on the radio wheel"
+        - label: "Music plays through the car radio, and Spotify itself goes quiet on the PC"
+        - label: "Tuning away or switching the radio off pauses Spotify"
+        - label: "The song title and artists show on the wheel"
+        - label: "The character's in-car dance follows the beat"
+        - label: "Controller skip: hold d-pad left, B = next song, X = previous (v0.3.2-rc.1 and later)"
+        - label: "Album cover as the station icon (`album_art = true`)"
+  - type: textarea
+    id: notes
+    attributes:
+      label: Problems and notes
+      description: Anything that didn't work or seemed off, and roughly how long after loading in the station appeared on the wheel.
+  - type: textarea
+    id: log
+    attributes:
+      label: vi_radio.log
+      description: |
+        Drag the file into this box. It sits next to `vi_radio.asi`. It shows the folder the mod is in, the songs you played, and the path of any local music file it couldn't read. Replace anything you'd rather keep private (such as your Windows user name in a path) before attaching it.
+        No `vi_radio.log` at all? Write that here instead: it means the mod never loaded.
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version
+      placeholder: "Windows 11 24H2"

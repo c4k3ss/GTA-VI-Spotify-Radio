@@ -13,6 +13,7 @@
   <a href="#screenshots">Screenshots</a> •
   <a href="#requirements">Requirements</a> •
   <a href="#install">Install</a> •
+  <a href="#tested-layers">Tested Layers</a> •
   <a href="#what-it-touches">What It Touches</a> •
   <a href="#how-it-works">How It Works</a> •
   <a href="#building-from-source">Building From Source</a> •
@@ -54,7 +55,8 @@ And with `album_art = true`, showing the cover of the song:
 ## Requirements
 
 * GTA VI, the Xbox Series build **1.0.2.1**, running on PC under **[larp](https://github.com/larpcity/larp)** v1.0.6 or
-  newer (tested with v1.3.0). Other runtimes for that build should work through an .asi loader (see Install), untested.
+  newer (tested with v1.3.0). Other runtimes for that build should work through an .asi loader (see Install);
+  [Tested Layers](#tested-layers) lists the ones tried so far.
   The DLL finds the game by its code; on any other game build it logs it and changes nothing.
 * The **Spotify desktop app** (Free or Premium), not the web player
 * **Windows 11**. Windows 10 is untested: capturing one app's audio needs a recent Windows.
@@ -65,7 +67,7 @@ And with `album_art = true`, showing the cover of the song:
 2. Close the game.
 3. Copy `vi_radio.asi` into the folder your runtime loads .asi files from:
    * **larp**: its `mods` folder, `Larp\mods\`, next to `Larp\bin\` (make it if it isn't there).
-   * **Other runtimes** (untested): an .asi loader such as [VISE](https://github.com/letilav0/VISE) (its `plugins\`
+   * **Other runtimes** (see [Tested Layers](#tested-layers)): an .asi loader such as [VISE](https://github.com/letilav0/VISE) (its `plugins\`
      folder) or [ViceASI](https://github.com/PEVsufferer/ViceASI) (its own folder, `plugins\` or `scripts\`).
    An older install as `vi_radio.dll` in `Larp\mods\` keeps working and updating; delete it if you switch to the .asi.
 4. Start the game, get in a car, open the radio wheel and pick **Spotify**. Spotify can be opened before or after.
@@ -108,6 +110,25 @@ running a minute), the previous one comes back by itself and that version is ski
 `auto_update = false` in `vi_radio.toml`. Your own `icon_rgba.bin` is never replaced.
 
 **Uninstall:** delete `vi_radio.asi`, any optional `icon_rgba.bin`, and the `vi_radio*` files it wrote next to them.
+
+**Something wrong?** [Open a bug report](../../issues/new?template=bug_report.yml) and attach `vi_radio.log` (next to
+`vi_radio.asi`); it says what the mod did.
+
+## Tested Layers
+
+The runtimes (the compatibility layers that run the Xbox game on PC) all run the same game build, and the mod finds the
+game by its code, so it should work on any of them. Only a real run shows it does, and only larp is tested here.
+
+| Runtime | Runtime version | Mod version | Result | Report |
+| --- | --- | --- | --- | --- |
+| larp | 1.3.0 | v0.3.1 | Works; can crash the game after a long session (fixed in v0.3.2-rc.1) | c4k3ss (maintainer) |
+
+**Tried it on another runtime, or a newer version of one?** [Send a test report](../../issues/new?template=layer_report.yml)
+with your `vi_radio.log`. A working run helps as much as a broken one. The first report for each runtime or runtime
+version gets a row here, with your GitHub name and a link to your report.
+
+**Linux** (through Wine or Proton): untested, and unlikely to work, since the mod finds Spotify through Windows' own
+media controls and the Windows Spotify app.
 
 ## What It Touches
 
