@@ -52,7 +52,7 @@ impl Artists {
     /// Spotify's page can be read (false after UI Automation failed to start, until it starts).
     pub fn available(&self) -> bool { self.uia.is_some() || self.init_failed.is_none() }
 
-    /// The song's artists, if Spotify shows `title` with `first` (the media session's artist) as its first artist.
+    /// The song's artists, if Spotify shows `title` with `first` (the media session's artist) among its artists.
     pub fn read(&mut self, title: &str, first: &str) -> Option<Vec<String>> {
         if !self.ready() { return None; }
         let u = self.uia.as_ref()?;
@@ -143,8 +143,10 @@ fn collect(arr: &IUIAutomationElementArray) -> Vec<Link> {
 
 /// In document order: a title link (.../album/ or .../track/) named `title`, directly followed by artist links.
 /// Returns the title link's index and the artist names. The run ends at the first artist page already in it: with
-/// Spotify's Now Playing view open, the bar's artists are directly followed by that view's card for the first artist
-/// ("rexv2" -> "slayr" -> "rexv2 Verified account", same .../artist/<id>; seen 2026-12-12).
+/// Spotify's Now Playing view open, the bar's artists are directly followed by that view's cards for the song's artists
+/// ("rexv2" -> "slayr" -> "rexv2 Verified account", same .../artist/<id>; seen 2026-12-12). The media session's
+/// artist (`first`) need not be the first one: for a song by "¥$, Kanye West, Ty Dolla $ign" it said "¥$" once
+/// and "Kanye West" when the song came round again (2026-12-12).
 fn find(links: &[Link], title: &str, first: &str) -> Option<(usize, Vec<String>)> {
     let title = title.trim();
     let first = first.trim();
@@ -161,7 +163,7 @@ fn find(links: &[Link], title: &str, first: &str) -> Option<(usize, Vec<String>)
             .filter(|a| !a.is_empty())
             .collect();
         let Some(a0) = artists.first() else { continue };
-        if first.is_empty() || first == a0 || first.starts_with(a0.as_str()) { return Some((i, artists)); }
+        if first.is_empty() || artists.iter().any(|a| a == first) || first.starts_with(a0.as_str()) { return Some((i, artists)); }
     }
     None
 }
@@ -220,6 +222,17 @@ mod tests {
         let links = [l("Now playing: bowling by rexv2, slayr", AL), l("bowling", AL), l("rexv2", AR), l("slayr", AR2),
                      l("rexv2 Verified account", AR), l("Dec 13 Mesa", "https://xpui.app.spotify.com/concert/x")];
         assert_eq!(find(&links, "bowling", "rexv2"), Some((1, vec!["rexv2".to_string(), "slayr".to_string()])));
+    }
+
+    #[test]
+    fn media_session_artist_not_first() {
+        const AR2: &str = "https://xpui.app.spotify.com/artist/5K4W6rqBFWDnAN6FQUkS6x";
+        const AR3: &str = "https://xpui.app.spotify.com/artist/7c0XG5cIJTrrAgEC3ULPiq";
+        let links = [l("FUK SUMN", AL), l("¥$", AR), l("Kanye West", AR2), l("Ty Dolla $ign", AR3), l("Kanye West", AR2)];
+        let all = Some((0, vec!["¥$".to_string(), "Kanye West".to_string(), "Ty Dolla $ign".to_string()]));
+        assert_eq!(find(&links, "FUK SUMN", "Kanye West"), all);
+        assert_eq!(find(&links, "FUK SUMN", "¥$"), all);
+        assert_eq!(find(&links, "FUK SUMN", "Kanye"), None); // a whole name, not a part of one
     }
 
     #[test]
