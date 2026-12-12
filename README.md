@@ -129,7 +129,7 @@ game by its code, so it should work on any of them. Only a real run shows it doe
 
 | Runtime | Runtime version | Mod version | Result | Report |
 | --- | --- | --- | --- | --- |
-| larp | v1.3.1-linux | v0.3.1 | Works | [TyuTheSavage's test video](https://youtu.be/JVInpiJv1-I) |
+| larp | v1.3.1-linux | v0.3.1 | Works (2 hour session) | [Test video](https://youtu.be/JVInpiJv1-I) |
 | larp | 1.3.0 | v0.3.2-rc.2 | Works (short session so far) | c4k3ss (maintainer) |
 | larp | 1.3.0 | v0.3.1 | Works; can crash the game after a long session (fixed in v0.3.2-rc.1) | c4k3ss (maintainer) |
 | VODKA | 0.6.3 | v0.3.2-rc.2 | Works | c4k3ss (maintainer) |
