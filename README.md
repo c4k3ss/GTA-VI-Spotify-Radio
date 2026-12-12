@@ -119,10 +119,11 @@ running a minute), the previous one comes back by itself and that version is ski
 ## Tested Layers
 
 The runtimes (the compatibility layers that run the Xbox game on PC) all run the same game build, and the mod finds the
-game by its code, so it should work on any of them. Only a real run shows it does, and only larp is tested here.
+game by its code, so it should work on any of them. Only a real run shows it does, and so far only larp and VODKA are tested here.
 
 | Runtime | Runtime version | Mod version | Result | Report |
 | --- | --- | --- | --- | --- |
+| larp | 1.3.0 | v0.3.2-rc.2 | Works (short session so far) | c4k3ss (maintainer) |
 | larp | 1.3.0 | v0.3.1 | Works; can crash the game after a long session (fixed in v0.3.2-rc.1) | c4k3ss (maintainer) |
 | VODKA | 0.6.3 | v0.3.2-rc.2 | Works | c4k3ss (maintainer) |
 
