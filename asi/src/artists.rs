@@ -142,14 +142,21 @@ fn collect(arr: &IUIAutomationElementArray) -> Vec<Link> {
 }
 
 /// In document order: a title link (.../album/ or .../track/) named `title`, directly followed by artist links.
-/// Returns the title link's index and the artist names.
+/// Returns the title link's index and the artist names. The run ends at the first artist page already in it: with
+/// Spotify's Now Playing view open, the bar's artists are directly followed by that view's card for the first artist
+/// ("rexv2" -> "slayr" -> "rexv2 Verified account", same .../artist/<id>; seen 2026-12-12).
 fn find(links: &[Link], title: &str, first: &str) -> Option<(usize, Vec<String>)> {
     let title = title.trim();
     let first = first.trim();
     for (i, l) in links.iter().enumerate() {
         if !(l.value.contains("/album/") || l.value.contains("/track/")) || l.name.trim() != title { continue; }
+        let mut seen: Vec<&str> = Vec::new();
         let artists: Vec<String> = links[i + 1..].iter()
-            .take_while(|a| a.value.contains("/artist/"))
+            .take_while(|a| {
+                let fresh = a.value.contains("/artist/") && !seen.contains(&a.value.as_str());
+                if fresh { seen.push(a.value.as_str()); }
+                fresh
+            })
             .map(|a| a.name.trim().to_string())
             .filter(|a| !a.is_empty())
             .collect();
@@ -195,15 +202,24 @@ mod tests {
     fn l(name: &str, value: &str) -> Link { Link { name: name.into(), value: value.into() } }
     const AL: &str = "https://xpui.app.spotify.com/album/2AyMtdDF0mmc6bI4ljSIaN";
     const AR: &str = "https://xpui.app.spotify.com/artist/3qiHUAX7zY4Qnjx8TNUzVx";
+    const AR_B: &str = "https://xpui.app.spotify.com/artist/5D7sVyquT4yqbTzBxSy3hd"; // a second artist: its own page
 
     #[test]
     fn bar() {
-        let links = [l("Home", "https://xpui.app.spotify.com/"), l("Lil Krazy", AL), l("Yeat", AR), l("Lyfestyle Corporation", AR),
+        let links = [l("Home", "https://xpui.app.spotify.com/"), l("Lil Krazy", AL), l("Yeat", AR), l("Lyfestyle Corporation", AR_B),
                      l("Other", AL)];
         assert_eq!(find(&links, "Lil Krazy", "Yeat"), Some((1, vec!["Yeat".to_string(), "Lyfestyle Corporation".to_string()])));
         assert_eq!(find(&links, "Lil Krazy", ""), Some((1, vec!["Yeat".to_string(), "Lyfestyle Corporation".to_string()])));
         assert_eq!(find(&links, "Lil Krazy", "Someone Else"), None);
         assert_eq!(find(&links, "Other", "Yeat"), None); // no artist links after it
+    }
+
+    #[test]
+    fn now_playing_view_card_is_not_an_artist() {
+        const AR2: &str = "https://xpui.app.spotify.com/artist/0SL3lfuoGLMnvdtfbVRkRS";
+        let links = [l("Now playing: bowling by rexv2, slayr", AL), l("bowling", AL), l("rexv2", AR), l("slayr", AR2),
+                     l("rexv2 Verified account", AR), l("Dec 13 Mesa", "https://xpui.app.spotify.com/concert/x")];
+        assert_eq!(find(&links, "bowling", "rexv2"), Some((1, vec!["rexv2".to_string(), "slayr".to_string()])));
     }
 
     #[test]
