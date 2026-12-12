@@ -1,6 +1,6 @@
 //! The song's album cover as the wheel icon (`album_art = true` in vi_radio.toml; off by default). The media session
 //! gives Spotify's cover as a thumbnail stream; it is decoded, cropped to the middle square, scaled to 256x256 RGBA and
-//! handed to icon.rs, which shows it in place of the built-in station logo. A song with no cover shows the logo.
+//! handed to icon.rs, which shows it in place of the Spotify icon. A song with no cover shows the Spotify icon.
 //!
 //! Spotify can update the thumbnail a moment after the title, so each song's cover is read at once and then several
 //! times in its first seconds (FETCH_AT). A read only decodes when the thumbnail's bytes differ from the last decoded
@@ -209,7 +209,7 @@ mod tests {
         struct Apartment;
         impl Drop for Apartment { fn drop(&mut self) { unsafe { CoUninitialize(); } } }
         let _apartment = Apartment;
-        let pixels = decode_icon(include_bytes!("../../logo.png")).unwrap().unwrap();
+        let pixels = decode_icon(include_bytes!("../../assets/icon.png")).unwrap().unwrap();
         assert_eq!(pixels.len(), crate::icon::PIXELS);
         // The helper must leave the caller's STA initialized, without changing its apartment.
         assert_eq!(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }, windows::core::HRESULT(1));

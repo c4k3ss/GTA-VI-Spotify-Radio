@@ -1,6 +1,6 @@
 name: Release
 
-# Push a tag like v0.1.0 and this builds the DLL (with logo.png embedded) and attaches to a GitHub
+# Push a tag like v0.1.0 and this builds the DLL (with assets/icon.rgba embedded) and attaches to a GitHub
 # release of that tag: vi_radio.zip (vi_radio.asi), the DLL on its own as vi_radio.asi and as
 # vi_radio.dll (what installed copies of each kind update themselves from, see asi/src/update.rs; copies installed as
 # vi_radio.dll before 0.3 look for that name), vi_radio.pdb (its symbols, for crash reports: larp names the faulting

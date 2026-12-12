@@ -22,3 +22,4 @@
 !/tools/
 /tools/*
 !/tools/make_icon.py
+!/tools/linux/

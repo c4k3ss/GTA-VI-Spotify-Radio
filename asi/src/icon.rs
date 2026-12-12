@@ -21,7 +21,7 @@ pub const G_SLOTS: usize = 0x9c3e108;       // g_tex_mip_slots: pointer to the 1
 pub const VAULT_ICON_KEY: u64 = 0x718dc4e912037335;
 pub const W: usize = 256; pub const H: usize = 256; pub const PIXELS: usize = W * H * 4;
 
-/// Desired content: the base logo texture or a cover. The slot itself always holds ICON_TEX.
+/// Desired content: the base Spotify texture or a cover. The slot itself always holds ICON_TEX.
 pub static TEX: AtomicUsize = AtomicUsize::new(0);
 pub static ICON_TEX: AtomicUsize = AtomicUsize::new(0);
 // Original descriptor record of the stable view, restored when a song has no artwork.
@@ -39,8 +39,8 @@ static OURS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// pixels were read MAX_COVERS covers ago, a minute or more). The buffer written is never the one on the wheel.
 struct Cover { hash: u64, buf: usize, tex: usize, used: u64 }
 struct Art {
-    want: Option<Option<(u64, Vec<u8>)>>, // asked for, not shown yet: Some(None) = the built-in logo
-    shown: Option<u64>,                    // the cover on the wheel (None: the built-in logo)
+    want: Option<Option<(u64, Vec<u8>)>>, // asked for, not shown yet: Some(None) = the Spotify icon
+    shown: Option<u64>,                    // the cover on the wheel (None: the Spotify icon)
     covers: Vec<Cover>,
     uses: u64,
     at: Option<Instant>,
@@ -145,7 +145,7 @@ unsafe fn retarget_view(view: usize, record: usize) -> bool {
     true
 }
 
-/// art.rs: show this cover (`hash` of its pixels; 256x256 RGBA8, PIXELS bytes) on the wheel, or the built-in logo again
+/// art.rs: show this cover (`hash` of its pixels; 256x256 RGBA8, PIXELS bytes) on the wheel, or the Spotify icon again
 /// (None). keep() does it.
 pub fn show_art(cover: Option<(u64, Vec<u8>)>) {
     if cover.as_ref().is_some_and(|(_, p)| p.len() != PIXELS) { return; }
@@ -173,7 +173,7 @@ pub fn install_external_base(px: &[u8]) -> bool {
     true
 }
 
-/// What the wheel shows or is about to: the hash of a cover, or None for the built-in logo. A cover that could not be
+/// What the wheel shows or is about to: the hash of a cover, or None for the Spotify icon. A cover that could not be
 /// made is not shown, so art.rs asks for it again at its next read.
 pub fn art_target() -> Option<u64> {
     let Ok(a) = ART.lock() else { return None };
@@ -189,7 +189,7 @@ unsafe fn art(image: usize) {
     a.at = Some(Instant::now());
     let Some((hash, px)) = want else {
         a.shown = None;
-        if TEX.swap(icon, Ordering::SeqCst) != icon { log("icon: no cover: the built-in logo again"); }
+        if TEX.swap(icon, Ordering::SeqCst) != icon { log("icon: no cover: the Spotify icon again"); }
         return;
     };
     a.uses += 1;
@@ -275,7 +275,7 @@ pub unsafe fn keep(image: usize) {
     }
 }
 
-/// A valid legacy/custom RGBA file wins; missing or broken overrides use the embedded logo pixels.
+/// A valid legacy/custom RGBA file wins; missing or broken overrides use the embedded Spotify icon pixels.
 fn load_pixels(path: &std::path::Path) -> Result<Vec<u8>, String> {
     match std::fs::read(path) {
         Ok(data) if data.len() == PIXELS => return Ok(data),
@@ -283,7 +283,7 @@ fn load_pixels(path: &std::path::Path) -> Result<Vec<u8>, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
         Err(e) => log(&format!("icon: {}: {e}; using built-in icon", path.display())),
     }
-    Ok(include_bytes!("../../assets/logo.rgba").to_vec())
+    Ok(include_bytes!("../../assets/icon.rgba").to_vec())
 }
 
 /// Prepare the pixels and point our row at The Vault's icon key; keep() creates the texture once its slot is loaded.
@@ -387,9 +387,12 @@ mod tests {
         impl Drop for Cleanup { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
         let _cleanup = Cleanup(dir.clone());
         let path = dir.join("icon_rgba.bin");
-        let built_in = load_pixels(&path).expect("missing override uses embedded logo pixels");
+        let built_in = load_pixels(&path).expect("missing override uses embedded Spotify icon pixels");
         assert_eq!(built_in.len(), PIXELS);
-        // The repository logo is the default station artwork.
+        use sha2::{Digest, Sha256};
+        assert_eq!(format!("{:x}", Sha256::digest(&built_in)),
+            "b019615b7fd3b1c23531c7cfd9be1d501642f887399d83e9c39d7dc759f34e97",
+            "embedded icon must match the legacy make_icon.py RGBA output");
         assert!(built_in.iter().skip(3).step_by(4).any(|&a| a < 255), "icon transparency is preserved");
         let custom = vec![37; PIXELS];
         std::fs::write(&path, &custom).unwrap();

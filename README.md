@@ -39,7 +39,7 @@
 
 ## Screenshots
 
-The station on the radio wheel with the song playing, with the built-in station logo:
+The station on the radio wheel with the song playing, with the Spotify icon:
 
 <p align="center">
   <img src="docs/images/screenshot-1.png" alt="The Spotify station on the radio wheel: No Pole by Don Toliver" width="49%">
@@ -59,8 +59,8 @@ And with `album_art = true`, showing the cover of the song:
   newer (tested with v1.3.0). Other runtimes for that build should work through an .asi loader (see Install);
   [Tested Layers](#tested-layers) lists the ones tried so far.
   The DLL finds the game by its code; on any other game build it logs it and changes nothing.
-* The **Spotify desktop app** (Free or Premium), not the web player, or Spotify (Launcher) on Linux.
-* **Windows 11 or CachyOS 7.3.8-1**. Windows 10 and other Linux distributions are untested: capturing one app's audio needs a recent Windows.
+* The **Spotify desktop app** (Free or Premium), not the web player.
+* **Windows 11**. Windows 10 is untested: capturing one app's audio needs a recent Windows.
 
 ## Install
 
@@ -97,10 +97,9 @@ plays through the station. To keep it playing on your PC instead, put `pause_on_
 the station then takes it over while you listen and gives it back playing when you tune away.
 
 **Album cover:** `album_art = true` in `vi_radio.toml` shows the cover of the song that's playing as the station's icon
-(the one Spotify gives Windows for its media controls, cropped square). A song without a cover shows the built-in logo.
+(the one Spotify gives Windows for its media controls, cropped square). A song without a cover shows the Spotify icon.
 
-**Default icon:** `logo.png` is embedded as portable 256x256 RGBA pixels in `vi_radio.asi`; no separate icon file is needed.
-An optional
+**Default icon:** the green Spotify icon is embedded as portable RGBA pixels in `vi_radio.asi`; no separate icon file is needed. An optional
 `icon_rgba.bin` next to it overrides the built-in icon, so existing icons keep working. Any square picture works:
 with Python and Pillow, run `python tools/make_icon.py picture.png icon_rgba.bin`, then put the file next to
 `vi_radio.asi`. A missing, unreadable or incorrectly sized override falls back to the built-in icon.
@@ -124,7 +123,7 @@ game by its code, so it should work on any of them. Only a real run shows it doe
 
 | Runtime | Runtime version | Mod version | Result | Report |
 | --- | --- | --- | --- | --- |
-| larp | v1.3.1-linux | v0.3.2-rc.2 | Works (short session so far) | TyuTheSavage (integrated Linux) |
+| larp | v1.3.1-linux | v0.3.2-rc.2 | Works | [TyuTheSavage's test video](https://youtu.be/JVInpiJv1-I) |
 | larp | 1.3.0 | v0.3.2-rc.2 | Works (short session so far) | c4k3ss (maintainer) |
 | larp | 1.3.0 | v0.3.1 | Works; can crash the game after a long session (fixed in v0.3.2-rc.1) | c4k3ss (maintainer) |
 | VODKA | 0.6.3 | v0.3.2-rc.2 | Works | c4k3ss (maintainer) |
@@ -133,7 +132,7 @@ game by its code, so it should work on any of them. Only a real run shows it doe
 with your `vi_radio.log`. A working run helps as much as a broken one. The first report for each runtime or runtime
 version gets a row here, with your GitHub name and a link to your report.
 
-**Linux / Proton:** an opt-in companion path is available for Spotify installed on the Linux desktop. Start
+**Linux / Proton:** tested on CachyOS with larp v1.3.1-linux and Spotify (Launcher) installed from pacman. An opt-in companion path is available for Spotify on the Linux desktop. Start
 `tools/linux/vi_radio_linux.py` before the game, then pass `VI_RADIO_LINUX_BRIDGE=1` into the Proton game process
 (for Steam, add it to the game's launch options before the existing command). The helper requires `playerctl`,
 `pactl`, and `parec`; PipeWire users need its PulseAudio compatibility service (`pipewire-pulse`). For cover art,
@@ -141,8 +140,7 @@ install Python Pillow or `ffmpeg` on Linux so the helper can decode album art to
 temporary null sink and moves Spotify's stream there only while the custom station is selected, then restores its
 previous sink. The ASI receives captured 48 kHz audio over localhost UDP and gets playback state/song text over
 localhost HTTP. UI Automation artist enrichment and local-file loudness analysis still use Windows APIs and are not
-provided by this Linux bridge. Album art is fetched from Spotify's MPRIS art URL when `album_art = true`. This path
-has not yet been verified on a real Proton setup.
+provided by this Linux bridge. Album art is fetched from Spotify's MPRIS art URL when `album_art = true`.
 
 Quick start from the repository root:
 
