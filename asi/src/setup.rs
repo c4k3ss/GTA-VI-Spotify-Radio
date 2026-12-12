@@ -129,7 +129,7 @@ unsafe fn text_at_known(key: u32) -> Option<usize> {
 /// `N` bytes at `a` in this process, copied with ReadProcessMemory: None (not a fault inside the game) when that
 /// memory is not there or was freed meanwhile. This runs while the game is still loading and freeing memory: a
 /// VirtualQuery check followed by a plain read could still fault in between.
-unsafe fn copy<const N: usize>(a: usize) -> Option<[u8; N]> {
+pub(crate) unsafe fn copy<const N: usize>(a: usize) -> Option<[u8; N]> {
     let mut out = [0u8; N];
     let mut got = 0usize;
     let ok = ReadProcessMemory(GetCurrentProcess(), a as *const _, out.as_mut_ptr() as *mut _, N, &mut got);
