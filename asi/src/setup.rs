@@ -4,8 +4,10 @@
 use crate::game::*;
 use crate::log;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_PRIVATE, MEM_RESERVE,
     PAGE_GUARD, PAGE_NOACCESS, PAGE_READWRITE};
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 pub const RC_HASH: u32 = 0xF60CF1EA;   // joaat("vip_radio_custom")
 pub const TEMPLATE: u32 = 0xa7e557a1;  // VCRR
@@ -133,8 +135,17 @@ unsafe fn text_at_known(key: u32) -> Option<usize> {
     None
 }
 
-/// Every private region, for the entry {key, 0, obj} whose obj holds The Vault's (or our) text.
+/// The Vault's text entry is somewhere in memory (a scan: see find_text_scan). For hosts that do not keep it at
+/// KNOWN_ENTRY (vodka): lib.rs wait_ready asks this, a few seconds apart, instead of waiting for the address.
+pub unsafe fn text_scan_finds() -> bool { find_text_scan(VAULT_KEY).is_some() }
+
+/// Every private region, for the entry {key, 0, obj} whose obj holds The Vault's (or our) text. The regions are copied
+/// out in chunks with ReadProcessMemory, which fails on memory the game frees while we read (this runs while the game
+/// is still loading) instead of faulting inside the game process.
 unsafe fn find_text_scan(key: u32) -> Option<usize> {
+    const CHUNK: usize = 1 << 20;
+    let proc = GetCurrentProcess();
+    let mut buf = vec![0u8; CHUNK + 16];
     let mut a = 0usize; let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
     let readable = |s: usize| -> bool {
         let mut m: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
@@ -145,20 +156,28 @@ unsafe fn find_text_scan(key: u32) -> Option<usize> {
         if VirtualQuery(a as *const _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) == 0 { break; }
         let base = mbi.BaseAddress as usize; let size = mbi.RegionSize;
         if mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE && (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) == 0 && size <= (512 << 20) {
-            let words = std::slice::from_raw_parts(base as *const u32, size / 4);
-            let mut i = 0;
-            while i + 3 < words.len() {
-                if words[i] == key && words[i + 1] == 0 {
-                    let obj = (words[i + 2] as usize) | ((words[i + 3] as usize) << 32);
-                    if obj > 0x10000 && readable(obj) {
-                        let sp = rq(obj + 8);
-                        if sp > 0x10000 && readable(sp) {
-                            let s = std::slice::from_raw_parts(sp as *const u8, 10);
-                            if s == b"The Vault\0" || s.starts_with(b"Spotify") { return Some(obj); }
+            let mut off = 0usize;
+            while off < size {
+                // 16 bytes more than the step, so an entry across a chunk edge is whole in one of them
+                let want = (size - off).min(CHUNK + 16);
+                let mut got = 0usize;
+                ReadProcessMemory(proc, (base + off) as *const _, buf.as_mut_ptr() as *mut _, want, &mut got); // partial copies count
+                let mut i = 0usize;
+                while i + 16 <= got {
+                    let p = buf.as_ptr().add(i);
+                    if core::ptr::read_unaligned(p as *const u32) == key && core::ptr::read_unaligned(p.add(4) as *const u32) == 0 {
+                        let obj = core::ptr::read_unaligned(p.add(8) as *const usize);
+                        if obj > 0x10000 && readable(obj) {
+                            let sp = rq(obj + 8);
+                            if sp > 0x10000 && readable(sp) {
+                                let s = std::slice::from_raw_parts(sp as *const u8, 10);
+                                if s == b"The Vault\0" || s.starts_with(b"Spotify") { return Some(obj); }
+                            }
                         }
                     }
+                    i += 8; // entries are 8-aligned
                 }
-                i += 2; // entries are 8-aligned
+                off += CHUNK;
             }
         }
         a = base + size;
@@ -183,4 +202,33 @@ pub unsafe fn set_name(text: &str) -> Result<usize, String> {
 pub unsafe fn write_name(buf: usize, text: &str) {
     let b = text.as_bytes(); let n = b.len().min(NAME_MAX - 1);
     std::ptr::copy_nonoverlapping(b.as_ptr(), buf as *mut u8, n); std::ptr::write_bytes((buf + n) as *mut u8, 0, NAME_MAX - n);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// find_text_scan (chunked ReadProcessMemory copies) sees an entry that crosses a chunk edge and one at the start of a
+    /// later chunk, and finds nothing for a key that is not there.
+    #[test]
+    fn text_scan_finds_entries_around_chunk_edges() {
+        unsafe {
+            let size = 4usize << 20;
+            let region = VirtualAlloc(std::ptr::null(), size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as usize;
+            assert_ne!(region, 0);
+            // a text object {vtable, char*} and its string, as set_name leaves them
+            let (obj, text) = (region + 0x2000, region + 0x3000);
+            std::ptr::copy_nonoverlapping(b"Spotify\0".as_ptr(), text as *mut u8, 8);
+            wq(obj, 0x1234_5678); wq(obj + 8, text);
+            // entries {key, 0, obj}: the first spans the 1 MiB edge (last 8 bytes of chunk 0 and first 8 of chunk 1)
+            let entry_a = region + (1 << 20) - 8;
+            wd(entry_a, 0x00a1_b2c3); wd(entry_a + 4, 0); wq(entry_a + 8, obj);
+            let entry_b = region + (2 << 20);
+            wd(entry_b, 0x00d4_e5f6); wd(entry_b + 4, 0); wq(entry_b + 8, obj);
+            assert_eq!(find_text_scan(0x00a1_b2c3), Some(obj));
+            assert_eq!(find_text_scan(0x00d4_e5f6), Some(obj));
+            assert_eq!(find_text_scan(0x00ee_ee01), None);
+            windows_sys::Win32::System::Memory::VirtualFree(region as *mut _, 0, windows_sys::Win32::System::Memory::MEM_RELEASE);
+        }
+    }
 }
