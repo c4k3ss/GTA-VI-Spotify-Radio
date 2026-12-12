@@ -85,8 +85,9 @@ Streamed songs are never changed. In `vi_radio.toml`: `normalize_local_files = f
 `local_files_lufs = -11` (Spotify's *Loud*) or `-19` (*Quiet*) matches another Spotify volume level.
 
 **Skipping songs:** on a controller, hold d-pad left (the radio wheel) and press **B** for the next song or **X** to
-go back, while the radio plays the Spotify station. Or skip in Spotify or with your keyboard's media keys (Next /
-Previous Track). The wheel follows. `controller_skip = false` in `vi_radio.toml` turns the controller buttons off.
+go back, while the radio plays the Spotify station (**Circle** and **Square** on a DualSense). Or skip in Spotify or
+with your keyboard's media keys (Next / Previous Track). The wheel follows. `controller_skip = false` in
+`vi_radio.toml` turns the controller buttons off.
 
 **Spotify already playing when the game starts:** it is paused once the game world has loaded, so your music only
 plays through the station. To keep it playing on your PC instead, put `pause_on_start = false` in `vi_radio.toml`;
@@ -127,7 +128,9 @@ running a minute), the previous one comes back by itself and that version is ski
   each file once, with Windows' own decoders at background priority, to measure its loudness. Nothing is written to
   them.
 * **Your controller**, read-only: while the game window is in front it reads the buttons through XInput (Windows'
-  controller API, the one larp uses too) to see d-pad left + X / B. Nothing is sent to the controller.
+  controller API, the one larp uses too) to see d-pad left + X / B. A DualSense is not an XInput device, so when no
+  XInput controller is connected it opens the DualSense's HID device (shared, read-only, USB or Bluetooth) and reads
+  its input reports for d-pad left + Circle / Square. Nothing is sent to the controller.
 * **Spotify's mute**: muting Spotify in the volume mixer would silence it in the game too, so it is unmuted while the
   station plays and muted again afterwards.
 * **The internet, for updates only**: once per game start it asks GitHub's API for this repository's latest release

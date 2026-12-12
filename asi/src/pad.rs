@@ -1,7 +1,8 @@
-//! Controller skip: hold d-pad left (the radio wheel) and press B for Spotify's next song, X to go back. Read
-//! straight from the controller through XInput (as larp reads it), only while the game window is in front; link.rs
-//! acts on a press only while the player's car radio plays our station. `controller_skip = false` in vi_radio.toml
-//! turns it off. The game sees the buttons too (with the wheel open X and B do nothing there).
+//! Controller skip: hold d-pad left (the radio wheel) and press B for Spotify's next song, X to go back (Circle and
+//! Square on a DualSense). Read straight from the controller, only while the game window is in front: through XInput
+//! (as larp reads it), or, for a DualSense, which is not an XInput device and which vodka reads over HID, from its HID
+//! reports (hidpad.rs). link.rs acts on a press only while the game plays our station. `controller_skip = false` in
+//! vi_radio.toml turns it off. The game sees the buttons too (with the wheel open X and B do nothing there).
 
 use crate::log;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,10 +15,10 @@ use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Threading::WaitForSingleObject;
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
-// XINPUT_GAMEPAD wButtons
-const DPAD_LEFT: u16 = 0x0004;
-const B: u16 = 0x2000;
-const X: u16 = 0x4000;
+// XINPUT_GAMEPAD wButtons (hidpad.rs reports a DualSense in the same layout)
+pub(crate) const DPAD_LEFT: u16 = 0x0004;
+pub(crate) const B: u16 = 0x2000;
+pub(crate) const X: u16 = 0x4000;
 /// A press waits this long for link.rs (a busy tick can take a moment); older ones are dropped, never acted on late.
 const FRESH: Duration = Duration::from_secs(2);
 const POLL: Duration = Duration::from_millis(10);
@@ -110,42 +111,76 @@ fn skips(last: u16, now: u16) -> impl Iterator<Item = Skip> {
     [(B, Skip::Next), (X, Skip::Previous)].into_iter().filter(move |&(bit, _)| held && down & bit != 0).map(|(_, s)| s)
 }
 
+/// Queues the skips a new reading asks for (only while the game window is in front).
+fn note(last: u16, now: u16, front: bool) {
+    if !front { return; }
+    let new: Vec<Skip> = skips(last, now).collect();
+    if new.is_empty() { return; }
+    let mut p = presses();
+    p.retain(|(t, _)| t.elapsed() < FRESH); // none taken (the link thread gone): no pile-up
+    p.extend(new.into_iter().map(|s| (Instant::now(), s)));
+}
+
 fn run() {
-    let Some((module, get)) = xinput() else { log("pad: XInput not found; no controller skip"); return };
-    log("pad: hold d-pad left (radio wheel) and press B = next song, X = previous");
+    let xi = xinput();
+    match xi { Some(_) => log("pad: hold d-pad left (radio wheel) and press B = next song, X = previous"),
+               None => log("pad: XInput not found (a DualSense is still read over HID)") }
+    log("pad: a DualSense: hold d-pad left and press Circle = next song, Square = previous");
     let mut last = [0u16; 4];
     let mut connected = [false; 4];
+    // a DualSense is not an XInput device and vodka reads it over HID (hidpad.rs); read here only while no XInput pad
+    // is connected, or a pad seen both ways would skip twice for one press
+    let mut hid: Option<crate::hidpad::Hid> = None;
+    let mut hid_last: Option<u16> = None; // None: the first reading is the baseline
+    let mut hid_err = String::new();
     let mut next_scan = Instant::now();
     while !STOP.load(Ordering::SeqCst) {
         let scan = Instant::now() >= next_scan;
         if scan { next_scan = Instant::now() + SCAN; }
         let front = game_in_front();
-        for i in 0..4 {
-            if !connected[i] && !scan { continue; }
-            let mut s = State::default();
-            let ok = unsafe { get(i as u32, &mut s) } == 0;
-            let now = if ok { s.buttons } else { 0 };
-            if ok != connected[i] {
-                log(&format!("pad: controller {} {}", i + 1, if ok { "connected" } else { "gone" }));
-                connected[i] = ok;
-                // the first reading is the baseline: buttons already down then (held through a reconnect, or at
-                // start) are not new presses
+        if let Some((_, get)) = xi {
+            for i in 0..4 {
+                if !connected[i] && !scan { continue; }
+                let mut s = State::default();
+                let ok = unsafe { get(i as u32, &mut s) } == 0;
+                let now = if ok { s.buttons } else { 0 };
+                if ok != connected[i] {
+                    log(&format!("pad: controller {} {}", i + 1, if ok { "connected" } else { "gone" }));
+                    connected[i] = ok;
+                    // the first reading is the baseline: buttons already down then (held through a reconnect, or at
+                    // start) are not new presses
+                    last[i] = now;
+                    continue;
+                }
+                note(last[i], now, front);
                 last[i] = now;
-                continue;
             }
-            if front {
-                let new: Vec<Skip> = skips(last[i], now).collect();
-                if !new.is_empty() {
-                    let mut p = presses();
-                    p.retain(|(t, _)| t.elapsed() < FRESH); // none taken (the link thread gone): no pile-up
-                    p.extend(new.into_iter().map(|s| (Instant::now(), s)));
+        }
+        if connected.iter().any(|&c| c) {
+            if hid.take().is_some() { log("pad: an XInput controller is connected; the DualSense is no longer read over HID"); }
+        } else {
+            if hid.is_none() && scan {
+                match crate::hidpad::Hid::open() {
+                    Ok(Some(h)) => { hid = Some(h); hid_last = None; hid_err.clear(); }
+                    Ok(None) => hid_err.clear(),
+                    Err(e) => if e != hid_err { log(&format!("pad: DualSense found but not readable: {e}")); hid_err = e; },
                 }
             }
-            last[i] = now;
+            if let Some(h) = hid.as_mut() {
+                match h.poll() {
+                    Ok(Some(now)) => {
+                        if let Some(prev) = hid_last { note(prev, now, front); }
+                        hid_last = Some(now);
+                    }
+                    Ok(None) => {}
+                    Err(()) => { log("pad: the DualSense is gone"); hid = None; }
+                }
+            }
         }
         std::thread::sleep(POLL);
     }
-    unsafe { FreeLibrary(module); }
+    drop(hid); // cancels its pending read and closes the device before the DLL can be unloaded
+    if let Some((module, _)) = xi { unsafe { FreeLibrary(module); } }
 }
 
 #[cfg(test)]
