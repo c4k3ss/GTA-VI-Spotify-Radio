@@ -107,7 +107,7 @@ struct Link {
     artists: crate::artists::Artists,
     raw: (String, String, String),  // the media session's title + artist + album the list below belongs to
     all: Option<Vec<String>>,
-    read_until: Option<Instant>,    // keep asking until then (Spotify's page can lag the media session)
+    read_since: Option<Instant>,    // asking since then (the song changed); None: found or given up (read_wait)
     next_read: Instant,
     last_early: u32,
     last_carrier: u32,
@@ -126,9 +126,20 @@ const LOCAL_LOOK: Duration = Duration::from_secs(30);
 
 /// Asking Spotify's page again after a miss (a bar check is < 1 ms; artists.rs limits full searches to one a second).
 const READ_EVERY: Duration = Duration::from_millis(250);
+/// Spotify's page usually shows a new song within a second, but it can lag far longer (seen 2026-12-12 under VODKA:
+/// more than 6 s after a run of quick skips, while the game was in front): after the first seconds, ask less often
+/// (each full search can take up to artists.rs's 1.5 s timeout on this thread), and give up after two minutes.
+const READ_FAST_FOR: Duration = Duration::from_secs(6);
+const READ_SLOW_EVERY: Duration = Duration::from_secs(5);
+const READ_GIVE_UP: Duration = Duration::from_secs(120);
+
+/// `age` after the song changed: ask now, and again after the returned wait if it misses; None = stop asking.
+fn read_wait(age: Duration) -> Option<Duration> {
+    if age >= READ_GIVE_UP { None } else if age < READ_FAST_FOR { Some(READ_EVERY) } else { Some(READ_SLOW_EVERY) }
+}
 
 impl Link {
-    fn read_due(&self) -> bool { self.read_until.is_some() && Instant::now() >= self.next_read }
+    fn read_due(&self) -> bool { self.read_since.is_some() && Instant::now() >= self.next_read }
 }
 
 fn run() {
@@ -140,7 +151,7 @@ fn run() {
     let mut l = Link { vol: crate::inject::SpotifyVolume::new(), last_stats: Instant::now(), left_at: None, last_want: false,
                        last_playing: false, mgr: None, next_mgr_try: Instant::now(), ours_playing: false, last_state: String::new(),
                        last_song: (String::new(), String::new()), last_err: String::new(),
-                       artists: crate::artists::Artists::new(), raw: (String::new(), String::new(), String::new()), all: None, read_until: None,
+                       artists: crate::artists::Artists::new(), raw: (String::new(), String::new(), String::new()), all: None, read_since: None,
                        next_read: Instant::now(), last_early: 0,
                        last_carrier: f32::NAN.to_bits(), last_sid: 0x10000, pause_on_start: true, start_check: None,
                        was_playing: false, loud, local: None, local_until: None,
@@ -389,7 +400,7 @@ impl Link {
             if raw != self.raw {
                 self.raw = raw;
                 self.all = None;
-                self.read_until = Some(Instant::now() + Duration::from_secs(6));
+                self.read_since = Some(Instant::now());
                 self.next_read = Instant::now();
                 self.local = None;
                 self.local_until = Some(Instant::now() + LOCAL_LOOK);
@@ -406,22 +417,30 @@ impl Link {
                     self.local = Some(false);
                 } else if self.artists.local_bar(&title) == Some(true) {
                     self.local = Some(true);
-                    self.read_until = None; // no artist links to wait for
                 } else if self.local_until.map_or(true, |t| Instant::now() >= t) {
                     self.local = Some(!self.artists.available()); // Spotify's page unreadable: the track number decides
                 }
             }
+            if self.local == Some(true) { self.read_since = None; } // no artist links to wait for
             self.loud.tick(&key, &title, self.local);
             if was_local.is_none() && self.local == Some(true) && self.loud.is_on() && !self.loud.has_file(&key) {
                 crate::files::want(&key); // not measured from its file yet: next
             }
-            if let Some(until) = self.read_until {
-                if Instant::now() >= until {
-                    self.read_until = None;
-                    log(&format!("link: all artists not found for {title} (shown: {artist})"));
-                } else if Instant::now() >= self.next_read {
-                    self.next_read = Instant::now() + READ_EVERY;
-                    if let Some(a) = self.artists.read(&title, &artist) { self.all = Some(a); self.read_until = None; }
+            if let Some(since) = self.read_since {
+                let age = since.elapsed();
+                match read_wait(age) {
+                    None => {
+                        self.read_since = None;
+                        log(&format!("link: all artists not found for {title} in {} s (shown: {artist})", READ_GIVE_UP.as_secs()));
+                    }
+                    Some(wait) => if Instant::now() >= self.next_read {
+                        self.next_read = Instant::now() + wait;
+                        if let Some(a) = self.artists.read(&title, &artist, &album) {
+                            if age >= READ_FAST_FOR { log(&format!("link: all artists of {title} found after {} s", age.as_secs())); }
+                            self.all = Some(a);
+                            self.read_since = None;
+                        }
+                    },
                 }
             }
             self.publish_song(&title, &artist);
@@ -553,6 +572,15 @@ mod tests {
     use super::*;
     fn f(s: &str) -> (String, Vec<String>) { split_features(s) }
     fn v(a: &[&str]) -> Vec<String> { a.iter().map(|s| s.to_string()).collect() }
+    #[test]
+    fn artists_asked_fast_then_slowly_then_not() {
+        let s = Duration::from_secs;
+        assert_eq!(read_wait(s(0)), Some(READ_EVERY));
+        assert_eq!(read_wait(Duration::from_millis(5999)), Some(READ_EVERY));
+        assert_eq!(read_wait(s(6)), Some(READ_SLOW_EVERY)); // past 6 s: still asked (it used to stop here)
+        assert_eq!(read_wait(s(119)), Some(READ_SLOW_EVERY));
+        assert_eq!(read_wait(s(120)), None);
+    }
     #[test]
     fn title_is_available_before_artist_enrichment() {
         let initial = song_text("New song (feat. Guest)", "Lead", None);
