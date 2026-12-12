@@ -120,19 +120,29 @@ unsafe fn find_text_obj(key: u32) -> Option<usize> {
 /// The key-table entry at KNOWN_ENTRY (seen there on every launch so far), if it is `key`'s and its object holds The
 /// Vault's (or our) text.
 unsafe fn text_at_known(key: u32) -> Option<usize> {
-    let readable_q = |s: usize| -> bool {
-        let mut m: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
-        VirtualQuery(s as *const _, &mut m, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) != 0 && m.State == MEM_COMMIT
-            && (m.Protect & (PAGE_NOACCESS | PAGE_GUARD)) == 0 && (m.BaseAddress as usize + m.RegionSize) > s + 16
-    };
-    if readable_q(KNOWN_ENTRY) && rd(KNOWN_ENTRY) == key && rd(KNOWN_ENTRY + 4) == 0 {
-        let obj = rq(KNOWN_ENTRY + 8);
-        if obj > 0x10000 && readable_q(obj) { let sp = rq(obj + 8); if sp > 0x10000 && readable_q(sp) {
-            let s = std::slice::from_raw_parts(sp as *const u8, 10);
-            if s.starts_with(b"The Vault") || s.starts_with(b"Spotify") { return Some(obj); }
-        } }
-    }
-    None
+    let e = copy::<16>(KNOWN_ENTRY)?;
+    if u32::from_le_bytes(e[0..4].try_into().ok()?) != key || u32::from_le_bytes(e[4..8].try_into().ok()?) != 0 { return None; }
+    let obj = usize::from_le_bytes(e[8..16].try_into().ok()?);
+    vault_text_obj(obj)
+}
+
+/// `N` bytes at `a` in this process, copied with ReadProcessMemory: None (not a fault inside the game) when that
+/// memory is not there or was freed meanwhile. This runs while the game is still loading and freeing memory: a
+/// VirtualQuery check followed by a plain read could still fault in between.
+unsafe fn copy<const N: usize>(a: usize) -> Option<[u8; N]> {
+    let mut out = [0u8; N];
+    let mut got = 0usize;
+    let ok = ReadProcessMemory(GetCurrentProcess(), a as *const _, out.as_mut_ptr() as *mut _, N, &mut got);
+    (ok != 0 && got == N).then_some(out)
+}
+
+/// `obj` if it is a text object {vtable, char*} whose string is The Vault's (or, renamed already, ours).
+unsafe fn vault_text_obj(obj: usize) -> Option<usize> {
+    if obj <= 0x10000 { return None; }
+    let sp = usize::from_le_bytes(copy::<8>(obj + 8)?);
+    if sp <= 0x10000 { return None; }
+    let s = copy::<10>(sp)?;
+    (s == *b"The Vault\0" || s.starts_with(b"Spotify")).then_some(obj)
 }
 
 /// The Vault's text entry is somewhere in memory (a scan: see find_text_scan). For hosts that do not keep it at
@@ -147,11 +157,6 @@ unsafe fn find_text_scan(key: u32) -> Option<usize> {
     let proc = GetCurrentProcess();
     let mut buf = vec![0u8; CHUNK + 16];
     let mut a = 0usize; let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
-    let readable = |s: usize| -> bool {
-        let mut m: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
-        VirtualQuery(s as *const _, &mut m, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) != 0 && m.State == MEM_COMMIT
-            && (m.Protect & (PAGE_NOACCESS | PAGE_GUARD)) == 0 && (m.BaseAddress as usize + m.RegionSize) > s + 16
-    };
     while a < 0x7fff_ffff_0000 {
         if VirtualQuery(a as *const _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) == 0 { break; }
         let base = mbi.BaseAddress as usize; let size = mbi.RegionSize;
@@ -167,13 +172,7 @@ unsafe fn find_text_scan(key: u32) -> Option<usize> {
                     let p = buf.as_ptr().add(i);
                     if core::ptr::read_unaligned(p as *const u32) == key && core::ptr::read_unaligned(p.add(4) as *const u32) == 0 {
                         let obj = core::ptr::read_unaligned(p.add(8) as *const usize);
-                        if obj > 0x10000 && readable(obj) {
-                            let sp = rq(obj + 8);
-                            if sp > 0x10000 && readable(sp) {
-                                let s = std::slice::from_raw_parts(sp as *const u8, 10);
-                                if s == b"The Vault\0" || s.starts_with(b"Spotify") { return Some(obj); }
-                            }
-                        }
+                        if let Some(obj) = vault_text_obj(obj) { return Some(obj); }
                     }
                     i += 8; // entries are 8-aligned
                 }
