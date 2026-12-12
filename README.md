@@ -129,7 +129,7 @@ game by its code, so it should work on any of them. Only a real run shows it doe
 
 | Runtime | Runtime version | Mod version | Result | Report |
 | --- | --- | --- | --- | --- |
-| larp | v1.3.1-linux | v0.3.2-rc.2 | Works | [TyuTheSavage's test video](https://youtu.be/JVInpiJv1-I) |
+| larp | v1.3.1-linux | v0.3.1 | Works | [TyuTheSavage's test video](https://youtu.be/JVInpiJv1-I) |
 | larp | 1.3.0 | v0.3.2-rc.2 | Works (short session so far) | c4k3ss (maintainer) |
 | larp | 1.3.0 | v0.3.1 | Works; can crash the game after a long session (fixed in v0.3.2-rc.1) | c4k3ss (maintainer) |
 | VODKA | 0.6.3 | v0.3.2-rc.2 | Works | c4k3ss (maintainer) |
@@ -139,19 +139,13 @@ with your `vi_radio.log`. A working run helps as much as a broken one. The first
 version gets a row here, with your GitHub name and a link to your report.
 
 **Linux / Proton:** tested on CachyOS with larp v1.3.1-linux and Spotify (Launcher) installed from pacman. An opt-in companion path is available for Spotify on the Linux desktop. Start
-`tools/linux/vi_radio_linux.py` before the game, then pass `VI_RADIO_LINUX_BRIDGE=1` into the Proton game process
-(for Steam, add it to the game's launch options before the existing command). The helper requires `playerctl`,
-`pactl`, and `parec`; PipeWire users need its PulseAudio compatibility service (`pipewire-pulse`). For cover art,
-install Python Pillow or `ffmpeg` on Linux so the helper can decode album art to RGBA without Wine codecs. It creates a
-temporary null sink and moves Spotify's stream there only while the custom station is selected, then restores its
-previous sink. The ASI receives captured 48 kHz audio over localhost UDP and gets playback state/song text over
-localhost HTTP. UI Automation artist enrichment and local-file loudness analysis still use Windows APIs and are not
-provided by this Linux bridge. Album art is fetched from Spotify's MPRIS art URL when `album_art = true`.
+`vi_radio_linux.py` before the game, then pass `VI_RADIO_LINUX_BRIDGE=1` into the Proton game process (linux.env file). The helper requires `playerctl`,
+`pactl`, and `parec`; PipeWire users need its PulseAudio compatibility service (`pipewire-pulse`). For cover art, install Python Pillow or `ffmpeg` on Linux so the helper can decode album art to RGBA without Wine codecs. It creates a temporary null sink and moves Spotify's stream there only while the custom station is selected, then restores its previous sink. The ASI receives captured 48 kHz audio over localhost UDP and gets playback state/song text over localhost HTTP. UI Automation artist enrichment and local-file loudness analysis still use Windows APIs and are not provided by this Linux bridge. Album art is fetched from Spotify's MPRIS art URL when `album_art = true`.
 
 Quick start from the repository root:
 
 ```sh
-python3 tools/linux/vi_radio_linux.py
+python3 vi_radio_linux.py
 ```
 
 Set `VI_RADIO_LINUX_BRIDGE=1` in the environment used to launch LARP/Proton. The helper listens only on localhost;
