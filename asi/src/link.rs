@@ -1,5 +1,6 @@
 //! Step 5: the Spotify link in-process (replaces tools/radio_link.py). One thread of ours polls every 0.5 s:
-//! - the game: our station is current (radio object +0xF60 == clone) and the radio is on (+0x1000);
+//! - the game: our station is current (radio object +0xF60 == clone) and the radio is on (+0x1000), or the game is
+//!   running wave players of our station at all (a world radio tuned to it; see game_plays_us);
 //! - Spotify desktop through the Windows media session API (GlobalSystemMediaTransportControls, the same API
 //!   tools/spotify_ctl.py uses; no Spotify keys): plays while our station is on, pauses when the player leaves it
 //!   (only if it was playing for us), and puts each new title/artists into the wheel's song text (songs::set_song);
@@ -15,8 +16,8 @@
 //! be running on any thread when FreeLibrary unmaps it.
 use crate::game::*;
 use crate::{log, songs};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::Media::Control::{
@@ -148,7 +149,9 @@ fn run() {
     l.pause_on_start = toml_bool(&toml, "pause_on_start").unwrap_or(true);
     if l.pause_on_start { l.start_check = Some(Instant::now() + START_CHECK); } else { log("link: pause_on_start = false: Spotify playing outside the game is left alone"); }
     if toml_bool(&toml, "controller_skip").unwrap_or(true) { crate::pad::start(); } else { log("link: controller_skip = false: no skipping from the controller"); }
+    let mut watch = RadioWatch { last: None, lines: 0 };
     while !STOP.load(Ordering::SeqCst) {
+        watch.poll();
         if let Err(e) = l.tick() {
             let s = format!("{e}");
             if s != l.last_err { log(&format!("link: media session error: {s}")); l.last_err = s; }
@@ -160,6 +163,7 @@ fn run() {
             if STOP.load(Ordering::SeqCst) { break; }
             std::thread::sleep(Duration::from_millis(50));
             #[cfg(feature = "dev")] crate::rec::drain();
+            watch.poll();
             if want_now() != l.last_want || l.read_due() || l.art.due() || crate::pad::pending() { break; }
         }
     }
@@ -180,14 +184,78 @@ fn run() {
     unsafe { windows::Win32::System::Com::CoUninitialize(); }
 }
 
-/// Our station plays for the player (driver or passenger) with the radio on. Reads only (and the game's own
-/// vehicle -> emitter lookup, see game::player_station).
+/// What the radio object says about the station list, logged whenever it changes ("radio: ..." lines in vi_radio.log):
+/// the wheel and list sizes, the change flag at +0x978 (we set it when we change the list; the game clears it when it
+/// has rebuilt what it shows, so the line where it falls to 0 says when the wheel was rebuilt), the list index of the
+/// current station (R+0xF60; -1 = none) and whether our clone is still the last wheel entry (the game re-sorts the list
+/// after the insert, so it often is not; that is harmless). Reads only, and stops after 400 lines a session. It is there
+/// for bug reports of the station missing from the wheel: the log then says when it was put in and what the game did.
+struct RadioWatch { last: Option<(u32, u32, u32, i64, bool, bool)>, lines: u32 }
+impl RadioWatch {
+    const MAX_LINES: u32 = 400;
+    fn poll(&mut self) {
+        let image = crate::image_base();
+        if image == 0 || self.lines >= Self::MAX_LINES { return; }
+        let r = radio_object(image);
+        let clone = crate::setup::CLONE.load(Ordering::Relaxed);
+        if r == 0 || clone == 0 { return; }
+        let (wheel, count, change, cur, on, last_is_clone) = unsafe {
+            let (wheel, count) = (wheel_count(r), station_count(r));
+            let cur = current_station(r);
+            let idx = if cur == 0 || count > 255 { -1 } else { (0..count as usize).find(|&i| station_at(r, i) == cur).map_or(-2, |i| i as i64) };
+            (wheel, count, rd(r + O_CHANGE), idx, radio_on(r),
+             wheel >= 1 && count <= 255 && station_at(r, wheel as usize - 1) == clone)
+        };
+        let snap = (wheel, count, change, cur, on, last_is_clone);
+        if self.last == Some(snap) { return; }
+        self.last = Some(snap);
+        self.lines += 1;
+        log(&format!("radio: wheel {wheel} count {count} change {change:#010x} current {} on {on} clone last in wheel {last_is_clone}{}",
+                     if cur == -1 { "none".to_string() } else if cur == -2 { "?".to_string() } else { cur.to_string() },
+                     if self.lines == Self::MAX_LINES { " (last radio line: cap reached)" } else { "" }));
+    }
+}
+
+/// The game ran wave players of our station this long ago at most: some receiver is playing it.
+const GAME_PLAYS_WINDOW_MS: u64 = 600;
+static HITS_SEEN: AtomicU64 = AtomicU64::new(0);
+static HITS_AT_MS: AtomicU64 = AtomicU64::new(0); // 0 = never
+static GAME_PLAYS: AtomicBool = AtomicBool::new(false);
+
+fn uptime_ms() -> u64 {
+    static T0: OnceLock<Instant> = OnceLock::new();
+    T0.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+/// The game is running wave players of our station (inject.rs counts one hit for each, every mixer tick), so some
+/// receiver is playing it: the player's car radio, the headphones or a world radio, wherever the player is. The game
+/// creates the station's streams only for a receiver that is tuned to it, powered and within hearing, and the count
+/// stood still while nothing played it (vi_radio.log of a session that tuned away: the same hits 45 s apart). The
+/// radio object's current station (+0xF60) is only the player's own radio: a world radio never sets it. Called from the
+/// link thread only.
+fn game_plays_us() -> bool {
+    let hits = crate::inject::HITS.load(Ordering::Relaxed);
+    let now = uptime_ms();
+    if HITS_SEEN.swap(hits, Ordering::Relaxed) != hits { HITS_AT_MS.store(now, Ordering::Relaxed); }
+    let at = HITS_AT_MS.load(Ordering::Relaxed);
+    let plays = at != 0 && now - at < GAME_PLAYS_WINDOW_MS;
+    if GAME_PLAYS.swap(plays, Ordering::Relaxed) != plays {
+        log(&format!("link: the game {} our station (wave player hits {hits})", if plays { "plays" } else { "stopped playing" }));
+    }
+    plays
+}
+
+/// Our station plays for the player (driver or passenger, or on the headphones) with the radio on, or the game plays
+/// it at any receiver (a world radio). Reads only (and the game's own vehicle -> emitter lookup, see
+/// game::player_station).
 fn want_now() -> bool {
     let image = crate::image_base();
     if image == 0 { return false; }
     let r = radio_object(image);
     let clone = crate::setup::CLONE.load(Ordering::Relaxed);
-    r != 0 && clone != 0 && radio_on(r) && unsafe { player_station(image, r) } == clone
+    if r == 0 || clone == 0 { return false; }
+    let by_game = game_plays_us();
+    by_game || (radio_on(r) && unsafe { player_station(image, r) } == clone)
 }
 
 impl Link {
@@ -226,7 +294,9 @@ impl Link {
         let clone = crate::setup::CLONE.load(Ordering::Relaxed);
         // the player's car radio, driver or passenger (current_station alone is 0 for a passenger)
         let (cur, on) = if r != 0 { (unsafe { player_station(image, r) }, radio_on(r)) } else { (0, false) };
-        let want = clone != 0 && cur == clone && on;
+        let by_radio = clone != 0 && cur == clone && on;
+        let by_game = clone != 0 && game_plays_us(); // always evaluated: it follows the hit count
+        let want = by_radio || by_game;
         let skips = crate::pad::take(); // controller presses (pad.rs): acted on below, or dropped
         // Lower Spotify only while a started capture can feed the game; errors/restarters restore desktop output.
         let inj = crate::inject::installed() && crate::beat::available();
@@ -301,7 +371,7 @@ impl Link {
             let what = if k == crate::pad::Skip::Next { "next song" } else { "previous song" };
             // checked right before each skip: the calls above (or an earlier skip) take time, the player can tune away
             if !crate::pad::fresh(at) { log(&format!("pad: {what} dropped (pressed too long ago)")); continue; }
-            if !want_now() { log("pad: skip ignored (the car radio is not on the Spotify station)"); continue; }
+            if !want_now() { log("pad: skip ignored (the game is not playing the Spotify station)"); continue; }
             sent = true;
             let op = match k {
                 crate::pad::Skip::Next => s.TrySkipNextAsync(),
@@ -391,7 +461,8 @@ impl Link {
             }
             self.publish_song(&title, &artist);
         }
-        self.state(format!("ours={want} radio_on={on}{} spotify={} {title}", if grace { " (grace)" } else { "" }, status_name(status)));
+        self.state(format!("ours={want} radio_on={on}{}{} spotify={} {title}", if by_game && !by_radio { " via=game" } else { "" },
+            if grace { " (grace)" } else { "" }, status_name(status)));
         Ok(())
     }
 }

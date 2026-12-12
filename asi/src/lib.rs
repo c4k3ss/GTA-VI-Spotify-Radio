@@ -36,6 +36,7 @@ pub mod files;
 pub mod art;
 pub mod update;
 pub mod pad;
+mod hidpad;
 
 /// The game build every address in this DLL is for: the Xbox Series master build 1.0.2.1 (larp maps it as
 /// larp-image-b99f876b74d4a77f.dll; other runtimes as <runtime>-image-<hash>.dll). Its PE header says this; it is only
@@ -182,14 +183,25 @@ pub fn image_base() -> usize { IMAGE.load(Ordering::SeqCst) }
 unsafe fn wait_ready(image: usize) -> Option<usize> {
     let t0 = std::time::Instant::now();
     let mut last = String::new();
+    let mut next_text_scan = t0;
     loop {
         let r = game::radio_object(image);
         let missing: Vec<&str> = if r == 0 { vec!["radio object"] } else {
-            [("stations", setup::template_ready(r)), ("wheel UI table", setup::ui_ready(r)),
-             ("station texts", setup::text_known()), ("icon slots", icon::ready(image))]
-                .iter().filter(|p| !p.1).map(|p| p.0).collect()
+            let mut m: Vec<&str> = [("stations", setup::template_ready(r)), ("wheel UI table", setup::ui_ready(r)),
+                                    ("icon slots", icon::ready(image))]
+                .iter().filter(|p| !p.1).map(|p| p.0).collect();
+            // The Vault's text entry: at the known address under larp. Elsewhere (vodka keeps it at another address on
+            // each launch) it is looked for by a scan, every 10 s and only once the rest is there; waiting for the known
+            // address alone made the station appear two minutes into the game, however early everything else was ready.
+            if !setup::text_known() {
+                let scan_due = m.is_empty() && std::time::Instant::now() >= next_text_scan;
+                if scan_due { next_text_scan = std::time::Instant::now() + std::time::Duration::from_secs(10); }
+                if scan_due && setup::text_scan_finds() { log("ready: station text found by scanning (not at the known address)"); }
+                else { m.push("station texts"); }
+            }
+            m
         };
-        // the text entry may sit elsewhere on some launch: then set_name scans for it, so don't wait for it forever
+        // the text entry may be later than that: then set_name scans for it, so don't wait for it forever
         let only_text = missing == ["station texts"] && t0.elapsed().as_secs() >= 120;
         if missing.is_empty() || only_text {
             if only_text { log("ready: station text not at the known address after 2 min; going on (set_name scans)"); }
