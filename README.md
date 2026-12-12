@@ -76,6 +76,12 @@ And with `album_art = true`, showing the cover of the song:
 Settings go in a `vi_radio.toml` text file next to `vi_radio.asi`, one per line, e.g. `album_art = true`. All are
 optional; the ones below are explained where they matter.
 
+**Radios in the world:** only your own radio (the car you're in, or headphones) plays Spotify. It keeps playing when
+you get out of the car or a cutscene starts, for as long as the game keeps that radio playing; when the game turns it
+off, Spotify pauses. With `world_radios = true` in `vi_radio.toml`, a radio elsewhere that the game tunes to the
+station (a shop's, another car's) plays it too; Spotify then also runs while such a radio plays out of earshot, so
+songs can move on unheard.
+
 Keep Spotify's **Normalize volume** on (Settings > Playback, level *Normal*): songs then come out as loud as the
 game's. With normalization off everything plays louder.
 

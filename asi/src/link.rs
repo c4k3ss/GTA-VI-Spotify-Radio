@@ -1,6 +1,7 @@
 //! Step 5: the Spotify link in-process (replaces tools/radio_link.py). One thread of ours polls every 0.5 s:
-//! - the game: our station is current (radio object +0xF60 == clone) and the radio is on (+0x1000), or the game is
-//!   running wave players of our station at all (a world radio tuned to it; see game_plays_us);
+//! - the game: our station is current (radio object +0xF60 == clone) and the radio is on (+0x1000); after that, for as
+//!   long as the game goes on playing it (the car left running, a cutscene; see OWN_AT_MS); and with
+//!   `world_radios = true` in vi_radio.toml (off by default), whenever the game plays it at any receiver;
 //! - Spotify desktop through the Windows media session API (GlobalSystemMediaTransportControls, the same API
 //!   tools/spotify_ctl.py uses; no Spotify keys): plays while our station is on, pauses when the player leaves it
 //!   (only if it was playing for us), and puts each new title/artists into the wheel's song text (songs::set_song);
@@ -147,6 +148,8 @@ fn run() {
     // Core Audio (inject.rs, Spotify's session volume) needs COM on this thread; WinRT works in the same MTA
     unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED); }
     let toml = std::fs::read_to_string(crate::our_dir().join("vi_radio.toml")).unwrap_or_default();
+    let world = toml_bool(&toml, "world_radios").unwrap_or(false);
+    WORLD_RADIOS.store(world, Ordering::Relaxed);
     let lufs = toml_num(&toml, "local_files_lufs").filter(|v| (-30.0..=-5.0).contains(v)).unwrap_or(-14.0);
     let loud = crate::loud::Loud::new(toml_bool(&toml, "normalize_local_files").unwrap_or(true), lufs);
     let mut l = Link { vol: crate::inject::SpotifyVolume::new(), last_stats: Instant::now(), left_at: None, last_want: false,
@@ -161,6 +164,8 @@ fn run() {
     l.pause_on_start = toml_bool(&toml, "pause_on_start").unwrap_or(true);
     if l.pause_on_start { l.start_check = Some(Instant::now() + START_CHECK); } else { log("link: pause_on_start = false: Spotify playing outside the game is left alone"); }
     if toml_bool(&toml, "controller_skip").unwrap_or(true) { crate::pad::start(); } else { log("link: controller_skip = false: no skipping from the controller"); }
+    log(if world { "link: world_radios = true: radios in the world tuned to the station play Spotify too" }
+        else { "link: only the player's own radio plays Spotify, also while the game goes on playing it after they get out (world_radios = true adds radios in the world)" });
     while !STOP.load(Ordering::SeqCst) {
         if let Err(e) = l.tick() {
             let s = format!("{e}");
@@ -205,6 +210,14 @@ const GAME_PLAYS_WINDOW_MS: u64 = 600;
 static HITS_SEEN: AtomicU64 = AtomicU64::new(0);
 static HITS_AT_MS: AtomicU64 = AtomicU64::new(0); // 0 = never
 static GAME_PLAYS: AtomicBool = AtomicBool::new(false);
+/// By default only the player's own radio counts. `world_radios = true` includes other receivers.
+static WORLD_RADIOS: AtomicBool = AtomicBool::new(false);
+/// Most recent time game playback counted as the player's own radio. Keeps that radio active after exiting the car.
+static OWN_AT_MS: AtomicU64 = AtomicU64::new(0);
+/// Time of the previous link tick, used to retain own-radio credit when a tick was held up by Spotify.
+static TICK_AT_MS: AtomicU64 = AtomicU64::new(0);
+/// Longest interruption that still counts as the player's own radio; after GRACE playback is handed back.
+const OWN_GAP_MS: u64 = GRACE.as_millis() as u64;
 
 fn uptime_ms() -> u64 {
     static T0: OnceLock<Instant> = OnceLock::new();
@@ -229,17 +242,36 @@ fn game_plays_us() -> bool {
     plays
 }
 
-/// Our station plays for the player (driver or passenger, or on the headphones) with the radio on, or the game plays
-/// it at any receiver (a world radio). Reads only (and the game's own vehicle -> emitter lookup, see
-/// game::player_station).
+/// Player-radio credit lasts while the game continues playing our station. Don't renew it while the player's radio
+/// is on another station: the wheel can briefly play Spotify while scrolling past it.
+fn own_credit(by_radio: bool, other: bool, plays: bool, at_ms: u64, prev_ms: u64, now_ms: u64) -> u64 {
+    if by_radio || (plays && !other && own_alive(at_ms, prev_ms, now_ms)) { now_ms } else { at_ms }
+}
+
+/// Retain own-radio credit across a gap up to GRACE, or a link tick held up by Spotify.
+fn own_alive(at_ms: u64, prev_ms: u64, now_ms: u64) -> bool {
+    at_ms != 0 && (at_ms == prev_ms || now_ms.saturating_sub(at_ms) <= OWN_GAP_MS)
+}
+
+/// Game playback counts as the player's own radio, or as any receiver when `world_radios` is enabled.
+fn game_counts(plays: bool, own: bool, world: bool) -> bool { plays && (own || world) }
+
+/// Our station plays for the player (driver or passenger, or on the headphones) with the radio on, the game goes on
+/// playing it after that (OWN_AT_MS), or (world_radios) the game plays it at any receiver. Same answer as tick() gives;
+/// reads only (and the game's own vehicle -> emitter lookup, see game::player_station).
 fn want_now() -> bool {
     let image = crate::image_base();
     if image == 0 { return false; }
     let r = radio_object(image);
     let clone = crate::setup::CLONE.load(Ordering::Relaxed);
     if r == 0 || clone == 0 { return false; }
-    let by_game = game_plays_us();
-    by_game || (radio_on(r) && unsafe { player_station(image, r) } == clone)
+    let plays = game_plays_us(); // always evaluated: it follows the hit count
+    let (cur, on) = (unsafe { player_station(image, r) }, radio_on(r));
+    let by_radio = on && cur == clone;
+    let other = on && cur != 0 && cur != clone;
+    let (now, prev) = (uptime_ms(), TICK_AT_MS.load(Ordering::Relaxed));
+    let own = own_alive(own_credit(by_radio, other, plays, OWN_AT_MS.load(Ordering::Relaxed), prev, now), prev, now);
+    by_radio || game_counts(plays, own, WORLD_RADIOS.load(Ordering::Relaxed))
 }
 
 impl Link {
@@ -279,7 +311,14 @@ impl Link {
         // the player's car radio, driver or passenger (current_station alone is 0 for a passenger)
         let (cur, on) = if r != 0 { (unsafe { player_station(image, r) }, radio_on(r)) } else { (0, false) };
         let by_radio = clone != 0 && cur == clone && on;
-        let by_game = clone != 0 && game_plays_us(); // always evaluated: it follows the hit count
+        let plays = clone != 0 && game_plays_us(); // always evaluated: it follows the hit count
+        let other = on && cur != 0 && cur != clone; // the player's radio on another station
+        let (now, prev) = (uptime_ms(), TICK_AT_MS.load(Ordering::Relaxed));
+        let own_at = own_credit(by_radio, other, plays, OWN_AT_MS.load(Ordering::Relaxed), prev, now);
+        OWN_AT_MS.store(own_at, Ordering::Relaxed);
+        TICK_AT_MS.store(now, Ordering::Relaxed);
+        let own = plays && own_alive(own_at, prev, now);
+        let by_game = game_counts(plays, own, WORLD_RADIOS.load(Ordering::Relaxed));
         let want = by_radio || by_game;
         let skips = crate::pad::take(); // controller presses (pad.rs): acted on below, or dropped
         // On Proton, Spotify is a Linux process and Windows media-session APIs are not available.
