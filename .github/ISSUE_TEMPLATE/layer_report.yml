@@ -52,10 +52,12 @@ body:
       options:
         - label: "The Spotify station shows on the radio wheel"
         - label: "Music plays through the car radio, and Spotify itself goes quiet on the PC"
+        - label: "A radio in the world tuned to Spotify plays it (v0.3.2-rc.2 and later)"
         - label: "Tuning away or switching the radio off pauses Spotify"
         - label: "The song title and artists show on the wheel"
         - label: "The character's in-car dance follows the beat"
         - label: "Controller skip: hold d-pad left, B = next song, X = previous (v0.3.2-rc.1 and later)"
+        - label: "DualSense skip: hold d-pad left, Circle = next song, Square = previous (v0.3.2-rc.2 and later)"
         - label: "Album cover as the station icon (`album_art = true`)"
   - type: textarea
     id: notes

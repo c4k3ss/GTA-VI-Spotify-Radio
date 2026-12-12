@@ -29,7 +29,8 @@
   it, whatever song the game would have played underneath
 * **Local files too** - Spotify plays local files without its loudness normalization (often several dB louder); each
   file is measured beforehand and turned down to the same level
-* **Follows the radio** - tune to it and Spotify plays, tune away or switch the radio off and it pauses
+* **Follows the radio** - tune to it (in a car, on headphones or on a radio in the world) and Spotify plays, tune away
+  or switch the radio off and it pauses
 * **Song and artists on the wheel** - the title and every artist of what's playing, live
 * **Album cover (optional)** - the station's icon on the wheel can show the cover of the song that's playing
 * **Dances to the beat** - your character's in-car dance follows the real tempo of the song
@@ -123,6 +124,7 @@ game by its code, so it should work on any of them. Only a real run shows it doe
 | Runtime | Runtime version | Mod version | Result | Report |
 | --- | --- | --- | --- | --- |
 | larp | 1.3.0 | v0.3.1 | Works; can crash the game after a long session (fixed in v0.3.2-rc.1) | c4k3ss (maintainer) |
+| VODKA | 0.6.3 | v0.3.2-rc.2 | Works | c4k3ss (maintainer) |
 
 **Tried it on another runtime, or a newer version of one?** [Send a test report](../../issues/new?template=layer_report.yml)
 with your `vi_radio.log`. A working run helps as much as a broken one. The first report for each runtime or runtime
