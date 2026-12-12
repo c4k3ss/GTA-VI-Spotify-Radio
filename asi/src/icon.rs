@@ -26,12 +26,15 @@ pub static TEX: AtomicUsize = AtomicUsize::new(0);
 pub static ICON_TEX: AtomicUsize = AtomicUsize::new(0);
 // Original descriptor record of the stable view, restored when a song has no artwork.
 static ICON_RECORD: AtomicUsize = AtomicUsize::new(0);
+// The descriptor record keep() last left in the stable view (steer_view); 0 = the view is not written to again.
+static VIEW_RECORD: AtomicUsize = AtomicUsize::new(0);
 // Keep the base pixels alive, but create their texture only once the wheel's donor slot is loaded.
 static ICON_BUF: AtomicUsize = AtomicUsize::new(0);
 pub static SLOT_ENTRY: AtomicUsize = AtomicUsize::new(0);
 pub static OLD_TEX: AtomicUsize = AtomicUsize::new(0);
 pub static OLD_ROW_ICON: AtomicUsize = AtomicUsize::new(0);
-/// Every texture we made: never taken for the game's own when keep() swaps (OLD_TEX).
+/// Every texture we made since the game last let go of the slot: never taken for the game's own when keep() swaps
+/// (OLD_TEX).
 static OURS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// Covers (art.rs): each its own pixel buffer and texture, kept for when the cover comes back (the next song of the
 /// album). larp reads a texture's pixels when a view is made over them, at the next frame's submission at the latest;
@@ -145,6 +148,15 @@ unsafe fn retarget_view(view: usize, record: usize) -> bool {
     true
 }
 
+/// retarget_view only while the view still holds what keep() left there (`left`; 0 = stopped). Nothing else changes
+/// that pointer while the texture lives: in the save-load crash logs it changed only in the tick the game released
+/// The Vault's slot. Anything else there, the game is taking the texture down: the view is not written again. Returns
+/// what keep() leaves there now (0: stopped).
+unsafe fn steer_view(view: usize, left: usize, record: usize) -> usize {
+    if left == 0 || view == 0 || rq(view + 0x18) != left { return 0; }
+    if retarget_view(view, record) { record } else { left }
+}
+
 /// art.rs: show this cover (`hash` of its pixels; 256x256 RGBA8, PIXELS bytes) on the wheel, or the Spotify icon again
 /// (None). keep() does it.
 pub fn show_art(cover: Option<(u64, Vec<u8>)>) {
@@ -183,7 +195,10 @@ unsafe fn art(image: usize) {
         return;
     }
     let shown = TEX.load(Ordering::SeqCst);
-    let slot = if a.covers.len() < MAX_COVERS {
+    // a buffer without a texture first (a failed creation, or forget_textures)
+    let slot = if let Some(i) = a.covers.iter().position(|c| c.tex == 0) {
+        i
+    } else if a.covers.len() < MAX_COVERS {
         let buf = VirtualAlloc(std::ptr::null(), 0x40000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as usize;
         if buf == 0 { log("icon: no memory for a cover"); return; }
         a.covers.push(Cover { hash: 0, buf, tex: 0, used: 0 });
@@ -207,50 +222,99 @@ unsafe fn art(image: usize) {
     log(&format!("icon: cover -> texture {t:#x} (buffer {slot})"));
 }
 
+/// The game let go of the texture we put in The Vault's slot: it released the slot (loading a save from the pause
+/// menu does), gave the icon another slot, or put a texture of its own back. The slot's texture was ours, and it may
+/// be freed by now, with the view we point at covers. In the logs of the save-load crash that view changed under us as
+/// the slot was released, and the game went down a second or two after the old texture went into the new slot. So
+/// nothing made before is used again: our textures are forgotten (their pixel buffers are ours and stay, for the next
+/// ones), the cover on the wheel is asked for again from its buffer, and keep() makes a new texture once the icon is
+/// loaded again. Textures the game did not free stay made and unused (a few, each over a buffer of ours).
+unsafe fn forget_textures() {
+    SLOT_ENTRY.store(0, Ordering::SeqCst);
+    ICON_TEX.store(0, Ordering::SeqCst);
+    TEX.store(0, Ordering::SeqCst);
+    ICON_RECORD.store(0, Ordering::SeqCst);
+    VIEW_RECORD.store(0, Ordering::SeqCst);
+    // the game may hand those addresses out again, to textures of its own
+    if let Ok(mut o) = OURS.lock() { o.clear(); }
+    let Ok(mut a) = ART.lock() else { return };
+    // art.rs reads a song's cover only in its first seconds: the one on the wheel goes up again over the new texture
+    if a.want.is_none() {
+        let mut again = None;
+        if let Some(c) = a.covers.iter().find(|c| c.tex != 0 && Some(c.hash) == a.shown) {
+            let mut px = vec![0u8; PIXELS];
+            std::ptr::copy_nonoverlapping(c.buf as *const u8, px.as_mut_ptr(), PIXELS);
+            again = Some((c.hash, px));
+        }
+        if again.is_some() { a.want = Some(again); }
+    }
+    a.shown = None;
+    for c in a.covers.iter_mut() { c.hash = 0; c.tex = 0; }
+}
+
+/// How the game let go of our texture, if it did: `published` is the slot entry keep() put `icon` in (0: none yet),
+/// `entry` The Vault's slot entry now and the texture in it.
+fn let_go(published: usize, entry: Option<(usize, usize)>, icon: usize) -> Option<String> {
+    if published == 0 { return None; }
+    match entry {
+        None => Some("The Vault's slot was released".to_string()),
+        Some((ne, _)) if ne != published => Some(format!("The Vault's icon moved to slot entry {ne:#x}")),
+        Some((ne, cur)) if cur != icon => Some(format!("the game put texture {cur:#x} in slot entry {ne:#x}")),
+        Some(_) => None,
+    }
+}
+
 /// Keep our texture in The Vault's slot (lib.rs calls this a few times a second): swap it in once the game has
-/// streamed the icon in, again if the game reloads it or gives it another slot; forget the slot if it is released.
+/// streamed the icon in; once the game lets go of it (forget_textures), a new one when the icon is loaded again.
 pub unsafe fn keep(image: usize) {
     if ICON_BUF.load(Ordering::SeqCst) == 0 { return; }
     tls_ready(image);
+    // checked before anything goes through our texture, which may be freed once the game has let go of it
+    let entry = vault_entry(image).map(|ne| (ne, rq(ne)));
+    let e = SLOT_ENTRY.load(Ordering::SeqCst);
+    if let Some(why) = let_go(e, entry, ICON_TEX.load(Ordering::SeqCst)) {
+        forget_textures();
+        log(&format!("icon: {why}; a new texture goes in once the icon is loaded again"));
+        return;
+    }
+    let Some((ne, cur)) = entry else { return };
     if ICON_TEX.load(Ordering::SeqCst) == 0 {
         // A non-null texture from startup need not be usable when the wheel starts streaming. Create it at the
         // same point we can actually publish it, after the game's original slot has finished loading.
-        if vault_entry(image).is_none() { return; }
         let buf = ICON_BUF.load(Ordering::SeqCst);
         let t = create_over(image, buf);
         if t == 0 { log("icon: texture creation failed after the wheel loaded; disabling icon"); ICON_BUF.store(0, Ordering::SeqCst); return; }
         let record = view_record(t);
         if record == 0 { log("icon: base texture view not ready; disabling icon"); ICON_BUF.store(0, Ordering::SeqCst); return; }
         ICON_RECORD.store(record, Ordering::SeqCst);
+        VIEW_RECORD.store(record, Ordering::SeqCst);
         ICON_TEX.store(t, Ordering::SeqCst);
         TEX.store(t, Ordering::SeqCst);
         // Publish the base by itself first. A cover already queued during startup must not be created and cached
         // in the same tick as the initial texture/slot setup (the first cover could otherwise stay blank forever).
         if let Ok(mut a) = ART.lock() { a.at = Some(Instant::now()); }
         log(&format!("icon: wheel loaded; texture {t:#x} created over pixels {buf:#x}"));
-        probe::dump(image, t, 0x70, "icon: texture");
+        // the first texture only: one made after a world reload is laid out the same
+        static DUMPED: std::sync::Once = std::sync::Once::new();
+        DUMPED.call_once(|| probe::dump(image, t, 0x70, "icon: texture"));
     }
     art(image);
     let content = TEX.load(Ordering::SeqCst);
     let t = ICON_TEX.load(Ordering::SeqCst); // stable texture, including while the menu remains open
     let record = if content == t { ICON_RECORD.load(Ordering::SeqCst) } else { view_record(content) };
-    if retarget_view(rq(t + 0x28), record) {
-        log(&format!("icon: live view -> descriptor {record:#x} (content {content:#x})"));
+    let left = VIEW_RECORD.load(Ordering::SeqCst);
+    if left != 0 {
+        let now = steer_view(rq(t + 0x28), left, record);
+        VIEW_RECORD.store(now, Ordering::SeqCst);
+        if now == 0 { log("icon: our texture's view changed under us; not writing to it again"); }
+        else if now != left { log(&format!("icon: live view -> descriptor {record:#x} (content {content:#x})")); }
     }
-    let e = SLOT_ENTRY.load(Ordering::SeqCst);
-    match vault_entry(image) {
-        Some(ne) => {
-            let cur = rq(ne);
-            if ne != e || cur != t {
-                // the game's own texture (put back on unload); not one of ours (the icon or an earlier cover)
-                if cur != t && !ours(cur) { OLD_TEX.store(cur, Ordering::SeqCst); }
-                SLOT_ENTRY.store(ne, Ordering::SeqCst);
-                wq(ne, t);
-                let why = if e == 0 { "" } else if ne != e { " (slot moved)" } else if ours(cur) { "" } else { " (game reloaded it)" };
-                log(&format!("icon: slot entry {ne:#x}: texture {cur:#x} -> ours {t:#x}{why}"));
-            }
-        }
-        None => if e != 0 { SLOT_ENTRY.store(0, Ordering::SeqCst); log("icon: The Vault's slot was released; waiting for it again"); }
+    if e == 0 {
+        // the game's own texture (vi_icon_remove puts it back); not one of ours
+        if !ours(cur) { OLD_TEX.store(cur, Ordering::SeqCst); }
+        SLOT_ENTRY.store(ne, Ordering::SeqCst);
+        wq(ne, t);
+        log(&format!("icon: slot entry {ne:#x}: texture {cur:#x} -> ours {t:#x}"));
     }
 }
 
@@ -316,7 +380,7 @@ pub unsafe extern "system" fn vi_icon_remove(_: *const u64) -> u32 {
     let image = match crate::find_image() { Some((b, _)) => b, None => return 1 };
     let r = radio_object(image); if r == 0 { return 2; }
     let display = ICON_TEX.load(Ordering::SeqCst);
-    if display != 0 { retarget_view(rq(display + 0x28), ICON_RECORD.load(Ordering::SeqCst)); }
+    if display != 0 { steer_view(rq(display + 0x28), VIEW_RECORD.load(Ordering::SeqCst), ICON_RECORD.load(Ordering::SeqCst)); }
     let e = SLOT_ENTRY.swap(0, Ordering::SeqCst);
     if e != 0 { wq(e, OLD_TEX.load(Ordering::SeqCst)); }
     if let Some(row) = our_row(r) { let old = OLD_ROW_ICON.load(Ordering::SeqCst); if old != 0 { wq(row + 8, old); set_changed(r); } }
@@ -327,6 +391,66 @@ pub unsafe extern "system" fn vi_icon_remove(_: *const u64) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_slot_the_game_let_go_of_is_noticed() {
+        let (entry, ours, theirs) = (0x10, 0x50, 0x99);
+        assert_eq!(let_go(0, None, 0), None, "nothing published yet");
+        assert_eq!(let_go(0, Some((entry, theirs)), ours), None, "the first swap is still to come");
+        assert_eq!(let_go(entry, Some((entry, ours)), ours), None, "ours is in place");
+        assert!(let_go(entry, None, ours).unwrap().contains("released"));
+        assert!(let_go(entry, Some((0x20, ours)), ours).unwrap().contains("moved"));
+        assert!(let_go(entry, Some((entry, theirs)), ours).unwrap().contains("put texture 0x99"));
+    }
+
+    #[test]
+    fn a_view_changed_under_us_is_not_written_again() {
+        let (ours, cover, theirs) = (0x111usize, 0x222usize, 0x333usize);
+        let mut view = [0usize, 0, 0, ours];
+        let v = view.as_mut_ptr() as usize;
+        unsafe {
+            assert_eq!(steer_view(v, ours, cover), cover, "what we left there: the cover goes up");
+            assert_eq!(view[3], cover);
+            assert_eq!(steer_view(v, cover, cover), cover, "nothing to change");
+            assert_eq!(steer_view(v, cover, 0), cover, "no record: unchanged");
+            view[3] = theirs;
+            assert_eq!(steer_view(v, cover, ours), 0, "changed under us: stop");
+            assert_eq!(view[3], theirs, "and leave it as it is");
+            assert_eq!(steer_view(v, 0, ours), 0, "stopped stays stopped");
+            assert_eq!(view[3], theirs);
+            assert_eq!(steer_view(0, ours, cover), 0, "no view");
+        }
+    }
+
+    #[test]
+    fn forgetting_drops_every_texture_and_shows_the_cover_again() {
+        let shown: Vec<u8> = (0..PIXELS).map(|i| i as u8).collect();
+        let older = vec![7u8; PIXELS];
+        ICON_TEX.store(0x50, Ordering::SeqCst);
+        TEX.store(0x60, Ordering::SeqCst);
+        ICON_RECORD.store(0x70, Ordering::SeqCst);
+        VIEW_RECORD.store(0x90, Ordering::SeqCst);
+        SLOT_ENTRY.store(0x10, Ordering::SeqCst);
+        OURS.lock().unwrap().extend([0x50, 0x60, 0x80]);
+        {
+            let mut a = ART.lock().unwrap();
+            a.want = None;
+            a.shown = Some(2);
+            a.covers = vec![Cover { hash: 1, buf: older.as_ptr() as usize, tex: 0x80, used: 1 },
+                            Cover { hash: 2, buf: shown.as_ptr() as usize, tex: 0x60, used: 2 }];
+        }
+        unsafe { forget_textures(); }
+        assert_eq!([&ICON_TEX, &TEX, &ICON_RECORD, &VIEW_RECORD, &SLOT_ENTRY].map(|s| s.load(Ordering::SeqCst)), [0; 5]);
+        assert!(!ours(0x50) && !ours(0x60) && !ours(0x80), "the game may reuse those addresses");
+        let mut a = ART.lock().unwrap();
+        assert_eq!(a.shown, None);
+        assert!(a.covers.iter().all(|c| c.tex == 0 && c.hash == 0), "no cover texture is used again");
+        assert_eq!(a.covers.len(), 2, "their buffers stay for the next covers");
+        assert!(a.want == Some(Some((2, shown.clone()))), "the cover on the wheel goes up again");
+        // as a fresh DLL has them (the buffers above are this test's)
+        a.want = None;
+        a.covers.clear();
+    }
 
     #[test]
     fn cached_view_changes_content_without_replacing_its_identity() {
