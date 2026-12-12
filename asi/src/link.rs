@@ -149,9 +149,7 @@ fn run() {
     l.pause_on_start = toml_bool(&toml, "pause_on_start").unwrap_or(true);
     if l.pause_on_start { l.start_check = Some(Instant::now() + START_CHECK); } else { log("link: pause_on_start = false: Spotify playing outside the game is left alone"); }
     if toml_bool(&toml, "controller_skip").unwrap_or(true) { crate::pad::start(); } else { log("link: controller_skip = false: no skipping from the controller"); }
-    let mut watch = RadioWatch { last: None, lines: 0 };
     while !STOP.load(Ordering::SeqCst) {
-        watch.poll();
         if let Err(e) = l.tick() {
             let s = format!("{e}");
             if s != l.last_err { log(&format!("link: media session error: {s}")); l.last_err = s; }
@@ -163,7 +161,6 @@ fn run() {
             if STOP.load(Ordering::SeqCst) { break; }
             std::thread::sleep(Duration::from_millis(50));
             #[cfg(feature = "dev")] crate::rec::drain();
-            watch.poll();
             if want_now() != l.last_want || l.read_due() || l.art.due() || crate::pad::pending() { break; }
         }
     }
@@ -182,38 +179,6 @@ fn run() {
     l.vol.shutdown();
     drop(l);
     unsafe { windows::Win32::System::Com::CoUninitialize(); }
-}
-
-/// What the radio object says about the station list, logged whenever it changes ("radio: ..." lines in vi_radio.log):
-/// the wheel and list sizes, the change flag at +0x978 (we set it when we change the list; the game clears it when it
-/// has rebuilt what it shows, so the line where it falls to 0 says when the wheel was rebuilt), the list index of the
-/// current station (R+0xF60; -1 = none) and whether our clone is still the last wheel entry (the game re-sorts the list
-/// after the insert, so it often is not; that is harmless). Reads only, and stops after 400 lines a session. It is there
-/// for bug reports of the station missing from the wheel: the log then says when it was put in and what the game did.
-struct RadioWatch { last: Option<(u32, u32, u32, i64, bool, bool)>, lines: u32 }
-impl RadioWatch {
-    const MAX_LINES: u32 = 400;
-    fn poll(&mut self) {
-        let image = crate::image_base();
-        if image == 0 || self.lines >= Self::MAX_LINES { return; }
-        let r = radio_object(image);
-        let clone = crate::setup::CLONE.load(Ordering::Relaxed);
-        if r == 0 || clone == 0 { return; }
-        let (wheel, count, change, cur, on, last_is_clone) = unsafe {
-            let (wheel, count) = (wheel_count(r), station_count(r));
-            let cur = current_station(r);
-            let idx = if cur == 0 || count > 255 { -1 } else { (0..count as usize).find(|&i| station_at(r, i) == cur).map_or(-2, |i| i as i64) };
-            (wheel, count, rd(r + O_CHANGE), idx, radio_on(r),
-             wheel >= 1 && count <= 255 && station_at(r, wheel as usize - 1) == clone)
-        };
-        let snap = (wheel, count, change, cur, on, last_is_clone);
-        if self.last == Some(snap) { return; }
-        self.last = Some(snap);
-        self.lines += 1;
-        log(&format!("radio: wheel {wheel} count {count} change {change:#010x} current {} on {on} clone last in wheel {last_is_clone}{}",
-                     if cur == -1 { "none".to_string() } else if cur == -2 { "?".to_string() } else { cur.to_string() },
-                     if self.lines == Self::MAX_LINES { " (last radio line: cap reached)" } else { "" }));
-    }
 }
 
 /// The game ran wave players of our station this long ago at most: some receiver is playing it.
