@@ -507,7 +507,7 @@ pub fn stats() -> String {
 
 // ---- Spotify's own output (runs on the link thread; COM initialized there) ----
 
-fn vol_file() -> std::path::PathBuf { crate::our_dir().join("vi_radio_spotify_volume.txt") }
+fn vol_file() -> std::path::PathBuf { crate::our_dir().join(crate::player::get().volume_file) }
 
 pub(crate) fn spotify_pids() -> Vec<u32> {
     use windows_sys::Win32::Foundation::CloseHandle;
@@ -521,7 +521,7 @@ pub(crate) fn spotify_pids() -> Vec<u32> {
         let mut ok = Process32FirstW(snap, &mut e) != 0;
         while ok {
             let n = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
-            if String::from_utf16_lossy(&e.szExeFile[..n]).eq_ignore_ascii_case("Spotify.exe") { out.push(e.th32ProcessID); }
+            if crate::player::is_exe(&String::from_utf16_lossy(&e.szExeFile[..n])) { out.push(e.th32ProcessID); }
             ok = Process32NextW(snap, &mut e) != 0;
         }
         CloseHandle(snap);
@@ -567,7 +567,7 @@ impl SpotifyVolume {
         if let (Some(_), Ok(t)) = (&lock, std::fs::read_to_string(vol_file())) {
             let (v, m) = parse_saved(&t);
             s.saved = Some((v, m));
-            log(&format!("inject: Spotify volume was left lowered (crash?); putting back {v:.2}"));
+            log(&format!("inject: {player} volume was left lowered (crash?); putting back {v:.2}", player = crate::player::get().name));
             // take the file over: an older guard still waiting for Spotify then leaves it alone. Our guard first, so
             // a crash in between still has one (the old guard until the write, ours after it)
             spawn_guard();
@@ -615,7 +615,7 @@ impl SpotifyVolume {
                     let keep = cur;
                     // no file = nothing could put the volume back after the game exits: then do not lower at all
                     if let Err(e) = std::fs::write(vol_file(), saved_line(keep, muted)) {
-                        if !WRITE_WARNED.swap(true, Ordering::Relaxed) { log(&format!("inject: cannot write the volume file ({e}); Spotify is not lowered")); }
+                        if !WRITE_WARNED.swap(true, Ordering::Relaxed) { log(&format!("inject: cannot write the volume file ({e}); {player} is not lowered", player = crate::player::get().name)); }
                         return;
                     }
                     self.saved = Some((keep, muted));
@@ -631,7 +631,7 @@ impl SpotifyVolume {
         if changed {
             let hold = if playing { HOLD } else { HOLD_PAUSED };
             HOLD_UNTIL.store((crate::beat::now_s() + hold.as_secs_f64()).to_bits(), Ordering::SeqCst);
-            log(&format!("inject: Spotify lowered to {V_LOW} (was {:.2}); its audio goes through the game", self.saved.map_or(1.0, |s| s.0)));
+            log(&format!("inject: {player} lowered to {V_LOW} (was {:.2}); its audio goes through the game", self.saved.map_or(1.0, |s| s.0), player = crate::player::get().name));
             VOL_EVENT.store(1, Ordering::Relaxed);
             VOL_GEN.fetch_add(1, Ordering::Relaxed);
         }
@@ -655,7 +655,7 @@ impl SpotifyVolume {
         let _ = std::fs::remove_file(vol_file());
         drop(lock);
         self.restore_due = None;
-        log(&format!("inject: Spotify volume back to {v:.2}{} ({} sessions)", if muted { ", muted" } else { "" }, sess.len()));
+        log(&format!("inject: {player} volume back to {v:.2}{} ({} sessions)", if muted { ", muted" } else { "" }, sess.len(), player = crate::player::get().name));
         VOL_EVENT.store(2, Ordering::Relaxed);
         VOL_GEN.fetch_add(1, Ordering::Relaxed);
     }
@@ -680,7 +680,7 @@ impl Drop for SpotifyVolume {
             std::thread::sleep(Duration::from_secs(1));
             self.restore_now();
         }
-        if self.saved.is_some() { log("inject: Spotify volume not put back; the exit guard does it when the game exits"); }
+        if self.saved.is_some() { log(&format!("inject: {player} volume not put back; the exit guard does it when the game exits", player = crate::player::get().name)); }
     }
 }
 
@@ -879,7 +879,7 @@ pub unsafe extern "system" fn vi_guard(_hwnd: usize, _hinst: usize, cmd: *const 
                     let ok = !sess.is_empty() && put_back(&sess, v, muted);
                     if ok {
                         let _ = std::fs::remove_file(vol_file());
-                        log(&format!("guard: game {pid} exited with Spotify lowered; volume back to {v:.2}"));
+                        log(&format!("guard: game {pid} exited with {player} lowered; volume back to {v:.2}", player = crate::player::get().name));
                     }
                     ok
                 }

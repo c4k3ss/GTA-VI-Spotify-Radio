@@ -216,7 +216,7 @@ mod live {
         let sessions = mgr.GetSessions().unwrap();
         for i in 0..sessions.Size().unwrap() {
             let s = sessions.GetAt(i).unwrap();
-            if !s.SourceAppUserModelId().unwrap().to_string().to_lowercase().contains("spotify") { continue; }
+            if !crate::player::is_session(&s.SourceAppUserModelId().unwrap().to_string()) { continue; }
             let p = s.TryGetMediaPropertiesAsync().unwrap().join().unwrap();
             let t0 = std::time::Instant::now();
             let (raw, stream) = super::thumbnail(&p).unwrap().expect("a thumbnail");

@@ -346,6 +346,11 @@ fn check_now(dir: &Path, me: &Path, interactive: bool) {
         log("update: auto_update = off in vi_radio.toml; not checking");
         return;
     }
+    // this repository's releases play Spotify only: one of them would take another player's station away
+    if !crate::player::get().spotify {
+        log(&format!("update: player = {}: the releases checked here are Spotify-only; not checking", crate::player::get().key));
+        return;
+    }
     let st = State::load(dir);
     match check(dir, me, VERSION, st.skip.as_deref(), m, interactive) {
         Ok(msg) => log(&format!("update: {msg}")),

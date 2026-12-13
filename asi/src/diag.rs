@@ -34,12 +34,14 @@ impl Diag {
             log(if lowered { "diag: Spotify lowered; its audio sessions now:" } else { "diag: Spotify's volume put back; its audio sessions now:" });
             for l in unsafe { sessions() } { log(&format!("diag:   {l}")); }
             log(&format!("diag: Windows' call ducking: {}", ducking()));
+            // Spotify's settings file and volume slider: Spotify only
+            if !crate::player::get().spotify { return; }
             if !self.prefs_logged {
                 self.prefs_logged = true;
                 log(&format!("diag: Spotify's audio settings: {}", audio_prefs()));
             }
             self.read_slider(artists, true);
-        } else if crate::inject::feeding() && self.last_slider.map(|t| t.elapsed() >= SLIDER_EVERY).unwrap_or(true) {
+        } else if crate::player::get().spotify && crate::inject::feeding() && self.last_slider.map(|t| t.elapsed() >= SLIDER_EVERY).unwrap_or(true) {
             self.read_slider(artists, false);
         }
     }
