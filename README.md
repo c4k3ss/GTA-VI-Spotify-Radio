@@ -79,6 +79,10 @@ optional; the ones below are explained where they matter.
 Keep Spotify's **Normalize volume** on (Settings > Playback, level *Normal*): songs then come out as loud as the
 game's. With normalization off everything plays louder.
 
+Keep Spotify's own **volume slider** (bottom right in the app) at 100%: the station plays what Spotify puts out, and
+the slider is steep (at 70% Spotify is already about 13 dB quieter). Windows' volume and the game's entry in the volume
+mixer turn the game and the station down together, and the mod handles Spotify's own entry in the mixer itself.
+
 **Local files:** Spotify doesn't normalize them, so the DLL does. Soon after the game starts it reads Spotify's list of
 your local files and measures each file's loudness the way Spotify measures streamed songs (ITU-R BS.1770), in the
 background and once per file (about a quarter of a second each). A louder one is turned down to -14 LUFS while it
@@ -137,7 +141,7 @@ game by its code, so it should work on any of them. Only a real run shows it doe
 
 | Runtime | Runtime version | Mod version | Result | Report |
 | --- | --- | --- | --- | --- |
-| larp | 1.3.0 | v0.3.2-rc.2 | Works (short session so far) | c4k3ss (maintainer) |
+| larp | 1.3.0 | v0.3.2 | Works (short session) | c4k3ss (maintainer) |
 | larp | 1.3.0 | v0.3.1 | Works; can crash the game after a long session (fixed in v0.3.2-rc.1) | c4k3ss (maintainer) |
 | VODKA + VISE | 0.7.0 + VISE 0.5.0 | v0.3.2-rc.4 | Works | c4k3ss (maintainer) |
 | VODKA | 0.6.3 | v0.3.2-rc.2 | Works | c4k3ss (maintainer) |
