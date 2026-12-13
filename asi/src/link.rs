@@ -297,7 +297,9 @@ impl Link {
         let sessions = mgr.GetSessions()?;
         for i in 0..sessions.Size()? {
             let s = sessions.GetAt(i)?;
-            if s.SourceAppUserModelId().map(|id| id.to_string().to_lowercase().contains("spotify")).unwrap_or(false) {
+            // the followed player app (player.rs), or any player app before one was picked
+            let p = s.SourceAppUserModelId().ok().and_then(|id| crate::player::session_index(&id.to_string()));
+            if p.is_some() && (crate::player::active().is_none() || p == crate::player::active()) {
                 s.TryPauseAsync()?.join()?;
                 self.ours_playing = false;
                 log("link: Spotify paused (unload)");
@@ -366,13 +368,19 @@ impl Link {
         }
         let Some(mgr) = self.mgr.as_ref() else { return Ok(()) };
         let sessions = mgr.GetSessions()?;
-        let mut spotify: Option<Session> = None;
+        // the player app's session: Spotify or Spotifast (player.rs), the one playing first, then the one followed so far
+        let mut found: Vec<(Session, usize, bool)> = Vec::new();
         for i in 0..sessions.Size()? {
             let s = sessions.GetAt(i)?;
-            if s.SourceAppUserModelId().map(|id| id.to_string().to_lowercase().contains("spotify")).unwrap_or(false) {
-                spotify = Some(s); break;
-            }
+            let Some(p) = s.SourceAppUserModelId().ok().and_then(|id| crate::player::session_index(&id.to_string())) else { continue };
+            let playing = s.GetPlaybackInfo().and_then(|pi| pi.PlaybackStatus()).map(|st| st == Status::Playing).unwrap_or(false);
+            found.push((s, p, playing));
         }
+        let keys: Vec<(usize, bool)> = found.iter().map(|(_, p, pl)| (*p, *pl)).collect();
+        let spotify: Option<Session> = crate::player::pick(&keys, crate::player::active()).map(|k| {
+            crate::player::set_active(found[k].1);
+            found.swap_remove(k).0
+        });
         let Some(s) = spotify else {
             if !skips.is_empty() { log("pad: skip ignored (Spotify is not running)"); }
             self.start_check = None; // not running when the game started: nothing to pause

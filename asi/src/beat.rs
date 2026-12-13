@@ -150,7 +150,10 @@ fn run() {
             if !nap(2000) { break; }
             continue;
         };
-        if announced != pid { log(&format!("beat: capturing Spotify's audio (process tree of pid {pid})")); announced = pid; }
+        if announced != pid {
+            let name = crate::player::PLAYERS.get(CAP_PLAYER.load(Ordering::Relaxed).wrapping_sub(1)).map(|p| p.2).unwrap_or("Spotify");
+            log(&format!("beat: capturing {name}'s audio (process tree of pid {pid})")); announced = pid;
+        }
         // a panic in here (logged by the hook) drops the capture's COM objects on the way out; the tracker it left
         // half-updated is replaced
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { capture(pid, &mut dsp) })) {
@@ -175,9 +178,14 @@ fn run() {
     unsafe { CoUninitialize(); }
 }
 
-/// The Spotify.exe whose parent is not a Spotify.exe (its tree holds the audio).
+/// PLAYERS index (player.rs) of the app being captured, +1 (0 = none)
+static CAP_PLAYER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The player app's process (Spotify.exe or spotifast.exe, the one link.rs follows once it picked one) whose parent
+/// is not one of them (its tree holds the audio).
 fn spotify_root() -> Option<u32> {
     let mut procs: Vec<(u32, u32)> = Vec::new();
+    let mut idx: Vec<(u32, usize)> = Vec::new();
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snap as isize == -1 { return None; }
@@ -186,14 +194,27 @@ fn spotify_root() -> Option<u32> {
         let mut ok = Process32FirstW(snap, &mut e) != 0;
         while ok {
             let n = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
-            if String::from_utf16_lossy(&e.szExeFile[..n]).eq_ignore_ascii_case("Spotify.exe") {
+            let exe = String::from_utf16_lossy(&e.szExeFile[..n]);
+            if crate::player::wanted_exe(&exe) {
                 procs.push((e.th32ProcessID, e.th32ParentProcessID));
+                if let Some(i) = crate::player::exe_index(&exe) { idx.push((e.th32ProcessID, i)); }
             }
             ok = Process32NextW(snap, &mut e) != 0;
         }
         CloseHandle(snap);
     }
-    procs.iter().find(|(_, parent)| !procs.iter().any(|(p, _)| p == parent)).map(|(p, _)| *p)
+    let root = procs.iter().find(|(_, parent)| !procs.iter().any(|(p, _)| p == parent)).map(|(p, _)| *p)?;
+    let i = idx.iter().find(|(p, _)| *p == root).map(|(_, i)| *i).unwrap_or(0);
+    CAP_PLAYER.store(i + 1, Ordering::SeqCst);
+    Some(root)
+}
+
+/// link.rs now follows another app than the one being captured: the capture ends and starts again on that app.
+fn player_switched() -> bool {
+    match (crate::player::active(), CAP_PLAYER.load(Ordering::Relaxed)) {
+        (Some(a), c) if c != 0 => a + 1 != c,
+        _ => false,
+    }
 }
 
 /// Shared by the waiting capture thread and the COM completion handler. A late callback still owns a valid event.
@@ -293,6 +314,7 @@ unsafe fn capture_with(pid: u32, proc_h: usize, ev: usize, dsp: &mut Dsp) -> Res
     let mut around = Around::new(crate::inject::capture_gain(), crate::inject::volume_gen());
     while !STOP.load(Ordering::SeqCst) {
         if WaitForSingleObject(proc_h as _, 0) == WAIT_OBJECT_0 { log("beat: Spotify exited"); break; }
+        if player_switched() { log("beat: switching the capture to the other player app"); break; }
         WaitForSingleObject(ev as _, 100);
         loop {
             let n = match cap.GetNextPacketSize() { Ok(n) => n, Err(e) => { res = Err(format!("GetNextPacketSize: {e}")); break; } };

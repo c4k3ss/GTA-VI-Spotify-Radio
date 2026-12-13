@@ -509,29 +509,57 @@ pub fn stats() -> String {
 
 fn vol_file() -> std::path::PathBuf { crate::our_dir().join("vi_radio_spotify_volume.txt") }
 
-pub(crate) fn spotify_pids() -> Vec<u32> {
+/// Processes of the player app the station follows (player.rs: Spotify.exe or spotifast.exe; either before one is picked).
+pub(crate) fn spotify_pids() -> Vec<u32> { pids_where(crate::player::wanted_exe) }
+
+/// Processes of one player app (`Some(index)` into player::PLAYERS), or of every player app (`None`).
+fn player_pids(who: Option<usize>) -> Vec<u32> {
+    pids_where(|exe| match (crate::player::exe_index(exe), who) { (Some(i), Some(w)) => i == w, (Some(_), None) => true, _ => false })
+}
+
+/// Processes whose name passes `want`, plus every process below them: the same process tree beat.rs captures.
+/// Spotifast plays through a child process of its own (soloist.exe), so its audio session is not spotifast.exe's:
+/// lowering only the named processes left it at full volume (heard from the desktop, and x10000 in the game).
+/// Spotify's children are all Spotify.exe, so for it this is the same set as before.
+fn pids_where(want: impl Fn(&str) -> bool) -> Vec<u32> {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
-    let mut out = Vec::new();
+    let mut all: Vec<(u32, u32, bool)> = Vec::new(); // (pid, parent, name wanted)
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snap as isize == -1 { return out; }
+        if snap as isize == -1 { return Vec::new(); }
         let mut e: PROCESSENTRY32W = std::mem::zeroed();
         e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
         let mut ok = Process32FirstW(snap, &mut e) != 0;
         while ok {
             let n = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
-            if String::from_utf16_lossy(&e.szExeFile[..n]).eq_ignore_ascii_case("Spotify.exe") { out.push(e.th32ProcessID); }
+            all.push((e.th32ProcessID, e.th32ParentProcessID, want(&String::from_utf16_lossy(&e.szExeFile[..n]))));
             ok = Process32NextW(snap, &mut e) != 0;
         }
         CloseHandle(snap);
     }
+    with_descendants(&all)
+}
+
+/// The wanted pids and, level by level, every process whose parent is already in the set.
+fn with_descendants(all: &[(u32, u32, bool)]) -> Vec<u32> {
+    let mut out: Vec<u32> = all.iter().filter(|p| p.2).map(|p| p.0).collect();
+    let mut i = 0;
+    while i < out.len() {
+        let parent = out[i];
+        for &(pid, ppid, _) in all {
+            if ppid == parent && pid != 0 && !out.contains(&pid) { out.push(pid); }
+        }
+        i += 1;
+    }
     out
 }
 
-/// Every audio session of a Spotify process on every active output device.
-unsafe fn spotify_sessions() -> Vec<ISimpleAudioVolume> {
-    let pids = spotify_pids();
+/// Every audio session of the followed player app's processes on every active output device.
+unsafe fn spotify_sessions() -> Vec<ISimpleAudioVolume> { sessions_of(spotify_pids()) }
+
+/// Every audio session of these processes on every active output device.
+unsafe fn sessions_of(pids: Vec<u32>) -> Vec<ISimpleAudioVolume> {
     let mut out = Vec::new();
     if pids.is_empty() { return out; }
     let Ok(en) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else { return out };
@@ -556,12 +584,14 @@ pub struct SpotifyVolume {
     saved: Option<(f32, bool)>,
     restore_due: Option<Instant>,
     last_check: Option<Instant>,
+    /// the player app (player.rs index) that was lowered; None = every player app (none picked yet, or a crash's file)
+    who: Option<usize>,
 }
 
 impl SpotifyVolume {
     /// Start of the link thread: a volume left low by a crash is put back.
     pub fn new() -> Self {
-        let mut s = SpotifyVolume { saved: None, restore_due: None, last_check: None };
+        let mut s = SpotifyVolume { saved: None, restore_due: None, last_check: None, who: None };
         let lock = FileLock::take();
         // no lock: an older guard is restoring right now; the file stays its job
         if let (Some(_), Ok(t)) = (&lock, std::fs::read_to_string(vol_file())) {
@@ -583,6 +613,11 @@ impl SpotifyVolume {
     /// `playing` = Spotify was playing at the last look (decides how long the volume ramp is waited out).
     pub fn tick(&mut self, on: bool, grace: bool, playing: bool) {
         if on {
+            // the followed app changed (player.rs) while the other one is lowered: put that one back first
+            if self.saved.is_some() && crate::player::active().is_some() && self.who != crate::player::active() {
+                self.restore_now();
+                if self.saved.is_some() { return; } // not put back yet: tried again next tick
+            }
             self.restore_due = None;
             // (re)lower every 2 s at most: Spotify makes its session when it starts playing, and a user may raise it
             if self.last_check.map(|t| t.elapsed() < Duration::from_secs(2)).unwrap_or(false) && FEED.load(Ordering::Relaxed) { return; }
@@ -619,6 +654,7 @@ impl SpotifyVolume {
                         return;
                     }
                     self.saved = Some((keep, muted));
+                    self.who = crate::player::active();
                     spawn_guard();
                 }
             }
@@ -643,7 +679,8 @@ impl SpotifyVolume {
         FEED.store(false, Ordering::SeqCst);
         COMP.store(1f32.to_bits(), Ordering::SeqCst);
         let (v, muted) = self.saved.unwrap_or((1.0, false));
-        let sess = unsafe { spotify_sessions() };
+        // the app that was lowered (not the followed one: after a switch that is the other app)
+        let sess = unsafe { sessions_of(player_pids(self.who)) };
         let lock = FileLock::take();
         // Spotify closed (or no session yet): Windows keeps the low volume for it. Or a call failed, or no lock. Either
         // way: keep the file and try again in 5 s
@@ -652,6 +689,7 @@ impl SpotifyVolume {
             return;
         }
         self.saved = None;
+        self.who = None;
         let _ = std::fs::remove_file(vol_file());
         drop(lock);
         self.restore_due = None;
@@ -726,7 +764,17 @@ fn parse_saved(t: &str) -> (f32, bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_saved, saved_owner};
+    use super::{parse_saved, saved_owner, with_descendants};
+
+    #[test]
+    fn player_process_tree() {
+        // spotifast.exe 8704 -> soloist.exe 24648 -> (conhost 18744, soloist 23672); an unrelated app 500 -> 501
+        let all = [(8704, 10944, true), (24648, 8704, false), (18744, 24648, false), (23672, 24648, false),
+                   (500, 4, false), (501, 500, false), (10944, 4, false)];
+        let mut got = with_descendants(&all); got.sort();
+        assert_eq!(got, vec![8704, 18744, 23672, 24648]);
+        assert!(with_descendants(&[(1, 0, false), (2, 1, false)]).is_empty(), "no wanted process: nothing");
+    }
 
     #[test]
     fn overlap_episodes_are_logged() {
