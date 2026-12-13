@@ -31,7 +31,8 @@ impl Diag {
     /// After every link tick, so after inject.rs's volume step (link thread, COM up).
     pub fn tick(&mut self, artists: &mut crate::artists::Artists) {
         if let Some(lowered) = crate::inject::take_volume_event() {
-            log(if lowered { "diag: Spotify lowered; its audio sessions now:" } else { "diag: Spotify's volume put back; its audio sessions now:" });
+            let name = crate::player::get().name;
+            log(&if lowered { format!("diag: {name} lowered; its audio sessions now:") } else { format!("diag: {name}'s volume put back; its audio sessions now:") });
             for l in unsafe { sessions() } { log(&format!("diag:   {l}")); }
             log(&format!("diag: Windows' call ducking: {}", ducking()));
             // Spotify's settings file and volume slider: Spotify only
@@ -115,7 +116,7 @@ unsafe fn sessions() -> Vec<String> {
                     .map(|k| cv.GetChannelVolume(k).map_or("?".into(), |x| format!("{x:.2}")))
                     .collect::<Vec<String>>().join(" ")
             });
-            ours.push(format!("session of Spotify pid {pid}, {}: volume {master}, muted {mute}, channel volumes [{ch}]", state_name(state)));
+            ours.push(format!("session of {} pid {pid}, {}: volume {master}, muted {mute}, channel volumes [{ch}]", crate::player::get().name, state_name(state)));
         }
         if ours.is_empty() { continue; }
         let id = id_of(&dev);
@@ -128,7 +129,7 @@ unsafe fn sessions() -> Vec<String> {
             friendly_name(&dev).unwrap_or_else(|| "?".into()), mix_format(&dev), spatial(&dev)));
         out.extend(ours.into_iter().map(|o| format!("  {o}")));
     }
-    if out.is_empty() { out.push(format!("no Spotify session on any output device ({} Spotify processes)", pids.len())); }
+    if out.is_empty() { out.push(format!("no {name} session on any output device ({} {name} processes)", pids.len(), name = crate::player::get().name)); }
     out
 }
 

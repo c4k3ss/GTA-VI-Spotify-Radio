@@ -59,7 +59,7 @@ And with `album_art = true`, showing the cover of the song:
   newer (tested with v1.3.0). Other runtimes for that build should work through an .asi loader (see Install);
   [Tested Layers](#tested-layers) lists the ones tried so far.
   The DLL finds the game by its code; on any other game build it logs it and changes nothing.
-* The **Spotify desktop app** (Free or Premium), not the web player
+* The **Spotify desktop app** (Free or Premium), not the web player, or the **Deezer desktop app** (see [Deezer](#deezer))
 * **Windows 11**. Windows 10 is untested: capturing one app's audio needs a recent Windows.
 
 ## Install
@@ -82,6 +82,12 @@ game's. With normalization off everything plays louder.
 Keep Spotify's own **volume slider** (bottom right in the app) at 100%: the station plays what Spotify puts out, and
 the slider is steep (at 70% Spotify is already about 13 dB quieter). Windows' volume and the game's entry in the volume
 mixer turn the game and the station down together, and the mod handles Spotify's own entry in the mixer itself.
+
+**Deezer:** put `player = deezer` in `vi_radio.toml` to follow the Deezer desktop app (Microsoft Store or
+deezer.com installer) instead of Spotify. The station is then called **Deezer** on the wheel, with its own icon, and
+skipping, pausing, the song on screen, album covers and the dancing all work the same way. Deezer has no Loud or
+Normalize setting to match, so its songs play as Deezer puts them out; local files are not measured, and the artist
+list and Spotify-only diagnostics are skipped. Keep Deezer's own volume slider at 100%, as with Spotify.
 
 **Local files:** Spotify doesn't normalize them, so the DLL does. Soon after the game starts it reads Spotify's list of
 your local files and measures each file's loudness the way Spotify measures streamed songs (ITU-R BS.1770), in the
