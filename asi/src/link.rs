@@ -123,6 +123,8 @@ struct Link {
     pause_on_start: bool,           // vi_radio.toml, default true
     start_check: Option<Instant>,   // pause_on_start: the one look at Spotify at game start is still due (until then)
     was_playing: bool,              // Spotify was already playing when our station took it
+    user_paused: bool,              // explicitly paused via Play/Pause shortcut while tuned to our station
+    last_shuffle: bool,             // fallback shuffle state when SMTC does not expose IsShuffleActive
     loud: crate::loud::Loud,        // local files at the loudness of streamed songs
     local: Option<bool>,            // the song is a local file (None: not known yet)
     local_until: Option<Instant>,   // look for a local file's bar until then
@@ -167,11 +169,15 @@ fn run() {
                        artists: crate::artists::Artists::new(), raw: (String::new(), String::new(), String::new(), -2), all: None, read_since: None,
                        next_read: Instant::now(), last_early: 0,
                        last_carrier: f32::NAN.to_bits(), last_sid: 0x10000, pause_on_start: true, start_check: None,
-                       was_playing: false, loud, local: None, local_until: None,
+                       was_playing: false, user_paused: false, last_shuffle: false, loud, local: None, local_until: None,
                        art: crate::art::Art::new(toml_bool(&toml, "album_art").unwrap_or(false)), diag: crate::diag::Diag::new() };
     l.pause_on_start = toml_bool(&toml, "pause_on_start").unwrap_or(true);
     if l.pause_on_start { l.start_check = Some(Instant::now() + START_CHECK); } else { log("link: pause_on_start = false: music playing outside the game is left alone"); }
-    if toml_bool(&toml, "controller_skip").unwrap_or(true) { crate::pad::start(); } else { log("link: controller_skip = false: no skipping from the controller"); }
+    let controller_on = toml_bool(&toml, "controller_skip").unwrap_or(true);
+    let keyboard_on = toml_bool(&toml, "keyboard_controls").unwrap_or(true);
+    if !controller_on { log("link: controller_skip = false: controller shortcuts off"); }
+    if !keyboard_on { log("link: keyboard_controls = false: keyboard hotkeys off"); }
+    crate::pad::start(controller_on, keyboard_on, crate::pad::KeyConfig::parse(&toml));
     let world = toml_bool(&toml, "world_radios").unwrap_or(false);
     WORLD_RADIOS.store(world, Ordering::Relaxed);
     log(if world { "link: world_radios = true: radios in the world tuned to the station play your music too" }
@@ -324,6 +330,7 @@ impl Link {
                 log(&format!("link: switching active player -> {}", player.display_name()));
                 self.ours_playing = false;
                 self.was_playing = false;
+                self.user_paused = false;
                 self.left_at = None;
                 self.last_playing = false;
                 self.raw = (String::new(), String::new(), String::new(), -2);
@@ -370,7 +377,8 @@ impl Link {
         let own = plays && own_alive(own_at, prev, now);
         let by_game = game_counts(plays, own, WORLD_RADIOS.load(Ordering::Relaxed));
         let want = by_radio || by_game;
-        let skips = crate::pad::take(); // controller presses (pad.rs): acted on below, or dropped
+        if !want { self.user_paused = false; }
+        let events = crate::pad::take(); // controller/keyboard playback actions (pad.rs): acted on below, or dropped
         // Resolve the target player (in `auto`, prefers AppleMusic.exe whenever it is running, else Spotify.exe).
         let target_player = match self.mode {
             PlayerMode::AppleMusic => Some(Player::AppleMusic),
@@ -387,7 +395,7 @@ impl Link {
         let grace = inj && !want && self.ours_playing && self.left_at.map(|t| t.elapsed() < grace_len).unwrap_or(false);
         self.last_want = want;
         // item 3: player's audio through the game while our station plays (lowers / restores its own output)
-        self.vol.tick(active, want && inj, grace, self.last_playing);
+        self.vol.tick(active, want && inj && !self.user_paused, grace, self.last_playing);
         if self.files_started {
             self.loud.file_measured(crate::files::take_done()); // local files measured from their files (files.rs)
         }
@@ -419,6 +427,11 @@ impl Link {
         }
         let Some(mgr) = self.mgr.as_ref() else { return Ok(()) };
         let sessions = mgr.GetSessions()?;
+        let current_aumid = mgr
+            .GetCurrentSession()
+            .ok()
+            .and_then(|cs| cs.SourceAppUserModelId().ok())
+            .map(|id| id.to_string());
         let find_for = |player: Player| -> windows::core::Result<Option<Session>> {
             for i in 0..sessions.Size()? {
                 let s = sessions.GetAt(i)?;
@@ -443,7 +456,7 @@ impl Link {
                 PlayerMode::Spotify => "Spotify",
                 PlayerMode::Auto => target_player.map(Player::display_name).unwrap_or("Apple Music or Spotify"),
             };
-            if !skips.is_empty() { log(&format!("pad: skip ignored ({waiting} is not running)")); }
+            if !events.is_empty() { log(&format!("pad: playback control ignored ({waiting} is not running)")); }
             self.start_check = None; // not running when the game started: nothing to pause
             crate::dance::MUSIC.store(false, Ordering::Relaxed);
             self.state(format!("ours={want} radio_on={on} player={waiting}: not running"));
@@ -466,17 +479,51 @@ impl Link {
                 log(&format!("link: {pname} was playing when the game started: paused (pause_on_start = false in vi_radio.toml keeps it playing)"));
             }
         }
-        // controller skip (pad.rs): only while our station plays (music playing for anything else is not ours to skip)
+        // controller / keyboard playback actions (pad.rs): only while our station plays
         let mut sent = false;
-        for (at, k) in skips {
-            let what = if k == crate::pad::Skip::Next { "next song" } else { "previous song" };
-            // checked right before each skip: the calls above (or an earlier skip) take time, the player can tune away
-            if !crate::pad::fresh(at) { log(&format!("pad: {what} dropped (pressed too long ago)")); continue; }
-            if !want_now() { log(&format!("pad: skip ignored (the game is not playing the {pname} station)")); continue; }
+        let current_is_ours = current_aumid.as_deref().is_some_and(|id| player.matches_aumid(id));
+        for ev in events {
+            let what = ev.action.label();
+            let src = ev.source.label();
+            if !crate::pad::fresh(ev.at) { log(&format!("pad: {what} dropped (pressed too long ago)")); continue; }
+            if !want_now() { log(&format!("pad: {what} ignored (the game is not playing the {pname} station)")); continue; }
+            // Hardware OS media keys are already delivered by Windows to the current SMTC session: avoid double-firing
+            // when our player already owns the global media session, while still honoring manual Play/Pause state.
+            if matches!(ev.source, crate::pad::Source::Keyboard { os_media_key: true }) && current_is_ours {
+                if ev.action == crate::pad::Action::PlayPause {
+                    self.user_paused = playing;
+                    if self.user_paused { self.ours_playing = false; }
+                }
+                log(&format!("link: {what} (OS media key already routed to {pname})"));
+                continue;
+            }
             sent = true;
-            let op = match k {
-                crate::pad::Skip::Next => s.TrySkipNextAsync(),
-                crate::pad::Skip::Previous => s.TrySkipPreviousAsync(),
+            let mut next_shuffle_val: Option<bool> = None;
+            let op = match ev.action {
+                crate::pad::Action::Next => s.TrySkipNextAsync(),
+                crate::pad::Action::Previous => s.TrySkipPreviousAsync(),
+                crate::pad::Action::PlayPause => {
+                    if playing {
+                        self.user_paused = true;
+                        self.ours_playing = false;
+                        s.TryPauseAsync()
+                    } else {
+                        self.user_paused = false;
+                        self.ours_playing = true;
+                        s.TryPlayAsync()
+                    }
+                }
+                crate::pad::Action::ToggleShuffle => {
+                    let cur_shuffle = s
+                        .GetPlaybackInfo()
+                        .ok()
+                        .and_then(|pi| pi.IsShuffleActive().ok())
+                        .and_then(|r| r.Value().ok())
+                        .unwrap_or(self.last_shuffle);
+                    let target = !cur_shuffle;
+                    next_shuffle_val = Some(target);
+                    s.TryChangeShuffleActiveAsync(target)
+                }
             };
             // waited for 1 s at most (an unresponsive app must not hold up the volume, the station or an unload);
             // its errors stay here (the rest of the tick goes on)
@@ -489,13 +536,22 @@ impl Link {
                 op.GetResults().map(Some)
             });
             match res {
-                Ok(Some(true)) => log(&format!("link: {what} (controller)")),
-                Ok(Some(false)) => log(&format!("link: {what} (controller): {pname} refused")),
-                Ok(None) => log(&format!("link: {what} (controller): no answer from {pname} within 1 s")),
-                Err(e) => log(&format!("link: {what} (controller) failed: {e}")),
+                Ok(Some(true)) => {
+                    if let Some(shuf) = next_shuffle_val {
+                        self.last_shuffle = shuf;
+                        log(&format!("link: shuffle -> {} ({src})", if shuf { "on" } else { "off" }));
+                    } else if ev.action == crate::pad::Action::PlayPause {
+                        log(&format!("link: {} ({src})", if self.user_paused { "paused" } else { "resumed" }));
+                    } else {
+                        log(&format!("link: {what} ({src})"));
+                    }
+                }
+                Ok(Some(false)) => log(&format!("link: {what} ({src}): {pname} refused")),
+                Ok(None) => log(&format!("link: {what} ({src}): no answer from {pname} within 1 s")),
+                Err(e) => log(&format!("link: {what} ({src}) failed: {e}")),
             }
         }
-        // a skip waited: `want` and `playing` above may be stale now (the player tuned away meanwhile); the rest is
+        // an action waited: `want` and `playing` above may be stale now (the player tuned away meanwhile); the rest is
         // decided by the next tick from fresh reads
         if sent { return Ok(()); }
         let props = s.TryGetMediaPropertiesAsync()?.join()?;
@@ -511,9 +567,9 @@ impl Link {
         self.last_playing = playing;
         crate::dance::MUSIC.store(playing, Ordering::Relaxed); // Lucia and Jason only dance while there is music
         // the station takes the player: was it already playing? (pause_on_start = false hands it back so)
-        if want && !self.ours_playing { self.was_playing = playing; }
-        if want && playing { self.ours_playing = true; }
-        if want && !playing {
+        if want && !self.ours_playing && !self.user_paused { self.was_playing = playing; }
+        if want && playing { self.user_paused = false; self.ours_playing = true; }
+        if want && !playing && !self.user_paused {
             s.TryPlayAsync()?.join()?; self.ours_playing = true;
         } else if !want && playing && self.ours_playing && !grace {
             if self.was_playing && !self.pause_on_start {

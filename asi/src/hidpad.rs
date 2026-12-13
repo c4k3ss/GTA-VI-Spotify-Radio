@@ -12,7 +12,7 @@
 //! pad and prints what the three buttons do), and the Bluetooth layouts have not been tried on a pad at all.
 //! DualShock 4s are not read.
 use crate::log;
-use crate::pad::{B, DPAD_LEFT, X};
+use crate::pad::{B, DPAD_LEFT, RB, X, Y};
 use std::mem::ManuallyDrop;
 use windows_sys::Win32::Devices::HumanInterfaceDevice::{HidD_FreePreparsedData, HidD_GetPreparsedData, HidP_GetCaps, HIDP_CAPS};
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, GENERIC_READ, HANDLE,
@@ -38,14 +38,18 @@ fn classify(path: &str) -> Option<bool> {
     matches!(rest.get(j + 4..j + 8)?, "0ce6" | "0df2").then_some(bluetooth)
 }
 
-/// D-pad left, Circle and Square of one input report, in XInput's layout; None for a report of another kind.
+/// D-pad left, Circle (Next), Square (Previous), Triangle (Play/Pause) and R1 (Shuffle) of one input report, in
+/// XInput's layout; None for a report of another kind.
 fn buttons(bluetooth: bool, report: &[u8]) -> Option<u16> {
     let at = match (*report.first()?, bluetooth) { (0x01, false) => 8, (0x31, true) => 9, (0x01, true) => 5, _ => return None };
-    let b = *report.get(at)?;
+    let b0 = *report.get(at)?;
+    let b1 = report.get(at + 1).copied().unwrap_or(0);
     let mut x = 0u16;
-    if matches!(b & 0x0f, 5..=7) { x |= DPAD_LEFT; } // left, with either diagonal (as XInput sets it)
-    if b & 0x40 != 0 { x |= B; }                     // Circle
-    if b & 0x10 != 0 { x |= X; }                     // Square
+    if matches!(b0 & 0x0f, 5..=7) { x |= DPAD_LEFT; } // left, with either diagonal (as XInput sets it)
+    if b0 & 0x40 != 0 { x |= B; }                     // Circle -> Next
+    if b0 & 0x10 != 0 { x |= X; }                     // Square -> Previous
+    if b0 & 0x80 != 0 { x |= Y; }                     // Triangle -> Play/Pause
+    if b1 & 0x02 != 0 { x |= RB; }                    // R1 -> Toggle Shuffle
     Some(x)
 }
 
@@ -195,9 +199,10 @@ mod tests {
     }
 
     fn usb(b8: u8) -> Vec<u8> { let mut r = vec![0u8; 64]; r[0] = 0x01; r[8] = b8; r }
+    fn usb2(b8: u8, b9: u8) -> Vec<u8> { let mut r = usb(b8); r[9] = b9; r }
 
     #[test]
-    fn reads_the_three_buttons_from_a_usb_report() {
+    fn reads_the_five_buttons_from_a_usb_report() {
         assert_eq!(buttons(false, &usb(0x08)), Some(0));                       // hat centred, nothing pressed
         assert_eq!(buttons(false, &usb(0x06)), Some(DPAD_LEFT));               // left
         assert_eq!(buttons(false, &usb(0x05)), Some(DPAD_LEFT));               // down-left
@@ -205,15 +210,17 @@ mod tests {
         assert_eq!(buttons(false, &usb(0x02)), Some(0));                       // right
         assert_eq!(buttons(false, &usb(0x06 | 0x40)), Some(DPAD_LEFT | B));    // left + Circle
         assert_eq!(buttons(false, &usb(0x06 | 0x10)), Some(DPAD_LEFT | X));    // left + Square
-        assert_eq!(buttons(false, &usb(0x08 | 0x20 | 0x80)), Some(0));         // Cross and Triangle are not used
+        assert_eq!(buttons(false, &usb(0x06 | 0x80)), Some(DPAD_LEFT | Y));    // left + Triangle
+        assert_eq!(buttons(false, &usb2(0x06, 0x02)), Some(DPAD_LEFT | RB));   // left + R1
+        assert_eq!(buttons(false, &usb(0x08 | 0x20)), Some(0));                // Cross alone is not used
     }
 
     #[test]
     fn reads_bluetooth_reports_and_ignores_others() {
-        let mut full = vec![0u8; 78]; full[0] = 0x31; full[9] = 0x06 | 0x40;
-        assert_eq!(buttons(true, &full), Some(DPAD_LEFT | B));
-        let mut short = vec![0u8; 10]; short[0] = 0x01; short[5] = 0x06 | 0x10;
-        assert_eq!(buttons(true, &short), Some(DPAD_LEFT | X));
+        let mut full = vec![0u8; 78]; full[0] = 0x31; full[9] = 0x06 | 0x40; full[10] = 0x02;
+        assert_eq!(buttons(true, &full), Some(DPAD_LEFT | B | RB));
+        let mut short = vec![0u8; 10]; short[0] = 0x01; short[5] = 0x06 | 0x10 | 0x80;
+        assert_eq!(buttons(true, &short), Some(DPAD_LEFT | X | Y));
         assert_eq!(buttons(true, &usb(0x06)[..4]), None);                      // too short
         assert_eq!(buttons(false, &full), None);                               // 0x31 is not a USB report
         let mut other = usb(0x06); other[0] = 0x05;

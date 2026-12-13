@@ -53,9 +53,12 @@ const HEADROOM_MAX: f32 = 24.0;          // dB; anything else read there = not a
 
 const SR: f64 = 48000.0;
 const NFR: usize = 1 << 16;              // ring frames (1.37 s), stereo f32
-const PREROLL: u32 = 2880;               // start (again) once 60 ms are queued
-const HIGH: u32 = 14400;                 // more than 300 ms queued: drop back to PREROLL (only after a stall)
-pub const V_LOW: f32 = 0.0001;           // Spotify's session volume while it plays through the game (-80 dB)
+const TARGET_Q: u32 = 8640;              // ~180 ms jitter cushion at 48 kHz (absorbs 20 FPS city spikes)
+const PREROLL: u32 = TARGET_Q;           // start (again) once 180 ms are queued
+const HIGH: u32 = 24000;                 // > 500 ms queued: drop back to TARGET_Q (only after a long stall)
+const MIN_AVAIL: u32 = 264;              // ceil(256 * 1.008) + 4 cubic interpolation guard frames
+const FADE_LEN: usize = 64;              // 1.33 ms cosine fade-in / fade-out (eliminates underrun clicks/pops)
+pub const V_LOW: f32 = 0.0001;           // player's session volume while it plays through the game (-80 dB)
 const HOLD: Duration = Duration::from_millis(700); // after lowering a playing Spotify: Windows ramps it, don't feed meanwhile
 const HOLD_PAUSED: Duration = Duration::from_millis(150); // lowered while paused: nothing to ramp
 const PEAK_MAX: f32 = 2.0;               // a compensated packet louder than this = the volume is not where we think
@@ -95,6 +98,26 @@ static R: AtomicU32 = AtomicU32::new(0);     // frames played (mixer)
 static PRIMED: AtomicBool = AtomicBool::new(false);
 static QUEUED: AtomicU32 = AtomicU32::new(0); // frames queued at the last block
 static QAVG: AtomicU32 = AtomicU32::new(0);   // its average (f32 bits; ~1 s), for the dance delay
+static RESAMPLE_RATE: AtomicU32 = AtomicU32::new(0x3f80_0000); // adaptive drift step (f32 bits)
+
+struct MixerState {
+    frac: f64,          // fractional sample offset in [0.0, 1.0) past integer R
+    q_ema: f64,         // smoothed queue fill (frames) for drift compensation
+    was_ok: bool,       // produced audio on the previous tick
+    fade_in: usize,     // remaining cosine fade-in samples
+    last_out: [f32; 2], // last stereo sample written (for soft underrun/stop decay)
+    dsp: crate::dsp::CarDsp,
+}
+struct MixerCell(UnsafeCell<MixerState>); // the tick builder's only (ordered by CLOCK)
+unsafe impl Sync for MixerCell {}
+static MIXER: MixerCell = MixerCell(UnsafeCell::new(MixerState {
+    frac: 0.0,
+    q_ema: TARGET_Q as f64,
+    was_ok: false,
+    fade_in: 0,
+    last_out: [0.0, 0.0],
+    dsp: crate::dsp::CarDsp::bypassed(),
+}));
 
 struct Blocks(UnsafeCell<[[f32; FRAMES * 3]; 2]>); // per tick parity: L, R, mono
 unsafe impl Sync for Blocks {}
@@ -301,41 +324,121 @@ pub fn push(data: Option<&[f32]>, frames: usize, now: f64) {
     W.store(w, Ordering::Release);
 }
 
-/// Build the 256-frame block for one tick from the ring (or silence).
+#[inline]
+fn ring_lr(idx: u32) -> (f32, f32) {
+    let at = (idx as usize & (NFR - 1)) * 2;
+    (
+        f32::from_bits(RING[at].load(Ordering::Relaxed)),
+        f32::from_bits(RING[at + 1].load(Ordering::Relaxed)),
+    )
+}
+
+/// Build the 256-frame block for one tick from the ring with adaptive cubic-Hermite drift resampling,
+/// car-audio EQ/limiter DSP, and soft zero-crossing fade-in/out on underruns or stops.
 unsafe fn build(blk: &mut [f32; FRAMES * 3]) {
+    let m = &mut *MIXER.0.get();
     let w = W.load(Ordering::Acquire);
     let mut r = R.load(Ordering::Relaxed);
     let mut avail = w.wrapping_sub(r);
     let mut ok = false;
     if !FEED.load(Ordering::Relaxed) || avail > NFR as u32 {
-        r = w; PRIMED.store(false, Ordering::Relaxed);
+        r = w;
+        m.frac = 0.0;
+        PRIMED.store(false, Ordering::Relaxed);
     } else {
-        if avail > HIGH { r = w.wrapping_sub(PREROLL); avail = PREROLL; SKIPS.fetch_add(1, Ordering::Relaxed); }
-        if !PRIMED.load(Ordering::Relaxed) && avail >= PREROLL { PRIMED.store(true, Ordering::Relaxed); }
+        if avail > HIGH {
+            r = w.wrapping_sub(TARGET_Q);
+            m.frac = 0.0;
+            avail = TARGET_Q;
+            m.q_ema = TARGET_Q as f64;
+            m.fade_in = FADE_LEN;
+            SKIPS.fetch_add(1, Ordering::Relaxed);
+        }
+        if !PRIMED.load(Ordering::Relaxed) && avail >= PREROLL {
+            PRIMED.store(true, Ordering::Relaxed);
+            m.frac = 0.0;
+            m.q_ema = avail as f64;
+            m.fade_in = FADE_LEN;
+            m.dsp.reset();
+        }
         if PRIMED.load(Ordering::Relaxed) {
-            if avail >= FRAMES as u32 { ok = true; } else { PRIMED.store(false, Ordering::Relaxed); UNDERRUNS.fetch_add(1, Ordering::Relaxed); }
+            if avail >= MIN_AVAIL {
+                ok = true;
+            } else {
+                PRIMED.store(false, Ordering::Relaxed);
+                UNDERRUNS.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
     let want = crate::loud::target_db();
     if ok {
-        // a local file's loudness gain (loud.rs): ramped, across the block sample by sample
+        // Gentle proportional clock-drift resampling keeps queue centered near ~180 ms without pitch artifacts.
+        m.q_ema += (avail as f64 - m.q_ema) * 0.0025;
+        let step = crate::dsp::drift_step(m.q_ema, TARGET_Q as f64, SR);
+        RESAMPLE_RATE.store((step as f32).to_bits(), Ordering::Relaxed);
+
+        // Loudness gain (loud.rs): ramped smoothly across the block sample by sample.
         let cur = f(&NORM_DB);
-        let step = crate::loud::RAMP_DB_PER_S * FRAMES as f32 / SR as f32;
-        let next = if want > cur { (cur + step).min(want) } else { (cur - step).max(want) };
+        let norm_step = crate::loud::RAMP_DB_PER_S * FRAMES as f32 / SR as f32;
+        let next = if want > cur { (cur + norm_step).min(want) } else { (cur - norm_step).max(want) };
         NORM_DB.store(next.to_bits(), Ordering::Relaxed);
         let g = f(&GAIN);
         let g0 = g * 10f32.powf(cur / 20.0);
         let dg = (g * 10f32.powf(next / 20.0) - g0) / FRAMES as f32;
+
+        let base_r = r;
+        let mut pos = m.frac;
         for k in 0..FRAMES {
             let gk = g0 + dg * k as f32;
-            let at = ((r as usize + k) & (NFR - 1)) * 2;
-            let (l, rr) = (f32::from_bits(RING[at].load(Ordering::Relaxed)) * gk, f32::from_bits(RING[at + 1].load(Ordering::Relaxed)) * gk);
-            blk[k] = l; blk[FRAMES + k] = rr; blk[2 * FRAMES + k] = (l + rr) * 0.5;
+            let whole = pos.floor() as u32;
+            let t = (pos - whole as f64) as f32;
+            let i1 = base_r.wrapping_add(whole);
+            let i0 = if k == 0 && !m.was_ok && whole == 0 { i1 } else { i1.wrapping_sub(1) };
+            let i2 = i1.wrapping_add(1);
+            let i3 = i1.wrapping_add(2);
+            let (l0, r0) = ring_lr(i0);
+            let (l1, r1) = ring_lr(i1);
+            let (l2, r2) = ring_lr(i2);
+            let (l3, r3) = ring_lr(i3);
+            let l_in = crate::dsp::cubic_hermite(l0, l1, l2, l3, t) * gk;
+            let r_in = crate::dsp::cubic_hermite(r0, r1, r2, r3, t) * gk;
+            let (mut l, mut rr) = m.dsp.process(l_in, r_in);
+            if m.fade_in > 0 {
+                let done = FADE_LEN - m.fade_in;
+                let env = 0.5 - 0.5 * (std::f32::consts::PI * done as f32 / FADE_LEN as f32).cos();
+                l *= env;
+                rr *= env;
+                m.fade_in -= 1;
+            }
+            blk[k] = l;
+            blk[FRAMES + k] = rr;
+            blk[2 * FRAMES + k] = (l + rr) * 0.5;
+            m.last_out = [l, rr];
+            pos += step;
         }
-        r = r.wrapping_add(FRAMES as u32);
+        m.dsp.flush_denormals();
+        let adv = pos.floor() as u32;
+        r = base_r.wrapping_add(adv);
+        m.frac = pos - adv as f64;
+        m.was_ok = true;
         BLOCKS.fetch_add(1, Ordering::Relaxed);
     } else {
         blk.fill(0.0);
+        // Soft cosine fade-out from the last sample on underrun/stop so there is never an audible click or pop.
+        if m.was_ok && (m.last_out[0].abs() > 1e-6 || m.last_out[1].abs() > 1e-6) {
+            for k in 0..FADE_LEN {
+                let env = 0.5 + 0.5 * (std::f32::consts::PI * (k + 1) as f32 / FADE_LEN as f32).cos();
+                let l = m.last_out[0] * env;
+                let rr = m.last_out[1] * env;
+                blk[k] = l;
+                blk[FRAMES + k] = rr;
+                blk[2 * FRAMES + k] = (l + rr) * 0.5;
+            }
+        }
+        m.last_out = [0.0, 0.0];
+        m.was_ok = false;
+        m.dsp.reset();
+        RESAMPLE_RATE.store(1.0f32.to_bits(), Ordering::Relaxed);
         NORM_DB.store(want.to_bits(), Ordering::Relaxed); // nothing playing: no ramp to hear
     }
     R.store(r, Ordering::Relaxed);
@@ -458,6 +561,15 @@ pub unsafe fn install(image: usize, clone: usize) -> Result<(), String> {
         log(&format!("inject: clone asset effect {:#x} -> none", rd(asset + AS_EFFECT)));
         core::ptr::write_unaligned((asset + AS_EFFECT) as *mut u32, 0xffff_ffff);
     }
+    // Initialize car-audio DSP from vi_radio.toml [audio] BEFORE installing the vtable hook (zero audio-thread locks).
+    let toml = std::fs::read_to_string(crate::our_dir().join("vi_radio.toml")).unwrap_or_default();
+    let audio_cfg = crate::dsp::AudioConfig::parse(&toml);
+    (*MIXER.0.get()).dsp = crate::dsp::CarDsp::from_config(audio_cfg, SR);
+    log(&format!(
+        "inject: car DSP bass {:+.1} dB @ {:.0} Hz, treble {:+.1} dB @ {:.0} Hz, width {:.2}, limiter {}; jitter cushion {:.0} ms",
+        audio_cfg.bass_boost_db, crate::dsp::BASS_FREQ_HZ, audio_cfg.treble_boost_db, crate::dsp::TREBLE_FREQ_HZ,
+        audio_cfg.stereo_width, if audio_cfg.limiter { "on" } else { "off" }, TARGET_Q as f64 * 1000.0 / SR
+    ));
     IMAGE.store(image, Ordering::SeqCst);
     SLOT.store(slot, Ordering::SeqCst);
     CLONE.store(clone, Ordering::SeqCst);
@@ -496,10 +608,10 @@ pub unsafe extern "system" fn vi_inject_gain(p: *const u64) -> u32 {
 }
 
 pub fn stats() -> String {
-    format!("calls {} hits {} blocks {} underruns {} skips {} lost {} gated {} queued {:.0} ms local-file gain {:+.1} dB overlap {} ticks ({} out of order) muted {}",
+    format!("calls {} hits {} blocks {} underruns {} skips {} lost {} gated {} queued {:.0} ms rate {:.4}x local-file gain {:+.1} dB overlap {} ticks ({} out of order) muted {}",
         CALLS.load(Ordering::Relaxed), HITS.load(Ordering::Relaxed), BLOCKS.load(Ordering::Relaxed), UNDERRUNS.load(Ordering::Relaxed),
         SKIPS.load(Ordering::Relaxed), SPINS_LOST.load(Ordering::Relaxed), GATED.load(Ordering::Relaxed),
-        QUEUED.load(Ordering::Relaxed) as f64 * 1000.0 / SR, f(&NORM_DB), OVERLAP_TICKS.load(Ordering::Relaxed),
+        QUEUED.load(Ordering::Relaxed) as f64 * 1000.0 / SR, f(&RESAMPLE_RATE), f(&NORM_DB), OVERLAP_TICKS.load(Ordering::Relaxed),
         OUT_OF_ORDER.load(Ordering::Relaxed), MUTED.load(Ordering::Relaxed))
 }
 
@@ -809,6 +921,54 @@ mod tests {
             super::parse_saved_with_player("0.42 pid=99"),
             (0.42, false, crate::player::Player::Spotify)
         );
+    }
+
+    #[test]
+    fn soft_fade_on_prime_and_underrun() {
+        use super::*;
+        unsafe {
+            FEED.store(true, Ordering::SeqCst);
+            COMP.store(1.0f32.to_bits(), Ordering::SeqCst);
+            HOLD_UNTIL.store(0, Ordering::SeqCst);
+            GAIN.store(1.0f32.to_bits(), Ordering::SeqCst);
+            NORM_DB.store(0, Ordering::SeqCst);
+            PRIMED.store(false, Ordering::SeqCst);
+            W.store(0, Ordering::SeqCst);
+            R.store(0, Ordering::SeqCst);
+            (*MIXER.0.get()).dsp = crate::dsp::CarDsp::bypassed();
+            (*MIXER.0.get()).was_ok = false;
+
+            // Fill exactly PREROLL (180 ms) with DC 0.5 so any pop/step discontinuity is immediately visible.
+            let chunk = vec![0.5f32; 512 * 2];
+            let mut pushed = 0u32;
+            while pushed < PREROLL {
+                push(Some(&chunk), 512, 100.0);
+                pushed += 512;
+            }
+            let mut blk = [0.0f32; FRAMES * 3];
+            build(&mut blk);
+            // Starts smoothly from 0.0 (cosine fade-in over FADE_LEN = 64 samples) and reaches 0.5 afterward.
+            assert!(blk[0].abs() < 1e-5, "fade-in must start at zero, got {}", blk[0]);
+            assert!(blk[FADE_LEN / 2] > 0.2 && blk[FADE_LEN / 2] < 0.35);
+            assert!((blk[FADE_LEN + 4] - 0.5).abs() < 0.02, "steady sample should be ~0.5, got {}", blk[FADE_LEN + 4]);
+
+            // Drain until underrun occurs; the underrun block must smoothly fade down from ~0.5 to 0.0.
+            let mut underrun_blk = None;
+            for _ in 0..80 {
+                let before = UNDERRUNS.load(Ordering::Relaxed);
+                build(&mut blk);
+                if UNDERRUNS.load(Ordering::Relaxed) > before {
+                    underrun_blk = Some(blk);
+                    break;
+                }
+            }
+            let ub = underrun_blk.expect("expected underrun after draining ring");
+            assert!(ub[0] > 0.45, "fade-out should start near last output (~0.5), got {}", ub[0]);
+            assert!(ub[FADE_LEN / 2] > 0.15 && ub[FADE_LEN / 2] < 0.35);
+            assert!(ub[FADE_LEN - 1].abs() < 1e-4, "fade-out must end at zero, got {}", ub[FADE_LEN - 1]);
+            assert_eq!(ub[FADE_LEN], 0.0);
+            FEED.store(false, Ordering::SeqCst);
+        }
     }
 }
 
