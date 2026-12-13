@@ -144,8 +144,8 @@ unsafe fn vault_text_obj(obj: usize) -> Option<usize> {
     if obj <= 0x10000 { return None; }
     let sp = usize::from_le_bytes(copy::<8>(obj + 8)?);
     if sp <= 0x10000 { return None; }
-    let s = copy::<10>(sp)?;
-    (s == *b"The Vault\0" || s.starts_with(b"Spotify")).then_some(obj)
+    let s = copy::<12>(sp)?;
+    (s.starts_with(b"The Vault\0") || s.starts_with(b"Spotify") || s.starts_with(b"Apple Music")).then_some(obj)
 }
 
 /// The Vault's text entry is somewhere in memory (a scan: see find_text_scan). For hosts that do not keep it at
@@ -206,6 +206,20 @@ pub unsafe fn write_name(buf: usize, text: &str) {
     std::ptr::copy_nonoverlapping(b.as_ptr(), buf as *mut u8, n); std::ptr::write_bytes((buf + n) as *mut u8, 0, NAME_MAX - n);
 }
 
+/// Update the station display name in place after `set_name` has run (e.g. when `player = "auto"` switches between
+/// Apple Music and Spotify).
+pub unsafe fn update_name(r: usize, text: &str) -> bool {
+    let clone = CLONE.load(Ordering::SeqCst);
+    let obj = TEXT_OBJ.load(Ordering::SeqCst);
+    if clone == 0 || obj == 0 { return false; }
+    let buf = clone + NAME_OFF;
+    write_name(buf, text);
+    if rq(obj + 8) != buf { wq(obj + 8, buf); }
+    if r != 0 { set_changed(r); }
+    log(&format!("setup: station display name -> \"{text}\""));
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -230,6 +244,8 @@ mod tests {
             assert_eq!(find_text_scan(0x00a1_b2c3), Some(obj));
             assert_eq!(find_text_scan(0x00d4_e5f6), Some(obj));
             assert_eq!(find_text_scan(0x00ee_ee01), None);
+            std::ptr::copy_nonoverlapping(b"Apple Music\0".as_ptr(), text as *mut u8, 12);
+            assert_eq!(find_text_scan(0x00a1_b2c3), Some(obj));
             windows_sys::Win32::System::Memory::VirtualFree(region as *mut _, 0, windows_sys::Win32::System::Memory::MEM_RELEASE);
         }
     }
