@@ -85,29 +85,6 @@ pub fn jmp_rel32(site: usize, target: usize, len: usize) -> Vec<u8> {
     let mut b = vec![0xe9u8]; b.extend_from_slice(&rel.to_le_bytes()); while b.len() < len { b.push(0x90); } b
 }
 
-/// An entry stub for a function whose first `displaced` bytes are whole instructions that touch no register our
-/// probe needs: saves the volatile registers, calls `probe(rcx = arg2 (rdx), rdx = return address, r8 = rcx, r9 = entry rsp)`,
-/// restores them, executes the displaced bytes, and jumps to `orig + displaced.len()`. Returns the stub's length.
-#[cfg(feature = "dev")]
-pub fn write_entry_stub(at: usize, probe: usize, displaced: &[u8], orig: usize) -> usize {
-    let mut c: Vec<u8> = vec![];
-    c.extend_from_slice(&[0x50, 0x51, 0x52, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53]); // push rax rcx rdx r8 r9 r10 r11
-    c.extend_from_slice(&[0x4c, 0x8d, 0x4c, 0x24, 0x38]);       // lea r9, [rsp+0x38] (the hooked function's entry rsp)
-    c.extend_from_slice(&[0x49, 0x89, 0xc8]);                   // mov r8, rcx
-    c.extend_from_slice(&[0x48, 0x89, 0xd1]);                   // mov rcx, rdx
-    c.extend_from_slice(&[0x48, 0x8b, 0x54, 0x24, 0x38]);       // mov rdx, [rsp+0x38] (return address above the 7 pushes)
-    c.extend_from_slice(&[0x48, 0x83, 0xec, 0x20]);             // sub rsp, 0x20
-    c.extend_from_slice(&[0x48, 0xb8]); c.extend_from_slice(&(probe as u64).to_le_bytes()); // mov rax, probe
-    c.extend_from_slice(&[0xff, 0xd0]);                         // call rax
-    c.extend_from_slice(&[0x48, 0x83, 0xc4, 0x20]);             // add rsp, 0x20
-    c.extend_from_slice(&[0x41, 0x5b, 0x41, 0x5a, 0x41, 0x59, 0x41, 0x58, 0x5a, 0x59, 0x58]); // pop r11 r10 r9 r8 rdx rcx rax
-    c.extend_from_slice(displaced);
-    c.extend_from_slice(&[0xff, 0x25, 0x00, 0x00, 0x00, 0x00]); // jmp [rip+0]
-    c.extend_from_slice(&((orig + displaced.len()) as u64).to_le_bytes());
-    unsafe { std::ptr::copy_nonoverlapping(c.as_ptr(), at as *mut u8, c.len()); }
-    c.len()
-}
-
 /// A jump at a function entry, as hook libraries write them.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Kind {

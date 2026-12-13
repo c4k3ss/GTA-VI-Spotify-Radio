@@ -359,8 +359,10 @@ fn start_up() -> u32 { unsafe {
     // row, and may stream it again later) until an unload asks us to stop (vi_link_stop -> QUIT)
     while !QUIT.load(Ordering::SeqCst) {
         icon::keep(base); // 10 times a second: a new cover goes up within 0.1 s of being read
+        #[cfg(feature = "dev")] textlog::drain(false);
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
+    #[cfg(feature = "dev")] textlog::drain(true);
     RUNNING.store(false, Ordering::SeqCst);
     0
 } }

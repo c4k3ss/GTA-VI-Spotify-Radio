@@ -89,7 +89,9 @@ unsafe extern "system" fn resolve_hook(ctx: usize, key: u32, flag: usize, out: u
     if key.wrapping_sub(TITLE_KEY.load(Ordering::Relaxed) as u32) < NKEYS { return TITLE_OBJ.load(Ordering::Relaxed); }
     if key.wrapping_sub(ARTIST_KEY.load(Ordering::Relaxed) as u32) < NKEYS { return ARTIST_OBJ.load(Ordering::Relaxed); }
     let f: unsafe extern "system" fn(usize, u32, usize, usize) -> usize = std::mem::transmute(ORIG_RESOLVE.load(Ordering::Relaxed));
-    f(ctx, key, flag, out)
+    let r = f(ctx, key, flag, out);
+    #[cfg(feature = "dev")] crate::textlog::record(key, r); // research builds: which keys, which text, who asked
+    r
 }
 
 /// Write `text` into a song buffer (UTF-8, cut to fit, NUL-terminated).
