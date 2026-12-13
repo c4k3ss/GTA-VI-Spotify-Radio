@@ -59,7 +59,7 @@ And with `album_art = true`, showing the cover of the song:
   newer (tested with v1.3.0). Other runtimes for that build should work through an .asi loader (see Install);
   [Tested Layers](#tested-layers) lists the ones tried so far.
   The DLL finds the game by its code; on any other game build it logs it and changes nothing.
-* The **Spotify desktop app** (Free or Premium), not the web player
+* The **Spotify desktop app** (Free or Premium, not the web player) or the **Windows Apple Music desktop app** (`AppleMusic.exe`)
 * **Windows 11**. Windows 10 is untested: capturing one app's audio needs a recent Windows.
 
 ## Install
@@ -91,10 +91,30 @@ measured while it plays instead: then it settles within a few seconds the first 
 Streamed songs are never changed. In `vi_radio.toml`: `normalize_local_files = false` turns this off, and
 `local_files_lufs = -11` (Spotify's *Loud*) or `-19` (*Quiet*) matches another Spotify volume level.
 
-**Skipping songs:** on a controller, hold d-pad left (the radio wheel) and press **B** for the next song or **X** to
-go back, while the radio plays the Spotify station (**Circle** and **Square** on a DualSense). Or skip in Spotify or
-with your keyboard's media keys (Next / Previous Track). The wheel follows. `controller_skip = false` in
-`vi_radio.toml` turns the controller buttons off.
+**Player selection:** by default (`player = "auto"` in `vi_radio.toml`), Spotify stays the default experience when
+Spotify is running, and the mod automatically switches to **Apple Music** (station name `"Apple Music"`, UWP Core Audio
+session capture/attenuation, SMTC metadata/cover art, and live -14 LUFS loudness matching) when `AppleMusic.exe` is
+running. To pin one app explicitly, set `player = "spotify"` or `player = "apple_music"`.
+
+**Playback controls (`[controls]`):** while the game window is focused and our station is playing:
+* **Controller:** hold d-pad left (the radio wheel) and press **B** (next), **X** (previous), **Y** (play/pause), or
+  **RB** (toggle shuffle) — **Circle**, **Square**, **Triangle**, and **R1** on a DualSense. `controller_skip = false`
+  turns controller shortcuts off.
+* **Keyboard:** customizable in `vi_radio.toml` under `[controls]` (defaults: `key_next = "MediaNextTrack, ]"`,
+  `key_prev = "MediaPrevTrack, ["`, `key_play_pause = "MediaPlayPause, \\"`, `key_shuffle = "Ctrl+S, F7"`). Set
+  `keyboard_controls = false` to disable all keyboard hotkeys, or `"off"` on an individual key.
+
+**Car audio EQ & smoothing (`[audio]`):** captured audio passes through a 180 ms drift-compensated ring buffer with
+discontinuity de-clicking and an optional car-speaker EQ chain in `vi_radio.toml` (set `bass_boost_db = 0`,
+`treble_boost_db = 0`, `stereo_width = 1.0` for flat output):
+
+```toml
+[audio]
+bass_boost_db = 2.5     # 95 Hz low-shelf (-12.0 .. +12.0 dB, -3 dB pre-EQ headroom)
+treble_boost_db = 1.0   # 8 kHz high-shelf (-12.0 .. +12.0 dB)
+stereo_width = 1.05     # Mid/Side stereo width (0.0 = mono, 1.0 = neutral, up to 2.0)
+limiter = true          # soft-knee stereo-linked limiter so boosted bass never clips
+```
 
 **Spotify already playing when the game starts:** it is paused once the game world has loaded, so your music only
 plays through the station. To keep it playing on your PC instead, put `pause_on_start = false` in `vi_radio.toml`;
