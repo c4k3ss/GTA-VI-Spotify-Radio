@@ -58,6 +58,7 @@ const PREROLL: u32 = TARGET_Q;           // start (again) once 180 ms are queued
 const HIGH: u32 = 24000;                 // > 500 ms queued: drop back to TARGET_Q (only after a long stall)
 const MIN_AVAIL: u32 = 264;              // ceil(256 * 1.008) + 4 cubic interpolation guard frames
 const FADE_LEN: usize = 64;              // 1.33 ms cosine fade-in / fade-out (eliminates underrun clicks/pops)
+const DECLICK_LEN: usize = 96;           // 2.0 ms cosine de-click on WASAPI discontinuities / silent transitions
 pub const V_LOW: f32 = 0.0001;           // player's session volume while it plays through the game (-80 dB)
 const HOLD: Duration = Duration::from_millis(700); // after lowering a playing Spotify: Windows ramps it, don't feed meanwhile
 const HOLD_PAUSED: Duration = Duration::from_millis(150); // lowered while paused: nothing to ramp
@@ -105,6 +106,7 @@ struct MixerState {
     q_ema: f64,         // smoothed queue fill (frames) for drift compensation
     was_ok: bool,       // produced audio on the previous tick
     fade_in: usize,     // remaining cosine fade-in samples
+    fade_from: [f32; 2], // starting level for skip/prime crossfade
     last_out: [f32; 2], // last stereo sample written (for soft underrun/stop decay)
     dsp: crate::dsp::CarDsp,
 }
@@ -115,9 +117,79 @@ static MIXER: MixerCell = MixerCell(UnsafeCell::new(MixerState {
     q_ema: TARGET_Q as f64,
     was_ok: false,
     fade_in: 0,
+    fade_from: [0.0, 0.0],
     last_out: [0.0, 0.0],
     dsp: crate::dsp::CarDsp::bypassed(),
 }));
+
+struct DeclickState {
+    last_pushed: [f32; 2],
+    was_silent: bool,
+}
+
+impl DeclickState {
+    const fn new() -> Self {
+        Self { last_pushed: [0.0, 0.0], was_silent: true }
+    }
+
+    fn reset(&mut self) {
+        self.last_pushed = [0.0, 0.0];
+        self.was_silent = true;
+    }
+
+    fn write_packet(
+        &mut self,
+        data: Option<&[f32]>,
+        frames: usize,
+        comp: f32,
+        discontinuity: bool,
+        mut emit: impl FnMut(f32, f32),
+    ) {
+        let declick = DECLICK_LEN.min(frames);
+        match data {
+            None => {
+                if !self.was_silent
+                    && (self.last_pushed[0].abs() > 1e-6 || self.last_pushed[1].abs() > 1e-6)
+                    && declick > 0
+                {
+                    for i in 0..declick {
+                        let env = 0.5 + 0.5 * (std::f32::consts::PI * (i + 1) as f32 / declick as f32).cos();
+                        emit(self.last_pushed[0] * env, self.last_pushed[1] * env);
+                    }
+                    for _ in declick..frames {
+                        emit(0.0, 0.0);
+                    }
+                } else {
+                    for _ in 0..frames {
+                        emit(0.0, 0.0);
+                    }
+                }
+                self.last_pushed = [0.0, 0.0];
+                self.was_silent = true;
+            }
+            Some(d) => {
+                let fade = (discontinuity || self.was_silent) && declick > 0;
+                let prev = self.last_pushed;
+                let mut last = prev;
+                for i in 0..frames {
+                    let mut l = d[2 * i] * comp;
+                    let mut r = d[2 * i + 1] * comp;
+                    if fade && i < declick {
+                        let env = 0.5 - 0.5 * (std::f32::consts::PI * i as f32 / declick as f32).cos();
+                        l = prev[0] * (1.0 - env) + l * env;
+                        r = prev[1] * (1.0 - env) + r * env;
+                    }
+                    emit(l, r);
+                    last = [l, r];
+                }
+                self.last_pushed = last;
+                self.was_silent = false;
+            }
+        }
+    }
+}
+
+static PUSH_STATE: std::sync::Mutex<DeclickState> = std::sync::Mutex::new(DeclickState::new());
 
 struct Blocks(UnsafeCell<[[f32; FRAMES * 3]; 2]>); // per tick parity: L, R, mono
 unsafe impl Sync for Blocks {}
@@ -133,6 +205,7 @@ pub static UNDERRUNS: AtomicU64 = AtomicU64::new(0);
 pub static SKIPS: AtomicU64 = AtomicU64::new(0);
 pub static SPINS_LOST: AtomicU64 = AtomicU64::new(0);
 pub static GATED: AtomicU64 = AtomicU64::new(0);
+pub static DISCONTINUITIES: AtomicU64 = AtomicU64::new(0);
 
 /// Diagnostics for "louder for half a second, mid-song" (2026-12-12): more than one wave player of our station in one
 /// mixer tick. Each gets the same block, so the copies add up (in step: +6 dB for two at one level); vi_radio.log had
@@ -299,9 +372,12 @@ pub fn delay_s() -> f64 {
 }
 
 /// Capture thread: one packet, interleaved stereo f32 as captured (None = silent packet of `frames`).
-pub fn push(data: Option<&[f32]>, frames: usize, now: f64) {
-    if !FEED.load(Ordering::Relaxed) || frames == 0 { return; }
-    if now < f64::from_bits(HOLD_UNTIL.load(Ordering::Relaxed)) { return; }
+pub fn push(data: Option<&[f32]>, frames: usize, now: f64, discontinuity: bool) {
+    if frames == 0 { return; }
+    if !FEED.load(Ordering::Relaxed) || now < f64::from_bits(HOLD_UNTIL.load(Ordering::Relaxed)) {
+        if let Ok(mut st) = PUSH_STATE.lock() { st.reset(); }
+        return;
+    }
     let comp = f(&COMP);
     if let Some(d) = data {
         let peak = d.iter().fold(0f32, |m, x| m.max(x.abs())) * comp;
@@ -309,17 +385,22 @@ pub fn push(data: Option<&[f32]>, frames: usize, now: f64) {
             // the volume is ramping (or someone raised Spotify): this would be painfully loud; hold a bit
             GATED.fetch_add(1, Ordering::Relaxed);
             HOLD_UNTIL.store((now + 0.3).to_bits(), Ordering::Relaxed);
+            if let Ok(mut st) = PUSH_STATE.lock() { st.reset(); }
             return;
         }
     }
+    if discontinuity {
+        DISCONTINUITIES.fetch_add(1, Ordering::Relaxed);
+    }
     crate::loud::measure(data, frames, comp);
     let mut w = W.load(Ordering::Relaxed);
-    for i in 0..frames {
-        let at = (w as usize & (NFR - 1)) * 2;
-        let (l, r) = match data { Some(d) => (d[2 * i] * comp, d[2 * i + 1] * comp), None => (0.0, 0.0) };
-        RING[at].store(l.to_bits(), Ordering::Relaxed);
-        RING[at + 1].store(r.to_bits(), Ordering::Relaxed);
-        w = w.wrapping_add(1);
+    if let Ok(mut st) = PUSH_STATE.lock() {
+        st.write_packet(data, frames, comp, discontinuity, |l, r| {
+            let at = (w as usize & (NFR - 1)) * 2;
+            RING[at].store(l.to_bits(), Ordering::Relaxed);
+            RING[at + 1].store(r.to_bits(), Ordering::Relaxed);
+            w = w.wrapping_add(1);
+        });
     }
     W.store(w, Ordering::Release);
 }
@@ -351,6 +432,7 @@ unsafe fn build(blk: &mut [f32; FRAMES * 3]) {
             m.frac = 0.0;
             avail = TARGET_Q;
             m.q_ema = TARGET_Q as f64;
+            m.fade_from = m.last_out;
             m.fade_in = FADE_LEN;
             SKIPS.fetch_add(1, Ordering::Relaxed);
         }
@@ -358,6 +440,7 @@ unsafe fn build(blk: &mut [f32; FRAMES * 3]) {
             PRIMED.store(true, Ordering::Relaxed);
             m.frac = 0.0;
             m.q_ema = avail as f64;
+            m.fade_from = [0.0, 0.0];
             m.fade_in = FADE_LEN;
             m.dsp.reset();
         }
@@ -373,8 +456,8 @@ unsafe fn build(blk: &mut [f32; FRAMES * 3]) {
     let want = crate::loud::target_db();
     if ok {
         // Gentle proportional clock-drift resampling keeps queue centered near ~180 ms without pitch artifacts.
-        m.q_ema += (avail as f64 - m.q_ema) * 0.0025;
-        let step = crate::dsp::drift_step(m.q_ema, TARGET_Q as f64, SR);
+        m.q_ema += (avail as f64 - m.q_ema) * 0.0008;
+        let step = crate::dsp::drift_step_for(SR, SR, m.q_ema, TARGET_Q as f64);
         RESAMPLE_RATE.store((step as f32).to_bits(), Ordering::Relaxed);
 
         // Loudness gain (loud.rs): ramped smoothly across the block sample by sample.
@@ -406,8 +489,8 @@ unsafe fn build(blk: &mut [f32; FRAMES * 3]) {
             if m.fade_in > 0 {
                 let done = FADE_LEN - m.fade_in;
                 let env = 0.5 - 0.5 * (std::f32::consts::PI * done as f32 / FADE_LEN as f32).cos();
-                l *= env;
-                rr *= env;
+                l = m.fade_from[0] * (1.0 - env) + l * env;
+                rr = m.fade_from[1] * (1.0 - env) + rr * env;
                 m.fade_in -= 1;
             }
             blk[k] = l;
@@ -566,9 +649,9 @@ pub unsafe fn install(image: usize, clone: usize) -> Result<(), String> {
     let audio_cfg = crate::dsp::AudioConfig::parse(&toml);
     (*MIXER.0.get()).dsp = crate::dsp::CarDsp::from_config(audio_cfg, SR);
     log(&format!(
-        "inject: car DSP bass {:+.1} dB @ {:.0} Hz, treble {:+.1} dB @ {:.0} Hz, width {:.2}, limiter {}; jitter cushion {:.0} ms",
+        "inject: car DSP bass {:+.1} dB @ {:.0} Hz, treble {:+.1} dB @ {:.0} Hz, headroom {:.1} dB, width {:.2}, limiter {}; jitter cushion {:.0} ms",
         audio_cfg.bass_boost_db, crate::dsp::BASS_FREQ_HZ, audio_cfg.treble_boost_db, crate::dsp::TREBLE_FREQ_HZ,
-        audio_cfg.stereo_width, if audio_cfg.limiter { "on" } else { "off" }, TARGET_Q as f64 * 1000.0 / SR
+        crate::dsp::PRE_EQ_HEADROOM_DB, audio_cfg.stereo_width, if audio_cfg.limiter { "on" } else { "off" }, TARGET_Q as f64 * 1000.0 / SR
     ));
     IMAGE.store(image, Ordering::SeqCst);
     SLOT.store(slot, Ordering::SeqCst);
@@ -608,9 +691,10 @@ pub unsafe extern "system" fn vi_inject_gain(p: *const u64) -> u32 {
 }
 
 pub fn stats() -> String {
-    format!("calls {} hits {} blocks {} underruns {} skips {} lost {} gated {} queued {:.0} ms rate {:.4}x local-file gain {:+.1} dB overlap {} ticks ({} out of order) muted {}",
+    format!("calls {} hits {} blocks {} underruns {} skips {} lost {} gated {} discont {} queued {:.0} ms rate {:.4}x local-file gain {:+.1} dB overlap {} ticks ({} out of order) muted {}",
         CALLS.load(Ordering::Relaxed), HITS.load(Ordering::Relaxed), BLOCKS.load(Ordering::Relaxed), UNDERRUNS.load(Ordering::Relaxed),
         SKIPS.load(Ordering::Relaxed), SPINS_LOST.load(Ordering::Relaxed), GATED.load(Ordering::Relaxed),
+        DISCONTINUITIES.load(Ordering::Relaxed),
         QUEUED.load(Ordering::Relaxed) as f64 * 1000.0 / SR, f(&RESAMPLE_RATE), f(&NORM_DB), OVERLAP_TICKS.load(Ordering::Relaxed),
         OUT_OF_ORDER.load(Ordering::Relaxed), MUTED.load(Ordering::Relaxed))
 }
@@ -937,12 +1021,18 @@ mod tests {
             R.store(0, Ordering::SeqCst);
             (*MIXER.0.get()).dsp = crate::dsp::CarDsp::bypassed();
             (*MIXER.0.get()).was_ok = false;
+            (*MIXER.0.get()).fade_from = [0.0, 0.0];
+            {
+                let mut st = PUSH_STATE.lock().unwrap();
+                st.was_silent = false;
+                st.last_pushed = [0.5, 0.5];
+            }
 
             // Fill exactly PREROLL (180 ms) with DC 0.5 so any pop/step discontinuity is immediately visible.
             let chunk = vec![0.5f32; 512 * 2];
             let mut pushed = 0u32;
             while pushed < PREROLL {
-                push(Some(&chunk), 512, 100.0);
+                push(Some(&chunk), 512, 100.0, false);
                 pushed += 512;
             }
             let mut blk = [0.0f32; FRAMES * 3];
@@ -969,6 +1059,40 @@ mod tests {
             assert_eq!(ub[FADE_LEN], 0.0);
             FEED.store(false, Ordering::SeqCst);
         }
+    }
+
+    #[test]
+    fn declick_smooths_discontinuity_and_silent_packets() {
+        let mut st = super::DeclickState::new();
+        st.was_silent = false;
+        st.last_pushed = [0.6, -0.6];
+
+        // Discontinuous jump from +0.6 to -0.6 must crossfade smoothly over DECLICK_LEN samples.
+        let neg = vec![-0.6f32; 256 * 2];
+        let mut out = Vec::with_capacity(256);
+        st.write_packet(Some(&neg), 256, 1.0, true, |l, _| out.push(l));
+        assert!((out[0] - 0.6).abs() < 1e-6, "discontinuity fade must start from previous sample, got {}", out[0]);
+        let max_step = out.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+        assert!(max_step < 0.04, "discontinuity step too sharp: {max_step}");
+        assert!((out[255] + 0.6).abs() < 1e-6);
+
+        // Silent packet after non-zero audio must cosine-fade smoothly down to 0.0.
+        out.clear();
+        st.write_packet(None, 256, 1.0, false, |l, _| out.push(l));
+        assert!(out[0] < -0.55, "silent fade-out should start near -0.6, got {}", out[0]);
+        let max_step_sil = out.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+        assert!(max_step_sil < 0.04, "silent transition step too sharp: {max_step_sil}");
+        assert!(out[super::DECLICK_LEN - 1].abs() < 1e-5);
+        assert_eq!(out[super::DECLICK_LEN], 0.0);
+
+        // Resuming audio (+0.5) after silence must cosine-fade smoothly up from 0.0.
+        out.clear();
+        let pos = vec![0.5f32; 256 * 2];
+        st.write_packet(Some(&pos), 256, 1.0, false, |l, _| out.push(l));
+        assert_eq!(out[0], 0.0);
+        let max_step_res = out.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+        assert!(max_step_res < 0.04, "resume from silence step too sharp: {max_step_res}");
+        assert!((out[255] - 0.5).abs() < 1e-6);
     }
 }
 

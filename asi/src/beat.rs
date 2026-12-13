@@ -316,6 +316,10 @@ unsafe fn capture_with(player: Player, mode: PlayerMode, pid: u32, proc_h: usize
     client.SetEventHandle(HANDLE(ev as *mut _)).map_err(|e| format!("SetEventHandle: {e}"))?;
     let cap: IAudioCaptureClient = client.GetService().map_err(|e| format!("GetService: {e}"))?;
     client.Start().map_err(|e| format!("Start: {e}"))?;
+    log(&format!(
+        "beat: WASAPI loopback started ({SR} Hz, 2ch f32, autoconvert) for {} pid {pid}",
+        player.display_name()
+    ));
     let _ready = CaptureReady::for_player(&CAPTURE_READY, &CAPTURE_PLAYER, player); // cleared on errors, normal exit and panic
     let mut res = Ok(());
     let mut mono: Vec<f32> = Vec::with_capacity(4096);
@@ -359,21 +363,22 @@ unsafe fn capture_with(player: Player, mode: PlayerMode, pid: u32, proc_h: usize
             let comp = crate::inject::capture_gain(); // 1, or 1/V_LOW while the player is lowered
             let now = now_s();
             let around_line; // logged after the buffer is released (the log writes a file)
+            let discont = flags & (AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32) != 0;
             if flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data.is_null() {
                 mono.resize(frames as usize, 0.0);
                 around_line = around.push(None, frames as usize, comp, crate::inject::volume_gen());
-                crate::inject::push(None, frames as usize, now);
+                crate::inject::push(None, frames as usize, now, discont);
             } else {
                 let s = std::slice::from_raw_parts(data as *const f32, frames as usize * 2);
                 clean_samples(s, &mut stereo);
                 if stereo.iter().any(|&x| x.abs() > 1e-7) { last_signal = Some(Instant::now()); }
                 mono.extend(stereo.chunks_exact(2).map(|c| (c[0] * 0.5 + c[1] * 0.5) * comp));
                 around_line = around.push(Some(&stereo), frames as usize, comp, crate::inject::volume_gen());
-                crate::inject::push(Some(&stereo), frames as usize, now);
+                crate::inject::push(Some(&stereo), frames as usize, now, discont);
             }
             let _ = cap.ReleaseBuffer(frames);
             if let Some(l) = around_line { log(&l); }
-            dsp.push(&mono, qpc as f64 * 1e-7, flags & (AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32) != 0);
+            dsp.push(&mono, qpc as f64 * 1e-7, discont);
         }
         if res.is_err() { break; }
     }
