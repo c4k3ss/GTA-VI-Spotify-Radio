@@ -163,7 +163,7 @@ fn run() {
     let mut announced: Option<Option<(Player, u32)>> = None;
     let mut restarts = 0u32;
     while !STOP.load(Ordering::SeqCst) {
-        let Some((player, pid)) = crate::player::resolve_root(mode) else {
+        let Some(target) = (unsafe { crate::player::resolve_audio_target(mode, None, false) }) else {
             if announced != Some(None) {
                 let waiting = match mode {
                     PlayerMode::AppleMusic => "Apple Music",
@@ -176,8 +176,20 @@ fn run() {
             if !nap(2000) { break; }
             continue;
         };
+        let (player, pid) = (target.player, target.pid);
         if announced != Some(Some((player, pid))) {
-            log(&format!("beat: capturing {}'s audio (process tree of pid {pid})", player.display_name()));
+            let src = if target.from_session {
+                if target.active { "active audio session" } else { "audio session" }
+            } else {
+                "process tree"
+            };
+            let exe = if target.exe.is_empty() { player.exe_name() } else { target.exe.as_str() };
+            let sid = target.session_id.rsplit('|').next().unwrap_or("");
+            if sid.is_empty() {
+                log(&format!("beat: capturing {}'s audio (pid {pid}, {exe}, {src})", player.display_name()));
+            } else {
+                log(&format!("beat: capturing {}'s audio (pid {pid}, {exe}, {src}, sid={sid})", player.display_name()));
+            }
             announced = Some(Some((player, pid)));
         }
         // a panic in here (logged by the hook) drops the capture's COM objects on the way out; the tracker it left
@@ -244,10 +256,12 @@ impl IAgileObject_Impl for Done_Impl {}
 #[repr(C)]
 struct BlobVariant { vt: u16, r1: u16, r2: u16, r3: u16, cb: u32, _pad: u32, p: *const u8 }
 
-/// Capture until the target player exits, `auto` switches to a higher-priority player, an error happens or stop() is called.
+/// Capture until the target player exits, its UWP audio session moves to another PID, `auto` switches to a
+/// higher-priority player, an error happens or stop() is called.
 unsafe fn capture(player: Player, mode: PlayerMode, pid: u32, dsp: &mut Dsp) -> Result<(), String> {
+    // Protected media processes (e.g. mfpmp.exe) may deny PROCESS_SYNCHRONIZE while still allowing process loopback;
+    // keep going with proc_h = 0 and rely on audio-session polling to notice exit/retargeting.
     let proc_h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
-    if proc_h.is_null() { return Err(format!("OpenProcess({pid}) failed")); }
     let ev = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
     let _close = Handles([ev, proc_h]); // also when a panic leaves capture_with (run restarts the capture)
     capture_with(player, mode, pid, proc_h as usize, ev as usize, dsp)
@@ -300,13 +314,31 @@ unsafe fn capture_with(player: Player, mode: PlayerMode, pid: u32, proc_h: usize
     let mut stereo: Vec<f32> = Vec::with_capacity(8192);
     let mut around = Around::new(crate::inject::capture_gain(), crate::inject::volume_gen());
     let mut last_switch_check = Instant::now();
+    let mut last_signal: Option<Instant> = None;
     while !STOP.load(Ordering::SeqCst) {
-        if WaitForSingleObject(proc_h as _, 0) == WAIT_OBJECT_0 { log(&format!("beat: {} exited", player.display_name())); break; }
-        if mode == PlayerMode::Auto && player == Player::Spotify && last_switch_check.elapsed() >= Duration::from_secs(1) {
+        if proc_h != 0 && WaitForSingleObject(proc_h as _, 0) == WAIT_OBJECT_0 {
+            log(&format!("beat: {} pid {pid} exited", player.display_name()));
+            break;
+        }
+        if last_switch_check.elapsed() >= Duration::from_millis(500) {
             last_switch_check = Instant::now();
-            if crate::player::resolve_running(mode) == Some(Player::AppleMusic) {
-                log("beat: Apple Music started; switching audio capture from Spotify");
-                break;
+            let has_signal = last_signal.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+            match crate::player::resolve_audio_target(mode, Some(pid), has_signal) {
+                Some(next) if next.player != player => {
+                    log(&format!("beat: {} detected; switching audio capture from {}", next.player.display_name(), player.display_name()));
+                    break;
+                }
+                Some(next) if next.pid != pid && next.from_session => {
+                    let exe = if next.exe.is_empty() { next.player.exe_name() } else { next.exe.as_str() };
+                    let st = if next.active { "active" } else { "inactive" };
+                    log(&format!("beat: {} audio session on pid {} ({exe}, {st}); switching capture from pid {pid}", player.display_name(), next.pid));
+                    break;
+                }
+                None if proc_h == 0 => {
+                    log(&format!("beat: {} audio session ended", player.display_name()));
+                    break;
+                }
+                _ => {}
             }
         }
         WaitForSingleObject(ev as _, 100);
@@ -316,7 +348,7 @@ unsafe fn capture_with(player: Player, mode: PlayerMode, pid: u32, proc_h: usize
             let (mut data, mut frames, mut flags, mut qpc) = (std::ptr::null_mut::<u8>(), 0u32, 0u32, 0u64);
             if let Err(e) = cap.GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut qpc)) { res = Err(format!("GetBuffer: {e}")); break; }
             mono.clear();
-            let comp = crate::inject::capture_gain(); // 1, or 1/V_LOW while Spotify is lowered
+            let comp = crate::inject::capture_gain(); // 1, or 1/V_LOW while the player is lowered
             let now = now_s();
             let around_line; // logged after the buffer is released (the log writes a file)
             if flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data.is_null() {
@@ -326,6 +358,7 @@ unsafe fn capture_with(player: Player, mode: PlayerMode, pid: u32, proc_h: usize
             } else {
                 let s = std::slice::from_raw_parts(data as *const f32, frames as usize * 2);
                 clean_samples(s, &mut stereo);
+                if stereo.iter().any(|&x| x.abs() > 1e-7) { last_signal = Some(Instant::now()); }
                 mono.extend(stereo.chunks_exact(2).map(|c| (c[0] * 0.5 + c[1] * 0.5) * comp));
                 around_line = around.push(Some(&stereo), frames as usize, comp, crate::inject::volume_gen());
                 crate::inject::push(Some(&stereo), frames as usize, now);
