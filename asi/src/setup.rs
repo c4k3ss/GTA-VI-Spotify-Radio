@@ -74,6 +74,9 @@ pub unsafe fn add_station(r: usize) -> Result<usize, String> {
     // self pointers, asset pointer
     for (off, d) in [(0usize, 0usize), (0x18, 0x20), (0x190, 0x198), (0x268, 0x270)] { wq(page + off, page + d); }
     wq(page + ST_ASSET, page + AS_OFF);
+    // The clone inherits VCRR's audio id. Leave it unassigned so the game gives our station a distinct id when first
+    // selected; otherwise inject.rs's sound-id match replaces VCRR's own wave players too.
+    core::ptr::write_unaligned((page + crate::inject::ST_SOUND_ID) as *mut u16, u16::MAX);
     // add3 resets: empty stream list, PS5 T3 resets shifted -8 from +0x330, no physical slot
     wd(page + 0x14, 0); st[0x20..0x120].fill(0);
     wq(page + 0x330, 0xffffffff); wd(page + 0x338, 0); wq(page + 0x340, 0x7f); wq(page + 0x348, 0x7f);
