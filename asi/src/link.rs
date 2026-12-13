@@ -30,8 +30,8 @@ use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
 static STOP: AtomicBool = AtomicBool::new(false);
 /// After the player leaves our station Spotify plays on (lowered, inaudible) this long before it is paused.
-const GRACE: Duration = Duration::from_secs(30);
-/// Same, for a Spotify handed back playing (pause_on_start = false): short, or leaving the car would be 30 s of silence.
+const GRACE: Duration = Duration::from_secs(5);
+/// Same, for a Spotify handed back playing (pause_on_start = false): short, or leaving the car would be 5 s of silence.
 const HANDBACK_GRACE: Duration = Duration::from_secs(2);
 /// pause_on_start: only a Spotify seen playing this soon after the link starts (the world just loaded) is paused.
 const START_CHECK: Duration = Duration::from_secs(15);

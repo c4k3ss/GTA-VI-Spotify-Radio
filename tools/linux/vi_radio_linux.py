@@ -34,6 +34,8 @@ ART_KEY = ""
 ART_B64 = ""
 MAX_ART_BYTES = 8 * 1024 * 1024
 RGBA_BYTES = 256 * 256 * 4
+# Let the paused audio pipeline drain while Spotify is still routed to the silent capture sink.
+AUDIO_DRAIN_SECONDS = 0.6
 
 
 def command(*args, check=False):
@@ -211,6 +213,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             status = player_status()
             was_playing = status == "playing"
+            drain_before_unroute = False
             if query.get("skip", [""])[0] in ("next", "previous") and want:
                 command("playerctl", "--player=spotify", query["skip"][0])
             elif query.get("pause_initial", ["0"])[0] == "1" and status == "playing":
@@ -222,9 +225,12 @@ class Handler(BaseHTTPRequestHandler):
             elif OWNED and status == "playing" and not route:
                 if query.get("keep_playing", ["0"])[0] != "1":
                     command("playerctl", "--player=spotify", "pause")
+                    drain_before_unroute = True
                 OWNED = False
             elif OWNED and not route:
                 OWNED = False
+            if drain_before_unroute:
+                time.sleep(AUDIO_DRAIN_SECONDS)
             route_audio(route)
             status = player_status()
             art_key, art_b64 = art_for(query.get("art", ["0"])[0] == "1", query.get("seen_art", [""])[0])
