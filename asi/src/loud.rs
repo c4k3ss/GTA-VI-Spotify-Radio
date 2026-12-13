@@ -372,7 +372,7 @@ fn save(path: &Path, m: &HashMap<String, Kept>) -> std::io::Result<()> {
 }
 
 /// Spotify's settings (its newest per-user prefs file).
-fn spotify_prefs() -> Option<String> { std::fs::read_to_string(spotify_user_dir()?.join("prefs")).ok() }
+pub(crate) fn spotify_prefs() -> Option<String> { std::fs::read_to_string(spotify_user_dir()?.join("prefs")).ok() }
 
 /// Spotify's folder for the account last used (the newest per-user prefs file; the desktop app's or the Microsoft
 /// Store app's): its prefs and its local file index (files.rs).

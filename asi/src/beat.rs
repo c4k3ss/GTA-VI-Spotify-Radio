@@ -290,6 +290,7 @@ unsafe fn capture_with(pid: u32, proc_h: usize, ev: usize, dsp: &mut Dsp) -> Res
     let mut res = Ok(());
     let mut mono: Vec<f32> = Vec::with_capacity(4096);
     let mut stereo: Vec<f32> = Vec::with_capacity(8192);
+    let mut around = Around::new(crate::inject::capture_gain(), crate::inject::volume_gen());
     while !STOP.load(Ordering::SeqCst) {
         if WaitForSingleObject(proc_h as _, 0) == WAIT_OBJECT_0 { log("beat: Spotify exited"); break; }
         WaitForSingleObject(ev as _, 100);
@@ -301,16 +302,20 @@ unsafe fn capture_with(pid: u32, proc_h: usize, ev: usize, dsp: &mut Dsp) -> Res
             mono.clear();
             let comp = crate::inject::capture_gain(); // 1, or 1/V_LOW while Spotify is lowered
             let now = now_s();
+            let around_line; // logged after the buffer is released (the log writes a file)
             if flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data.is_null() {
                 mono.resize(frames as usize, 0.0);
+                around_line = around.push(None, frames as usize, comp, crate::inject::volume_gen());
                 crate::inject::push(None, frames as usize, now);
             } else {
                 let s = std::slice::from_raw_parts(data as *const f32, frames as usize * 2);
                 clean_samples(s, &mut stereo);
                 mono.extend(stereo.chunks_exact(2).map(|c| (c[0] * 0.5 + c[1] * 0.5) * comp));
+                around_line = around.push(Some(&stereo), frames as usize, comp, crate::inject::volume_gen());
                 crate::inject::push(Some(&stereo), frames as usize, now);
             }
             let _ = cap.ReleaseBuffer(frames);
+            if let Some(l) = around_line { log(&l); }
             dsp.push(&mono, qpc as f64 * 1e-7, flags & (AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32) != 0);
         }
         if res.is_err() { break; }
@@ -318,6 +323,88 @@ unsafe fn capture_with(pid: u32, proc_h: usize, ev: usize, dsp: &mut Dsp) -> Res
     drop(_ready); // restore desktop output even if the client's Stop call takes time
     let _ = client.Stop();
     res
+}
+
+/// Issue #11 (Spotify quiet on some PCs): the capture's raw level (before the capture gain) for BEFORE seconds before and
+/// AFTER seconds after each change of Spotify's volume by inject.rs (lowered to V_LOW, lowered again after something
+/// raised it, put back: inject::volume_gen) or of the capture gain. An exact change moves the raw level by the volume
+/// step (-80 dB when lowering from 1.00) and leaves the level as heard (raw x gain) where it was. The second the change
+/// falls in is dropped; the first one after it holds Windows' volume ramp (and audio still on its way at the old
+/// volume), so it is shown but left out of the change. inject.rs sets the volume and the gain a moment apart: changes
+/// within the first second after a change are taken as part of it.
+struct Around {
+    acc: f64,              // the second being summed: raw stereo power, summed over its frames
+    n: usize,              // its frames
+    gain: f32,             // the capture gain of the seconds being summed
+    gen: u32,              // inject::volume_gen at the last change
+    hist: std::collections::VecDeque<f32>, // the last complete seconds at that gain, raw dBFS
+    pending: Option<(f32, f32, Vec<f32>, Vec<f32>)>, // a change being logged: old gain, new gain, before, after
+}
+
+const AROUND_BEFORE: usize = 4;
+const AROUND_AFTER: usize = 5;
+const SILENT_DB: f32 = -150.0; // a second at or below this is silence (Spotify paused), not part of the change
+
+impl Around {
+    fn new(gain: f32, gen: u32) -> Self {
+        Self { acc: 0.0, n: 0, gain, gen, hist: std::collections::VecDeque::new(), pending: None }
+    }
+
+    /// One capture packet (`None`: a silent one), the capture gain it was read with and inject::volume_gen. Returns a
+    /// line to log when a change is complete (or cut short by the next one).
+    fn push(&mut self, stereo: Option<&[f32]>, frames: usize, gain: f32, gen: u32) -> Option<String> {
+        let mut out = None;
+        if gain != self.gain || gen != self.gen {
+            match &mut self.pending {
+                Some(p) if p.3.is_empty() => p.1 = gain, // the same change, seen in two steps
+                _ => {
+                    out = self.pending.take().map(|p| Self::line(&p)); // changed again before AFTER: what there is
+                    self.pending = Some((self.gain, gain, self.hist.drain(..).collect(), Vec::new()));
+                }
+            }
+            self.gain = gain;
+            self.gen = gen;
+            self.acc = 0.0; // the second the change falls in is dropped
+            self.n = 0;
+        }
+        if let Some(s) = stereo {
+            self.acc += s.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>() * 0.5;
+        }
+        self.n += frames;
+        if self.n < SR as usize { return out; }
+        let db = if self.acc > 0.0 { (10.0 * (self.acc / self.n as f64).log10()) as f32 } else { -200.0 };
+        self.acc = 0.0;
+        self.n = 0;
+        self.hist.push_back(db);
+        if self.hist.len() > AROUND_BEFORE { self.hist.pop_front(); }
+        if let Some(p) = &mut self.pending {
+            p.3.push(db);
+            if p.3.len() >= AROUND_AFTER { out = self.pending.take().map(|p| Self::line(&p)); }
+        }
+        out
+    }
+
+    fn line((from, to, before, after): &(f32, f32, Vec<f32>, Vec<f32>)) -> String {
+        let list = |v: &[f32]| v.iter().map(|d| if *d <= SILENT_DB { "silent".to_string() } else { format!("{d:.1}") }).collect::<Vec<_>>().join(" ");
+        let mean = |v: &[f32]| {
+            let p: Vec<f64> = v.iter().filter(|d| **d > SILENT_DB).map(|d| 10f64.powf(*d as f64 / 10.0)).collect();
+            if p.is_empty() { None } else { Some(10.0 * (p.iter().sum::<f64>() / p.len() as f64).log10()) }
+        };
+        let step = 20.0 * (*to as f64 / *from as f64).log10(); // the capture gain's step (+80 dB when lowering)
+        let tail = after.get(1..).unwrap_or(&[]); // without the ramp
+        let change = match (mean(before), mean(tail)) {
+            (Some(b), Some(a)) => format!("raw change {:+.1} dB against a gain step of {step:+.1} dB: as heard {:+.1} dB", a - b, a - b + step),
+            _ => "change not measured (one side silent or too short)".to_string(),
+        };
+        // the level reaching the game (raw x gain): still says something when one side is silence (Spotify is paused
+        // at game start and when the player leaves the station, so a tune-in usually has silence before it)
+        let heard = |v: &[f32], gain: f32| if v.is_empty() { "not measured".to_string() } else {
+            mean(v).map_or("silent".to_string(), |m| format!("{:.1} dBFS", m + 20.0 * (gain as f64).log10()))
+        };
+        format!("capture: Spotify's volume changed (capture gain x{from} -> x{to}): raw dBFS per second before [{}] after [{}] \
+            (the first after = the ramp); as heard: before {}, after {}; {change}", list(before), list(after),
+            heard(before, *from), heard(tail, *to))
+    }
 }
 
 /// Sanitize before BOTH injection/loudness and mono beat analysis, preserving finite samples unchanged.
@@ -377,6 +464,38 @@ mod recovery_tests {
             panic!("simulated capture failure");
         });
         assert!(!ready.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn level_around_a_volume_change() {
+        // 4.5 s at -20 dBFS, lowered (x10000 gain) at the same loudness as heard, then 5 s of it in 10 ms packets
+        // (the volume step counted first, the gain 3 packets later: one change)
+        let mut a = Around::new(1.0, 0);
+        let pkt = |amp: f32| vec![amp; 960];
+        let mut lines = Vec::new();
+        for _ in 0..450 { lines.extend(a.push(Some(&pkt(0.1)), 480, 1.0, 0)); }
+        for _ in 0..3 { lines.extend(a.push(Some(&pkt(0.1)), 480, 1.0, 1)); }
+        for _ in 0..500 { lines.extend(a.push(Some(&pkt(0.1 * 0.0001)), 480, 10000.0, 1)); }
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let l = &lines[0];
+        assert!(l.contains("before [-20.0 -20.0 -20.0 -20.0]"), "{l}");
+        assert!(l.contains("after [-100.0 -100.0 -100.0 -100.0 -100.0]"), "{l}");
+        assert!(l.contains("raw change -80.0 dB against a gain step of +80.0 dB: as heard +0.0 dB"), "{l}");
+        assert!(l.contains("as heard: before -20.0 dBFS, after -20.0 dBFS"), "{l}");
+        // lowered again (same gain) after something raised it 6 dB above the lowered level: measured too
+        let mut lines = Vec::new();
+        for _ in 0..400 { lines.extend(a.push(Some(&pkt(0.2 * 0.0001)), 480, 10000.0, 1)); }
+        for _ in 0..500 { lines.extend(a.push(Some(&pkt(0.1 * 0.0001)), 480, 10000.0, 2)); }
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("x10000 -> x10000") && lines[0].contains("raw change -6.0 dB against a gain step of +0.0 dB")
+            && lines[0].contains("as heard: before -14.0 dBFS, after -20.0 dBFS"), "{}", lines[0]);
+        // put back while paused: silence after, nothing measured; a change cut short logs what it has
+        let mut lines = Vec::new();
+        for _ in 0..200 { lines.extend(a.push(None, 480, 1.0, 3)); }
+        for _ in 0..100 { lines.extend(a.push(Some(&pkt(0.1)), 480, 10000.0, 4)); }
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("x10000 -> x1") && lines[0].contains("before [-100.0") && lines[0].contains("after [silent silent]")
+            && lines[0].contains("as heard: before -20.0 dBFS, after silent") && lines[0].contains("change not measured"), "{}", lines[0]);
     }
 
     #[test]

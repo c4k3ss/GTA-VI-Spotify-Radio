@@ -28,6 +28,8 @@ pub struct Artists {
     last_full: Option<Instant>,
     last_local: Option<Instant>,
     last: Option<(String, String, String)>, // the song read last: title, album (media session's), title link's value
+    vol: Option<IUIAutomationElement>,       // Spotify's volume slider (volume()), kept while it answers
+    last_vol_search: Option<Instant>,
 }
 
 struct Link {
@@ -37,7 +39,7 @@ struct Link {
 
 impl Artists {
     pub const fn new() -> Self {
-        Self { uia: None, init_failed: None, bar: None, last_full: None, last_local: None, last: None }
+        Self { uia: None, init_failed: None, bar: None, last_full: None, last_local: None, last: None, vol: None, last_vol_search: None }
     }
 
     /// UI Automation is up (tried again a minute after a failure).
@@ -119,6 +121,45 @@ impl Artists {
                     if !name.contains(title.trim()) { continue; }
                     if group.FindAll(TreeScope_Descendants, &u.links).and_then(|a| a.Length()).map(|n| n == 0).unwrap_or(false) {
                         return Some(true);
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
+impl Artists {
+    /// Spotify's own volume slider (0..1), for issue #11's diagnostics (diag.rs); read only, never moved. In UIA it is
+    /// the slider whose range is 0..1 (the song position's range is the song's length in ms, the sidebar's in pixels),
+    /// so any UI language works. None: not found (Spotify's window closed, or its page not built), or searched for less
+    /// than 30 s ago (a search walks the whole page, on the link thread).
+    pub fn volume(&mut self) -> Option<f64> {
+        if !self.ready() { return None; }
+        let u = self.uia.as_ref()?;
+        if let Some(e) = &self.vol {
+            if let Some(v) = unsafe { e.GetCurrentPropertyValue(UIA_RangeValueValuePropertyId) }.ok().and_then(|v| f64::try_from(&v).ok()) {
+                if v.is_finite() { return Some(v); }
+            }
+            self.vol = None; // Spotify rebuilt its page
+        }
+        if self.last_vol_search.map(|t| t.elapsed() < Duration::from_secs(30)).unwrap_or(false) { return None; }
+        self.last_vol_search = Some(Instant::now());
+        unsafe {
+            let sliders = u.uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_SliderControlTypeId.0)).ok()?;
+            let cache = u.uia.CreateCacheRequest().ok()?;
+            for id in [UIA_RangeValueMinimumPropertyId, UIA_RangeValueMaximumPropertyId, UIA_RangeValueValuePropertyId] { cache.AddProperty(id).ok()?; }
+            let num = |e: &IUIAutomationElement, id| e.GetCachedPropertyValue(id).ok().and_then(|v| f64::try_from(&v).ok());
+            for hwnd in spotify_windows() {
+                let Ok(root) = u.uia.ElementFromHandle(HWND(hwnd as _)) else { continue };
+                let Ok(arr) = root.FindAllBuildCache(TreeScope_Descendants, &sliders, &cache) else { continue };
+                for i in 0..arr.Length().unwrap_or(0) {
+                    let Ok(e) = arr.GetElement(i) else { continue };
+                    let (Some(lo), Some(hi), Some(v)) = (num(&e, UIA_RangeValueMinimumPropertyId), num(&e, UIA_RangeValueMaximumPropertyId),
+                                                         num(&e, UIA_RangeValueValuePropertyId)) else { continue };
+                    if lo == 0.0 && hi == 1.0 && v.is_finite() {
+                        self.vol = Some(e);
+                        return Some(v);
                     }
                 }
             }
