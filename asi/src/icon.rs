@@ -180,7 +180,7 @@ unsafe fn art(image: usize) {
     a.at = Some(Instant::now());
     let Some((hash, px)) = want else {
         a.shown = None;
-        if TEX.swap(icon, Ordering::SeqCst) != icon { log("icon: no cover: the Spotify icon again"); }
+        if TEX.swap(icon, Ordering::SeqCst) != icon { log(&format!("icon: no cover: the {player} icon again", player = crate::player::get().name)); }
         return;
     };
     a.uses += 1;
@@ -326,7 +326,7 @@ fn load_pixels(path: &std::path::Path) -> Result<Vec<u8>, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
         Err(e) => log(&format!("icon: {}: {e}; using built-in icon", path.display())),
     }
-    crate::art::decode_icon(include_bytes!("../../assets/icon.png"))
+    crate::art::decode_icon(crate::player::get().icon)
         .map_err(|e| format!("built-in icon: {e}"))?
         .ok_or_else(|| "built-in icon: no usable picture".to_string())
 }

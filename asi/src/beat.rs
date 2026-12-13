@@ -145,12 +145,12 @@ fn run() {
     let mut announced = 0u32;
     let mut restarts = 0u32;
     while !STOP.load(Ordering::SeqCst) {
-        let Some(pid) = spotify_root() else {
-            if announced != 1 { log("beat: Spotify is not running; waiting"); announced = 1; }
+        let Some(pid) = player_root() else {
+            if announced != 1 { log(&format!("beat: {player} is not running; waiting", player = crate::player::get().name)); announced = 1; }
             if !nap(2000) { break; }
             continue;
         };
-        if announced != pid { log(&format!("beat: capturing Spotify's audio (process tree of pid {pid})")); announced = pid; }
+        if announced != pid { log(&format!("beat: capturing {player}'s audio (process tree of pid {pid})", player = crate::player::get().name)); announced = pid; }
         // a panic in here (logged by the hook) drops the capture's COM objects on the way out; the tracker it left
         // half-updated is replaced
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { capture(pid, &mut dsp) })) {
@@ -163,7 +163,7 @@ fn run() {
                 restarts += 1;
                 if restarts > RESTARTS {
                     DEAD.store(true, Ordering::SeqCst);
-                    log("beat: capture stopped after repeated bugs; Spotify is heard from the desktop, not through the game");
+                    log(&format!("beat: capture stopped after repeated bugs; {player} is heard from the desktop, not through the game", player = crate::player::get().name));
                     break;
                 }
                 log(&format!("beat: capture restarted after the bug above ({restarts} of {RESTARTS})"));
@@ -175,8 +175,8 @@ fn run() {
     unsafe { CoUninitialize(); }
 }
 
-/// The Spotify.exe whose parent is not a Spotify.exe (its tree holds the audio).
-fn spotify_root() -> Option<u32> {
+/// The player's exe (Spotify.exe, Deezer.exe) whose parent is not one of them (its tree holds the audio).
+pub(crate) fn player_root() -> Option<u32> {
     let mut procs: Vec<(u32, u32)> = Vec::new();
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -186,7 +186,7 @@ fn spotify_root() -> Option<u32> {
         let mut ok = Process32FirstW(snap, &mut e) != 0;
         while ok {
             let n = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
-            if String::from_utf16_lossy(&e.szExeFile[..n]).eq_ignore_ascii_case("Spotify.exe") {
+            if crate::player::is_exe(&String::from_utf16_lossy(&e.szExeFile[..n])) {
                 procs.push((e.th32ProcessID, e.th32ParentProcessID));
             }
             ok = Process32NextW(snap, &mut e) != 0;
@@ -292,7 +292,7 @@ unsafe fn capture_with(pid: u32, proc_h: usize, ev: usize, dsp: &mut Dsp) -> Res
     let mut stereo: Vec<f32> = Vec::with_capacity(8192);
     let mut around = Around::new(crate::inject::capture_gain(), crate::inject::volume_gen());
     while !STOP.load(Ordering::SeqCst) {
-        if WaitForSingleObject(proc_h as _, 0) == WAIT_OBJECT_0 { log("beat: Spotify exited"); break; }
+        if WaitForSingleObject(proc_h as _, 0) == WAIT_OBJECT_0 { log(&format!("beat: {player} exited", player = crate::player::get().name)); break; }
         WaitForSingleObject(ev as _, 100);
         loop {
             let n = match cap.GetNextPacketSize() { Ok(n) => n, Err(e) => { res = Err(format!("GetNextPacketSize: {e}")); break; } };
@@ -401,9 +401,9 @@ impl Around {
         let heard = |v: &[f32], gain: f32| if v.is_empty() { "not measured".to_string() } else {
             mean(v).map_or("silent".to_string(), |m| format!("{:.1} dBFS", m + 20.0 * (gain as f64).log10()))
         };
-        format!("capture: Spotify's volume changed (capture gain x{from} -> x{to}): raw dBFS per second before [{}] after [{}] \
+        format!("capture: {player}'s volume changed (capture gain x{from} -> x{to}): raw dBFS per second before [{}] after [{}] \
             (the first after = the ramp); as heard: before {}, after {}; {change}", list(before), list(after),
-            heard(before, *from), heard(tail, *to))
+            heard(before, *from), heard(tail, *to), player = crate::player::get().name)
     }
 }
 

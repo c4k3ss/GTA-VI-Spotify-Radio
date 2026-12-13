@@ -133,7 +133,7 @@ pub unsafe extern "system" fn vi_dance_stats(_: *const u64) -> u32 {
     let c = |a: &AtomicUsize| a.load(Ordering::Relaxed);
     log(&format!("dance stats: calls {}, while ours current: {} (station 0: {}, our clone: {}, other: {} last {:#x}), fakes {}",
         c(&CALLS), c(&OURS_CUR_CALLS), c(&OURS_CUR_ST0), c(&OURS_CUR_STCLONE), c(&OURS_CUR_OTHER), c(&LAST_OTHER), c(&FAKES)));
-    log(&format!("  withheld (Spotify not playing): {}, music now {}", c(&NO_MUSIC), MUSIC.load(Ordering::Relaxed)));
+    log(&format!("  withheld ({player} not playing): {}, music now {}", c(&NO_MUSIC), MUSIC.load(Ordering::Relaxed), player = crate::player::get().name));
     for (i, a) in SITES.iter().chain(DIRECT.iter()).enumerate() {
         log(&format!("  site image+{a:#x}: all {} ours {} fake {}", c(&SITE_ALL[i]), c(&SITE_OURS[i]), c(&SITE_FAKE[i])));
     }

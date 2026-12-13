@@ -145,7 +145,7 @@ unsafe fn vault_text_obj(obj: usize) -> Option<usize> {
     let sp = usize::from_le_bytes(copy::<8>(obj + 8)?);
     if sp <= 0x10000 { return None; }
     let s = copy::<10>(sp)?;
-    (s == *b"The Vault\0" || s.starts_with(b"Spotify")).then_some(obj)
+    (s == *b"The Vault\0" || crate::player::ALL.iter().any(|p| s.starts_with(p.name.as_bytes()))).then_some(obj)
 }
 
 /// The Vault's text entry is somewhere in memory (a scan: see find_text_scan). For hosts that do not keep it at

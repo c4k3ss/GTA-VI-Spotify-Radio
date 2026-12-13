@@ -44,6 +44,8 @@ impl Artists {
 
     /// UI Automation is up (tried again a minute after a failure).
     fn ready(&mut self) -> bool {
+        // Spotify's page only: another player's is never searched (that would also switch its accessibility on)
+        if !crate::player::get().spotify { return false; }
         if self.uia.is_some() { return true; }
         if self.init_failed.map(|t| t.elapsed() < Duration::from_secs(60)).unwrap_or(false) { return false; }
         match unsafe { init() } {

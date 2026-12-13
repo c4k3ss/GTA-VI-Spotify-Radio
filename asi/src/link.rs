@@ -151,7 +151,8 @@ fn run() {
     unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED); }
     let toml = std::fs::read_to_string(crate::our_dir().join("vi_radio.toml")).unwrap_or_default();
     let lufs = toml_num(&toml, "local_files_lufs").filter(|v| (-30.0..=-5.0).contains(v)).unwrap_or(-14.0);
-    let loud = crate::loud::Loud::new(toml_bool(&toml, "normalize_local_files").unwrap_or(true), lufs);
+    // local files: Spotify's (its list of them, its normalization); another player's songs play as it gives them
+    let loud = crate::loud::Loud::new(crate::player::get().spotify && toml_bool(&toml, "normalize_local_files").unwrap_or(true), lufs);
     let mut l = Link { vol: crate::inject::SpotifyVolume::new(), last_stats: Instant::now(), left_at: None, last_want: false,
                        last_playing: false, mgr: None, next_mgr_try: Instant::now(), ours_playing: false, last_state: String::new(),
                        last_song: (String::new(), String::new()), last_err: String::new(),
@@ -162,12 +163,12 @@ fn run() {
                        art: crate::art::Art::new(toml_bool(&toml, "album_art").unwrap_or(false)), diag: crate::diag::Diag::new() };
     if l.loud.is_on() { crate::files::start(l.loud.file_keys()); } // local files measured before they play
     l.pause_on_start = toml_bool(&toml, "pause_on_start").unwrap_or(true);
-    if l.pause_on_start { l.start_check = Some(Instant::now() + START_CHECK); } else { log("link: pause_on_start = false: Spotify playing outside the game is left alone"); }
+    if l.pause_on_start { l.start_check = Some(Instant::now() + START_CHECK); } else { log(&format!("link: pause_on_start = false: {player} playing outside the game is left alone", player = crate::player::get().name)); }
     if toml_bool(&toml, "controller_skip").unwrap_or(true) { crate::pad::start(); } else { log("link: controller_skip = false: no skipping from the controller"); }
     let world = toml_bool(&toml, "world_radios").unwrap_or(false);
     WORLD_RADIOS.store(world, Ordering::Relaxed);
-    log(if world { "link: world_radios = true: radios in the world tuned to the station play Spotify too" }
-        else { "link: only the player's own radio plays Spotify, also while the game goes on playing it after they get out (world_radios = true adds radios in the world)" });
+    log(&if world { format!("link: world_radios = true: radios in the world tuned to the station play {} too", crate::player::get().name) }
+        else { format!("link: only the player's own radio plays {}, also while the game goes on playing it after they get out (world_radios = true adds radios in the world)", crate::player::get().name) });
     while !STOP.load(Ordering::SeqCst) {
         if let Err(e) = l.tick() {
             let s = format!("{e}");
@@ -297,10 +298,10 @@ impl Link {
         let sessions = mgr.GetSessions()?;
         for i in 0..sessions.Size()? {
             let s = sessions.GetAt(i)?;
-            if s.SourceAppUserModelId().map(|id| id.to_string().to_lowercase().contains("spotify")).unwrap_or(false) {
+            if s.SourceAppUserModelId().map(|id| crate::player::is_session(&id.to_string())).unwrap_or(false) {
                 s.TryPauseAsync()?.join()?;
                 self.ours_playing = false;
-                log("link: Spotify paused (unload)");
+                log(&format!("link: {player} paused (unload)", player = crate::player::get().name));
                 break;
             }
         }
@@ -369,15 +370,15 @@ impl Link {
         let mut spotify: Option<Session> = None;
         for i in 0..sessions.Size()? {
             let s = sessions.GetAt(i)?;
-            if s.SourceAppUserModelId().map(|id| id.to_string().to_lowercase().contains("spotify")).unwrap_or(false) {
+            if s.SourceAppUserModelId().map(|id| crate::player::is_session(&id.to_string())).unwrap_or(false) {
                 spotify = Some(s); break;
             }
         }
         let Some(s) = spotify else {
-            if !skips.is_empty() { log("pad: skip ignored (Spotify is not running)"); }
+            if !skips.is_empty() { log(&format!("pad: skip ignored ({player} is not running)", player = crate::player::get().name)); }
             self.start_check = None; // not running when the game started: nothing to pause
             crate::dance::MUSIC.store(false, Ordering::Relaxed);
-            self.state(format!("ours={want} radio_on={on} spotify=not running"));
+            self.state(format!("ours={want} radio_on={on} {}=not running", crate::player::get().key));
             return Ok(());
         };
         let status = s.GetPlaybackInfo()?.PlaybackStatus()?;
@@ -389,11 +390,11 @@ impl Link {
                 self.start_check = None;
             } else if Instant::now() >= until {
                 self.start_check = None;
-                log("link: Spotify was playing when the game started and could not be paused");
+                log(&format!("link: {player} was playing when the game started and could not be paused", player = crate::player::get().name));
             } else if s.TryPauseAsync()?.join()? {
                 self.start_check = None;
                 playing = false;
-                log("link: Spotify was playing when the game started: paused (pause_on_start = false in vi_radio.toml keeps it playing)");
+                log(&format!("link: {player} was playing when the game started: paused (pause_on_start = false in vi_radio.toml keeps it playing)", player = crate::player::get().name));
             }
         }
         // controller skip (pad.rs): only while our station plays (Spotify playing for anything else is not ours to skip)
@@ -402,7 +403,7 @@ impl Link {
             let what = if k == crate::pad::Skip::Next { "next song" } else { "previous song" };
             // checked right before each skip: the calls above (or an earlier skip) take time, the player can tune away
             if !crate::pad::fresh(at) { log(&format!("pad: {what} dropped (pressed too long ago)")); continue; }
-            if !want_now() { log("pad: skip ignored (the game is not playing the Spotify station)"); continue; }
+            if !want_now() { log(&format!("pad: skip ignored (the game is not playing the {player} station)", player = crate::player::get().name)); continue; }
             sent = true;
             let op = match k {
                 crate::pad::Skip::Next => s.TrySkipNextAsync(),
@@ -420,8 +421,8 @@ impl Link {
             });
             match res {
                 Ok(Some(true)) => log(&format!("link: {what} (controller)")),
-                Ok(Some(false)) => log(&format!("link: {what} (controller): Spotify refused")),
-                Ok(None) => log(&format!("link: {what} (controller): no answer from Spotify within 1 s")),
+                Ok(Some(false)) => log(&format!("link: {what} (controller): {player} refused", player = crate::player::get().name)),
+                Ok(None) => log(&format!("link: {what} (controller): no answer from {player} within 1 s", player = crate::player::get().name)),
                 Err(e) => log(&format!("link: {what} (controller) failed: {e}")),
             }
         }
@@ -443,7 +444,7 @@ impl Link {
         } else if !want && playing && self.ours_playing && !grace {
             if self.was_playing && !self.pause_on_start {
                 self.ours_playing = false; // keeps playing; its volume comes back (SpotifyVolume, 600 ms)
-                log("link: Spotify handed back playing (it was playing before the station took it)");
+                log(&format!("link: {player} handed back playing (it was playing before the station took it)", player = crate::player::get().name));
             } else {
                 s.TryPauseAsync()?.join()?; self.ours_playing = false;
             }
@@ -465,6 +466,9 @@ impl Link {
             let key = crate::loud::key(&title, &artist, &album);
             self.art.tick(&props, &key);
             self.loud.tick(&key, &title, None); // reset before a UI Automation search can stall this thread
+            // local files and all the artists come from Spotify's own page and files: another player has only the media
+            // session's artist, and its songs are never taken for local files (they would be turned down)
+            if !crate::player::get().spotify { self.local = Some(false); self.read_since = None; }
             let was_local = self.local;
             // a local file? (loud.rs) A streamed song has a track number (0 for local files, seen 2026-12-10) and links
             // in Spotify's bar; a local file shows there as text. Checked before the artists: a local file has no links.
@@ -510,8 +514,8 @@ impl Link {
             self.publish_song(&title, &artist);
         }
         let via = if by_radio || !by_game { "" } else if own { " via=own" } else { " via=world" };
-        self.state(format!("ours={want} radio_on={on}{via}{} spotify={} {title}",
-            if grace { " (grace)" } else { "" }, status_name(status)));
+        self.state(format!("ours={want} radio_on={on}{via}{} {}={} {title}",
+            if grace { " (grace)" } else { "" }, crate::player::get().key, status_name(status)));
         Ok(())
     }
 }
@@ -642,7 +646,7 @@ fn toml_num(toml: &str, key: &str) -> Option<f64> {
 }
 
 /// The value of `key = value` (comments and whitespace dropped, lowercase; the last line with the key wins).
-fn toml_value(toml: &str, key: &str) -> Option<String> {
+pub(crate) fn toml_value(toml: &str, key: &str) -> Option<String> {
     toml.lines().rev().find_map(|l| {
         let l: String = l.split('#').next().unwrap_or("").chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_lowercase();
         l.strip_prefix(&format!("{}=", key.to_ascii_lowercase())).map(str::to_string)
