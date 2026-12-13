@@ -505,33 +505,17 @@ pub fn stats() -> String {
         OUT_OF_ORDER.load(Ordering::Relaxed), MUTED.load(Ordering::Relaxed))
 }
 
-// ---- Spotify's own output (runs on the link thread; COM initialized there) ----
+// ---- player's own output (runs on the link thread; COM initialized there) ----
 
 fn vol_file() -> std::path::PathBuf { crate::our_dir().join("vi_radio_spotify_volume.txt") }
 
 pub(crate) fn spotify_pids() -> Vec<u32> {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
-    let mut out = Vec::new();
-    unsafe {
-        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snap as isize == -1 { return out; }
-        let mut e: PROCESSENTRY32W = std::mem::zeroed();
-        e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-        let mut ok = Process32FirstW(snap, &mut e) != 0;
-        while ok {
-            let n = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
-            if String::from_utf16_lossy(&e.szExeFile[..n]).eq_ignore_ascii_case("Spotify.exe") { out.push(e.th32ProcessID); }
-            ok = Process32NextW(snap, &mut e) != 0;
-        }
-        CloseHandle(snap);
-    }
-    out
+    crate::player::pids_for(crate::player::Player::Spotify)
 }
 
-/// Every audio session of a Spotify process on every active output device.
-unsafe fn spotify_sessions() -> Vec<ISimpleAudioVolume> {
-    let pids = spotify_pids();
+/// Every audio session of `player`'s processes on every active output device.
+unsafe fn player_sessions(player: crate::player::Player) -> Vec<ISimpleAudioVolume> {
+    let pids = crate::player::pids_for(player);
     let mut out = Vec::new();
     if pids.is_empty() { return out; }
     let Ok(en) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else { return out };
@@ -550,10 +534,10 @@ unsafe fn spotify_sessions() -> Vec<ISimpleAudioVolume> {
     out
 }
 
-/// Spotify's volume while it plays through the game. Owned by the link thread.
+/// The active player's volume while it plays through the game. Owned by the link thread.
 pub struct SpotifyVolume {
-    /// the volume (and Spotify's own mute) to put back, saved when we first lowered it; None = we have not lowered it
-    saved: Option<(f32, bool)>,
+    /// the player, volume and mute state to put back, saved when we first lowered it; None = we have not lowered it
+    saved: Option<(crate::player::Player, f32, bool)>,
     restore_due: Option<Instant>,
     last_check: Option<Instant>,
 }
@@ -565,43 +549,53 @@ impl SpotifyVolume {
         let lock = FileLock::take();
         // no lock: an older guard is restoring right now; the file stays its job
         if let (Some(_), Ok(t)) = (&lock, std::fs::read_to_string(vol_file())) {
-            let (v, m) = parse_saved(&t);
-            s.saved = Some((v, m));
-            log(&format!("inject: Spotify volume was left lowered (crash?); putting back {v:.2}"));
-            // take the file over: an older guard still waiting for Spotify then leaves it alone. Our guard first, so
+            let (v, m, player) = parse_saved_with_player(&t);
+            s.saved = Some((player, v, m));
+            log(&format!("inject: {} volume was left lowered (crash?); putting back {v:.2}", player.display_name()));
+            // take the file over: an older guard still waiting for the player then leaves it alone. Our guard first, so
             // a crash in between still has one (the old guard until the write, ours after it)
             spawn_guard();
-            let _ = std::fs::write(vol_file(), saved_line(v, m));
+            let _ = std::fs::write(vol_file(), saved_line_for(v, m, player));
         }
         drop(lock);
         if s.saved.is_some() { s.restore_now(); }
         s
     }
 
-    /// Called every link tick: `on` = our station plays and the hook is in; `grace` = the player just left it and
-    /// Spotify keeps playing (link.rs GRACE): stay lowered and keep the ring filled, so coming back is instant;
-    /// `playing` = Spotify was playing at the last look (decides how long the volume ramp is waited out).
-    pub fn tick(&mut self, on: bool, grace: bool, playing: bool) {
+    /// Called every link tick: `player` = active player; `on` = our station plays and the hook/capture for `player` is
+    /// ready; `grace` = the player just left it and the app keeps playing (link.rs GRACE): stay lowered and keep the
+    /// ring filled, so coming back is instant; `playing` = app was playing at the last look (decides how long the
+    /// volume ramp is waited out).
+    pub fn tick(&mut self, player: Option<crate::player::Player>, on: bool, grace: bool, playing: bool) {
+        // if another player is currently lowered (e.g. auto switched from Spotify to Apple Music), restore it first
+        if let Some((saved_player, _, _)) = self.saved {
+            if player.is_some_and(|p| p != saved_player) {
+                if FEED.swap(false, Ordering::SeqCst) { log("inject: feeding off (player switched)"); }
+                self.restore_now();
+                if self.saved.is_some() { return; }
+            }
+        }
         if on {
+            let Some(player) = player else { return };
             self.restore_due = None;
-            // (re)lower every 2 s at most: Spotify makes its session when it starts playing, and a user may raise it
+            // (re)lower every 2 s at most: the app makes its session when it starts playing, and a user may raise it
             if self.last_check.map(|t| t.elapsed() < Duration::from_secs(2)).unwrap_or(false) && FEED.load(Ordering::Relaxed) { return; }
             self.last_check = Some(Instant::now());
-            unsafe { self.lower(playing); }
-        } else if grace && self.saved.is_some() {
+            unsafe { self.lower(player, playing); }
+        } else if grace && self.saved.is_some_and(|(p, _, _)| Some(p) == player) {
             self.restore_due = None; // nothing to do: no wave player of ours runs, the ring just keeps the latest audio
         } else {
             if FEED.swap(false, Ordering::SeqCst) { log("inject: feeding off"); }
             if self.saved.is_some() {
-                // after the link paused Spotify, so its full-volume tail is not heard
+                // after the link paused the player, so its full-volume tail is not heard
                 let due = *self.restore_due.get_or_insert_with(|| Instant::now() + Duration::from_millis(600));
                 if Instant::now() >= due { self.restore_now(); }
             }
         }
     }
 
-    unsafe fn lower(&mut self, playing: bool) {
-        let sess = spotify_sessions();
+    unsafe fn lower(&mut self, player: crate::player::Player, playing: bool) {
+        let sess = player_sessions(player);
         if sess.is_empty() { return; }
         let mut changed = false;
         for v in &sess {
@@ -614,11 +608,11 @@ impl SpotifyVolume {
                     let Some(_lock) = FileLock::take() else { return };
                     let keep = cur;
                     // no file = nothing could put the volume back after the game exits: then do not lower at all
-                    if let Err(e) = std::fs::write(vol_file(), saved_line(keep, muted)) {
-                        if !WRITE_WARNED.swap(true, Ordering::Relaxed) { log(&format!("inject: cannot write the volume file ({e}); Spotify is not lowered")); }
+                    if let Err(e) = std::fs::write(vol_file(), saved_line_for(keep, muted, player)) {
+                        if !WRITE_WARNED.swap(true, Ordering::Relaxed) { log(&format!("inject: cannot write the volume file ({e}); {} is not lowered", player.display_name())); }
                         return;
                     }
-                    self.saved = Some((keep, muted));
+                    self.saved = Some((player, keep, muted));
                     spawn_guard();
                 }
             }
@@ -631,7 +625,7 @@ impl SpotifyVolume {
         if changed {
             let hold = if playing { HOLD } else { HOLD_PAUSED };
             HOLD_UNTIL.store((crate::beat::now_s() + hold.as_secs_f64()).to_bits(), Ordering::SeqCst);
-            log(&format!("inject: Spotify lowered to {V_LOW} (was {:.2}); its audio goes through the game", self.saved.map_or(1.0, |s| s.0)));
+            log(&format!("inject: {} lowered to {V_LOW} (was {:.2}); its audio goes through the game", player.display_name(), self.saved.map_or(1.0, |s| s.1)));
             VOL_EVENT.store(1, Ordering::Relaxed);
             VOL_GEN.fetch_add(1, Ordering::Relaxed);
         }
@@ -642,10 +636,10 @@ impl SpotifyVolume {
     fn restore_now(&mut self) {
         FEED.store(false, Ordering::SeqCst);
         COMP.store(1f32.to_bits(), Ordering::SeqCst);
-        let (v, muted) = self.saved.unwrap_or((1.0, false));
-        let sess = unsafe { spotify_sessions() };
+        let (player, v, muted) = self.saved.unwrap_or((crate::player::Player::Spotify, 1.0, false));
+        let sess = unsafe { player_sessions(player) };
         let lock = FileLock::take();
-        // Spotify closed (or no session yet): Windows keeps the low volume for it. Or a call failed, or no lock. Either
+        // Player closed (or no session yet): Windows keeps the low volume for it. Or a call failed, or no lock. Either
         // way: keep the file and try again in 5 s
         if lock.is_none() || sess.is_empty() || !unsafe { put_back(&sess, v, muted) } {
             self.restore_due = Some(Instant::now() + Duration::from_secs(5));
@@ -655,7 +649,7 @@ impl SpotifyVolume {
         let _ = std::fs::remove_file(vol_file());
         drop(lock);
         self.restore_due = None;
-        log(&format!("inject: Spotify volume back to {v:.2}{} ({} sessions)", if muted { ", muted" } else { "" }, sess.len()));
+        log(&format!("inject: {} volume back to {v:.2}{} ({} sessions)", player.display_name(), if muted { ", muted" } else { "" }, sess.len()));
         VOL_EVENT.store(2, Ordering::Relaxed);
         VOL_GEN.fetch_add(1, Ordering::Relaxed);
     }
@@ -709,11 +703,11 @@ impl Drop for FileLock {
     }
 }
 
-/// The volume file: "<volume>[ muted] pid=<game pid>" ("muted": Spotify was muted in the volume mixer before we
-/// unmuted it; pid: the game that owns the file, so the guard of an older game leaves a newer game's file alone).
-/// Files without a pid (older builds) are read too.
-fn saved_line(v: f32, muted: bool) -> String {
-    format!("{v}{} pid={}", if muted { " muted" } else { "" }, std::process::id())
+/// The volume file: "<volume>[ muted] pid=<game pid> player=<apple_music|spotify>" ("muted": the app was muted in
+/// the volume mixer before we unmuted it; pid: the game that owns the file, so the guard of an older game leaves a
+/// newer game's file alone; player: which app's volume was lowered, defaulting to Spotify for older files).
+fn saved_line_for(v: f32, muted: bool, player: crate::player::Player) -> String {
+    format!("{v}{} pid={} player={}", if muted { " muted" } else { "" }, std::process::id(), player.id())
 }
 fn saved_owner(t: &str) -> Option<u32> {
     t.split_whitespace().find_map(|x| x.strip_prefix("pid=")).and_then(|x| x.parse().ok())
@@ -722,6 +716,15 @@ fn parse_saved(t: &str) -> (f32, bool) {
     let mut it = t.split_whitespace();
     let v = it.next().and_then(|x| x.parse::<f32>().ok()).filter(|v| *v >= 0.0 && *v <= 1.0).unwrap_or(1.0);
     (v, it.next() == Some("muted"))
+}
+fn parse_saved_with_player(t: &str) -> (f32, bool, crate::player::Player) {
+    let (v, muted) = parse_saved(t);
+    let player = t
+        .split_whitespace()
+        .find_map(|x| x.strip_prefix("player="))
+        .and_then(crate::player::Player::from_id)
+        .unwrap_or(crate::player::Player::Spotify);
+    (v, muted, player)
 }
 
 #[cfg(test)]
@@ -798,6 +801,18 @@ mod tests {
         assert_eq!(saved_owner("0.42 pid=77"), Some(77));
         assert_eq!(saved_owner("0.42 muted"), None);
         assert_eq!(saved_owner("0.42 pid=x"), None);
+        assert_eq!(
+            super::parse_saved_with_player("0.75 muted pid=99 player=apple_music"),
+            (0.75, true, crate::player::Player::AppleMusic)
+        );
+        assert_eq!(
+            super::parse_saved_with_player("0.5 pid=99 player=spotify"),
+            (0.5, false, crate::player::Player::Spotify)
+        );
+        assert_eq!(
+            super::parse_saved_with_player("0.42 pid=99"),
+            (0.42, false, crate::player::Player::Spotify)
+        );
     }
 }
 
@@ -874,12 +889,12 @@ pub unsafe extern "system" fn vi_guard(_hwnd: usize, _hinst: usize, cmd: *const 
                     true
                 }
                 Ok(t) => {
-                    let (v, muted) = parse_saved(&t);
-                    let sess = spotify_sessions();
+                    let (v, muted, player) = parse_saved_with_player(&t);
+                    let sess = player_sessions(player);
                     let ok = !sess.is_empty() && put_back(&sess, v, muted);
                     if ok {
                         let _ = std::fs::remove_file(vol_file());
-                        log(&format!("guard: game {pid} exited with Spotify lowered; volume back to {v:.2}"));
+                        log(&format!("guard: game {pid} exited with {} lowered; volume back to {v:.2}", player.display_name()));
                     }
                     ok
                 }

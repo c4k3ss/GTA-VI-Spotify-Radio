@@ -37,6 +37,7 @@ pub mod files;
 pub mod art;
 pub mod update;
 pub mod pad;
+pub mod player;
 mod hidpad;
 
 /// The game build every address in this DLL is for: the Xbox Series master build 1.0.2.1 (larp maps it as
@@ -325,7 +326,9 @@ fn start_up() -> u32 { unsafe {
     // the music guard first: self-contained, survives unloads (see silence.rs); covers the old 0x219a62 call-site hook too
     if let Err(e) = silence::install(base, clone) { log(&format!("silence: {e}")); }
     retry("patch_ui", 30, 2, || setup::patch_ui(r));
-    if retry("set_name", 6, 10, || setup::set_name("Spotify")).is_some() { game::set_changed(r); }
+    let mode = player::configured_mode();
+    let initial_name = player::initial_player(mode).display_name();
+    if retry("set_name", 6, 10, || setup::set_name(initial_name)).is_some() { game::set_changed(r); }
     // in-car dancing on our station (fake stream for the dance call sites, see dance.rs)
     if let Err(e) = dance::install(base, clone) { log(&format!("dance: {e}")); }
     // item 3: Spotify's audio through the game's wave players (inject.rs; the link lowers Spotify's own output)
