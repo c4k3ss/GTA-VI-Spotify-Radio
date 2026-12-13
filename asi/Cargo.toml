@@ -26,7 +26,7 @@ windows-sys = { version = "0.59", features = [
 # WinRT media session API (the Spotify link, link.rs); 0.62 is the cached version
 # + WASAPI process loopback (beat.rs: Spotify's audio for the dance tempo); the implement macro needs windows-core
 windows = { version = "0.62", features = ["Media_Control", "Foundation_Collections", "Win32_Foundation", "Win32_Media_Audio",
-  "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_System_Ole", "Win32_UI_Accessibility",
+  "Win32_Media_Audio_Endpoints", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_System_Ole", "Win32_UI_Accessibility",
   "Win32_Networking_WinHttp", "Win32_Media_MediaFoundation", "Graphics_Imaging", "Storage_Streams",
   # audio device names (diag.rs)
   "Win32_UI_Shell_PropertiesSystem"] }

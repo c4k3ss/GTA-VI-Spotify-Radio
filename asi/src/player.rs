@@ -3,7 +3,16 @@
 //! Default is `auto`: prefers Windows Apple Music (`AppleMusic.exe`) whenever it is running, otherwise falls back to
 //! `Spotify.exe`. Explicit `apple_music` or `spotify` pins the mod to that player.
 use crate::log;
+use std::collections::HashMap;
 use std::sync::OnceLock;
+use windows::core::{Interface, GUID, PWSTR};
+use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
+use windows::Win32::Media::Audio::{
+    eRender, AudioSessionStateActive, AudioSessionStateExpired, AudioSessionStateInactive,
+    IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator, ISimpleAudioVolume,
+    MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
+};
+use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
 use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -171,6 +180,276 @@ pub fn resolve_running(mode: PlayerMode) -> Option<Player> {
     resolve_root(mode).map(|(p, _)| p)
 }
 
+/// One Core Audio session belonging to a player (found via `IAudioSessionManager2` / `IAudioSessionEnumerator`).
+pub struct AudioSession {
+    pub pid: u32,
+    pub exe: String,
+    pub active: bool,
+    pub peak: f32,
+    pub session_id: String,
+    pub volume: ISimpleAudioVolume,
+}
+
+/// Target process to capture with WASAPI process loopback (`beat.rs`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioTarget {
+    pub player: Player,
+    pub pid: u32,
+    pub exe: String,
+    pub active: bool,
+    pub from_session: bool,
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AudioSessionCandidate {
+    pid: u32,
+    exe: String,
+    active: bool,
+    peaking: bool,
+    session_id: String,
+}
+
+const PEAK_EPS: f32 = 1e-7;
+
+/// Does an audio session belong to `player` based on its process executable name or Core Audio session metadata
+/// (`SessionIdentifier`, `SessionInstanceIdentifier`, `DisplayName`, `IconPath`)?
+pub(crate) fn session_matches_player(
+    player: Player,
+    exe: &str,
+    session_id: &str,
+    instance_id: &str,
+    display_name: &str,
+    icon_path: &str,
+) -> bool {
+    let contains_any = |needles: &[&str]| {
+        [session_id, instance_id, display_name, icon_path].iter().any(|field| {
+            if field.is_empty() {
+                return false;
+            }
+            let lower = field.to_ascii_lowercase();
+            needles.iter().any(|n| lower.contains(n))
+        })
+    };
+    match player {
+        Player::AppleMusic => {
+            exe.eq_ignore_ascii_case("AppleMusic.exe")
+                || exe.eq_ignore_ascii_case("AMPLibraryAgent.exe")
+                || contains_any(&["applemusic", "appleinc.applemusicwin", "amplibraryagent", "apple music"])
+        }
+        Player::Spotify => exe.eq_ignore_ascii_case("Spotify.exe") || contains_any(&["spotify"]),
+    }
+}
+
+unsafe fn take_pwstr(res: windows::core::Result<PWSTR>) -> String {
+    let Ok(pw) = res else { return String::new() };
+    if pw.is_null() {
+        return String::new();
+    }
+    let s = pw.to_string().unwrap_or_default();
+    CoTaskMemFree(Some(pw.0 as *const _));
+    s
+}
+
+/// Enumerate every non-expired Core Audio render session belonging to `player` across all active output devices.
+///
+/// Matches both direct UWP/MSIX session identifiers (e.g. `AppleInc.AppleMusicWin_nzyj5cx40ttqa!App`,
+/// `AppleMusic.exe`, `AMPLibraryAgent.exe`) and sibling sessions grouped in the Windows Volume Mixer via the same
+/// non-zero `GroupingParam` GUID (such as out-of-process Media Foundation / UWP audio hosts whose PID differs from the
+/// UI `AppleMusic.exe` process). Requires COM initialized on the calling thread.
+pub unsafe fn audio_sessions(player: Player) -> Vec<AudioSession> {
+    let pid_map: HashMap<u32, String> = snapshot_processes()
+        .into_iter()
+        .map(|(exe, pid, _)| (pid, exe))
+        .collect();
+    audio_sessions_with_pids(player, &pid_map)
+}
+
+unsafe fn audio_sessions_with_pids(player: Player, pid_map: &HashMap<u32, String>) -> Vec<AudioSession> {
+    let mut out = Vec::new();
+    let Ok(en) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else {
+        return out;
+    };
+    let Ok(col) = en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else {
+        return out;
+    };
+    struct Raw {
+        pid: u32,
+        exe: String,
+        active: bool,
+        peak: f32,
+        session_id: String,
+        group: GUID,
+        direct: bool,
+        volume: ISimpleAudioVolume,
+    }
+    let zero_guid = GUID::zeroed();
+    for i in 0..col.GetCount().unwrap_or(0) {
+        let Ok(dev) = col.Item(i) else { continue };
+        let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { continue };
+        let Ok(se) = mgr.GetSessionEnumerator() else { continue };
+        let mut raw = Vec::new();
+        let mut matched_groups: Vec<GUID> = Vec::new();
+        for j in 0..se.GetCount().unwrap_or(0) {
+            let Ok(c) = se.GetSession(j) else { continue };
+            let Ok(c2) = c.cast::<IAudioSessionControl2>() else { continue };
+            let state = c2.GetState().unwrap_or(AudioSessionStateInactive);
+            if state == AudioSessionStateExpired {
+                continue;
+            }
+            let Ok(volume) = c.cast::<ISimpleAudioVolume>() else { continue };
+            let pid = c2.GetProcessId().unwrap_or(0);
+            let exe = pid_map.get(&pid).cloned().unwrap_or_default();
+            let session_id = take_pwstr(c2.GetSessionIdentifier());
+            let instance_id = take_pwstr(c2.GetSessionInstanceIdentifier());
+            let display_name = take_pwstr(c2.GetDisplayName());
+            let icon_path = take_pwstr(c2.GetIconPath());
+            let group = c2.GetGroupingParam().unwrap_or(zero_guid);
+            let peak = c
+                .cast::<IAudioMeterInformation>()
+                .ok()
+                .and_then(|m| m.GetPeakValue().ok())
+                .unwrap_or(0.0);
+            let direct = session_matches_player(player, &exe, &session_id, &instance_id, &display_name, &icon_path);
+            if direct && group != zero_guid && !matched_groups.contains(&group) {
+                matched_groups.push(group);
+            }
+            raw.push(Raw {
+                pid,
+                exe,
+                active: state == AudioSessionStateActive,
+                peak,
+                session_id,
+                group,
+                direct,
+                volume,
+            });
+        }
+        for r in raw {
+            if r.direct || (r.group != zero_guid && matched_groups.contains(&r.group)) {
+                out.push(AudioSession {
+                    pid: r.pid,
+                    exe: r.exe,
+                    active: r.active,
+                    peak: r.peak,
+                    session_id: r.session_id,
+                    volume: r.volume,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Choose the best WASAPI process-loopback target PID from matching audio sessions.
+fn choose_capture_session<'a>(
+    player: Player,
+    candidates: &'a [AudioSessionCandidate],
+    current_pid: Option<u32>,
+    current_has_signal: bool,
+) -> Option<&'a AudioSessionCandidate> {
+    let valid: Vec<&AudioSessionCandidate> = candidates.iter().filter(|c| c.pid != 0).collect();
+    if valid.is_empty() {
+        return None;
+    }
+    // Never interrupt a working capture that is already receiving live audio from a matching session.
+    if current_has_signal {
+        if let Some(cur) = current_pid {
+            if let Some(existing) = valid.iter().copied().find(|c| c.pid == cur && (c.active || c.peaking)) {
+                return Some(existing);
+            }
+        }
+    }
+    valid
+        .into_iter()
+        .max_by_key(|c| {
+            let prefer_audio_host = player.is_apple_music()
+                && (c.exe.eq_ignore_ascii_case("AMPLibraryAgent.exe")
+                    || (!c.exe.is_empty() && !c.exe.eq_ignore_ascii_case("AppleMusic.exe")));
+            (
+                c.active && c.peaking,
+                c.active,
+                c.peaking,
+                prefer_audio_host,
+                Some(c.pid) == current_pid,
+                std::cmp::Reverse(c.pid),
+            )
+        })
+}
+
+/// Resolve the active player and the exact PID to target with WASAPI process loopback.
+///
+/// Prefers the live audio session PID discovered through `IAudioSessionManager2` / `IAudioSessionEnumerator` (essential
+/// for sandboxed UWP Apple Music, where audio renders in a different process than the UI `AppleMusic.exe`), falling
+/// back to the process tree root when no audio session exists yet. Requires COM initialized on the calling thread.
+pub unsafe fn resolve_audio_target(
+    mode: PlayerMode,
+    current_pid: Option<u32>,
+    current_has_signal: bool,
+) -> Option<AudioTarget> {
+    let procs = snapshot_processes();
+    let pid_map: HashMap<u32, String> = procs.iter().map(|(exe, pid, _)| (*pid, exe.clone())).collect();
+    let find_proc = |exe_name: &str| -> Option<(u32, String)> {
+        let matching: Vec<(u32, u32)> = procs
+            .iter()
+            .filter(|(exe, _, _)| exe.eq_ignore_ascii_case(exe_name))
+            .map(|&(_, pid, parent)| (pid, parent))
+            .collect();
+        find_root(&matching).map(|pid| (pid, exe_name.to_string()))
+    };
+
+    let try_player = |player: Player, require_running_or_active_session: bool| -> Option<AudioTarget> {
+        let ui_proc = find_proc(player.exe_name());
+        let sessions = audio_sessions_with_pids(player, &pid_map);
+        let has_active_session = sessions.iter().any(|s| s.active && s.pid != 0);
+        if require_running_or_active_session && ui_proc.is_none() && !has_active_session {
+            return None;
+        }
+        let candidates: Vec<AudioSessionCandidate> = sessions
+            .iter()
+            .map(|s| AudioSessionCandidate {
+                pid: s.pid,
+                exe: s.exe.clone(),
+                active: s.active,
+                peaking: s.peak > PEAK_EPS,
+                session_id: s.session_id.clone(),
+            })
+            .collect();
+        if let Some(best) = choose_capture_session(player, &candidates, current_pid, current_has_signal) {
+            return Some(AudioTarget {
+                player,
+                pid: best.pid,
+                exe: best.exe.clone(),
+                active: best.active,
+                from_session: true,
+                session_id: best.session_id.clone(),
+            });
+        }
+        // No audio session yet (e.g. app just started and hasn't opened audio): fall back to process root.
+        let fallback = if player.is_apple_music() {
+            find_proc("AMPLibraryAgent.exe").or(ui_proc)
+        } else {
+            ui_proc
+        };
+        fallback.map(|(pid, exe)| AudioTarget {
+            player,
+            pid,
+            exe,
+            active: false,
+            from_session: false,
+            session_id: String::new(),
+        })
+    };
+
+    match mode {
+        PlayerMode::AppleMusic => try_player(Player::AppleMusic, false),
+        PlayerMode::Spotify => try_player(Player::Spotify, false),
+        PlayerMode::Auto => {
+            try_player(Player::AppleMusic, true).or_else(|| try_player(Player::Spotify, true))
+        }
+    }
+}
+
 /// Active running player and its root PID from a single process snapshot.
 pub fn resolve_root(mode: PlayerMode) -> Option<(Player, u32)> {
     let procs = snapshot_processes();
@@ -296,5 +575,102 @@ mod tests {
         assert_eq!(Player::from_id("spotify"), Some(Player::Spotify));
         assert_eq!(Player::from_u8(Player::AppleMusic.as_u8()), Some(Player::AppleMusic));
         assert_eq!(Player::from_u8(Player::Spotify.as_u8()), Some(Player::Spotify));
+    }
+
+    #[test]
+    fn matches_uwp_audio_session_metadata() {
+        assert!(session_matches_player(
+            Player::AppleMusic,
+            "AMPLibraryAgent.exe",
+            r"{0.0.0.00000000}.{dev}|\Device\HarddiskVolume3\Program Files\WindowsApps\AppleInc.AppleMusicWin_1.1792.39942.0_x64__nzyj5cx40ttqa\AMPLibraryAgent.exe%b{0}",
+            "",
+            "",
+            ""
+        ));
+        assert!(session_matches_player(
+            Player::AppleMusic,
+            "mfpmp.exe",
+            r"{0.0.0.00000000}.{dev}|#!#AppleInc.AppleMusicWin_nzyj5cx40ttqa!App%b{0}",
+            "",
+            "",
+            ""
+        ));
+        assert!(session_matches_player(
+            Player::AppleMusic,
+            "svchost.exe",
+            "",
+            "",
+            "Apple Music",
+            ""
+        ));
+        assert!(!session_matches_player(
+            Player::AppleMusic,
+            "Spotify.exe",
+            r"{0.0.0.00000000}.{dev}|\Device\HarddiskVolume3\Spotify.exe%b{0}",
+            "",
+            "",
+            ""
+        ));
+        assert!(session_matches_player(
+            Player::Spotify,
+            "Spotify.exe",
+            "",
+            "",
+            "",
+            ""
+        ));
+    }
+
+    #[test]
+    fn prefers_active_peaking_uwp_audio_session_over_ui_process() {
+        let ui = AudioSessionCandidate {
+            pid: 20248,
+            exe: "AppleMusic.exe".into(),
+            active: false,
+            peaking: false,
+            session_id: String::new(),
+        };
+        let agent_idle = AudioSessionCandidate {
+            pid: 14120,
+            exe: "AMPLibraryAgent.exe".into(),
+            active: false,
+            peaking: false,
+            session_id: String::new(),
+        };
+        let agent_active = AudioSessionCandidate {
+            pid: 14120,
+            exe: "AMPLibraryAgent.exe".into(),
+            active: true,
+            peaking: true,
+            session_id: String::new(),
+        };
+        let mf_active = AudioSessionCandidate {
+            pid: 33400,
+            exe: "mfpmp.exe".into(),
+            active: true,
+            peaking: true,
+            session_id: String::new(),
+        };
+        // Even when paused, prefer AMPLibraryAgent.exe over the UI AppleMusic.exe session.
+        assert_eq!(
+            choose_capture_session(Player::AppleMusic, &[ui.clone(), agent_idle.clone()], Some(20248), false)
+                .map(|c| c.pid),
+            Some(14120)
+        );
+        // When playback starts on another PID (e.g. mfpmp.exe or AMPLibraryAgent.exe), switch to it immediately.
+        assert_eq!(
+            choose_capture_session(Player::AppleMusic, &[ui.clone(), mf_active.clone()], Some(20248), false)
+                .map(|c| c.pid),
+            Some(33400)
+        );
+        // Once locked onto an active session delivering live signal, stay on it without flapping.
+        assert_eq!(
+            choose_capture_session(Player::AppleMusic, &[agent_active.clone(), mf_active.clone()], Some(14120), true)
+                .map(|c| c.pid),
+            Some(14120)
+        );
+        // Ignore pid 0 (system sounds).
+        let zero = AudioSessionCandidate { pid: 0, exe: String::new(), active: true, peaking: true, session_id: String::new() };
+        assert_eq!(choose_capture_session(Player::AppleMusic, &[zero], None, false), None);
     }
 }
