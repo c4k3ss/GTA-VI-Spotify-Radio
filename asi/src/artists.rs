@@ -170,7 +170,7 @@ fn find(links: &[Link], title: &str, first: &str, stale: Option<&str>) -> Option
         let mut seen: Vec<&str> = Vec::new();
         let artists: Vec<String> = links[i + 1..].iter()
             .take_while(|a| {
-                let fresh = a.value.contains("/artist/") && !seen.contains(&a.value.as_str());
+                let fresh = artist_page(&a.value) && !seen.contains(&a.value.as_str());
                 if fresh { seen.push(a.value.as_str()); }
                 fresh
             })
@@ -181,6 +181,13 @@ fn find(links: &[Link], title: &str, first: &str, stale: Option<&str>) -> Option
         if first.is_empty() || artists.iter().any(|a| a == first) || first.starts_with(a0.as_str()) { return Some((i, artists)); }
     }
     None
+}
+
+/// An artist's own page (.../artist/<id>), not a page under it: the Now Playing view's "See discography" is a link
+/// too (issue #11, v0.3.1 showed it as an artist).
+fn artist_page(value: &str) -> bool {
+    value.split_once("/artist/").map(|(_, id)| !id.is_empty() && !id.split(['?', '#']).next().unwrap_or("").contains('/'))
+        .unwrap_or(false)
 }
 
 /// The title link of the song read last, if it had this title but another album (a remix or another version played
@@ -272,6 +279,20 @@ mod tests {
         assert_eq!(stale_link(&last, "Song", ""), None); // album unknown: never refused
         let no_album = Some(("Song".to_string(), String::new(), AL.to_string()));
         assert_eq!(stale_link(&no_album, "Song", "Album 2"), None);
+    }
+
+    #[test]
+    fn album_page_repeats_and_discography() {
+        // issue #11 (v0.3.1): "Carpenter Brut, Carpenter Brut, ... & See discography"
+        let disco = format!("{AR}/discography/all");
+        let mut links = vec![l("She Rules the Ruins", AL)];
+        for _ in 0..12 { links.push(l("Carpenter Brut", AR)); }
+        links.push(l("See discography", &disco));
+        assert_eq!(find(&links, "She Rules the Ruins", "Carpenter Brut", None), Some((0, vec!["Carpenter Brut".to_string()])));
+        // "See discography" right after the only artist
+        let links = [l("Song", AL), l("Carpenter Brut", AR), l("See discography", &disco)];
+        assert_eq!(find(&links, "Song", "Carpenter Brut", None), Some((0, vec!["Carpenter Brut".to_string()])));
+        assert!(artist_page(AR) && artist_page(&format!("{AR}?si=x")) && !artist_page(&disco) && !artist_page("https://x/artist/"));
     }
 
     #[test]

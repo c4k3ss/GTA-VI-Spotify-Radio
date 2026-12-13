@@ -339,15 +339,19 @@ fn start_up() -> u32 { unsafe {
         rc => { log(&format!("icon install failed: {rc} (not retried)")); Ok(()) }
     });
     // step 4: song title + artist on the wheel
-    let (tbuf, abuf, sgen) = match songs::install(base) { Ok(x) => x, Err(e) => { log(&format!("songs: {e}")); (0, 0, 0) } };
+    let (tbuf, abuf, sgen) = match songs::install(base) {
+        Ok(x) => x,
+        Err(e) => { log(&format!("songs: {e}; no song names on the wheel, the station plays without them")); (0, 0, 0) }
+    };
     // state for the tools (same keys as tools/custom.bak.json)
     let state = format!("{{\"pid\": {}, \"image\": {}, \"R\": {}, \"clone\": {}, \"label\": {}, \"title\": {}, \"artist\": {}, \"gen\": {}, \"link\": \"dll\"}}
 ",
                         std::process::id(), base, r, clone, clone + setup::NAME_OFF, tbuf, abuf, sgen);
     let _ = std::fs::write(our_dir().join("vi_radio_state.json"), state);
     log(&format!("step 2 done: clone {clone:#x}, state file written"));
-    // step 5: the Spotify link (play/pause by station, song text, dance gate), in-process
-    if tbuf != 0 { link::start(); }
+    // step 5: the Spotify link (play/pause by station, song text, dance gate), in-process. Also without the song text:
+    // before v0.3.2-rc.4 a failed songs::install (another mod's hook in the way, issues #8/#10) left the station silent
+    link::start();
     // self-update from GitHub releases (installed copies only, see update.rs)
     update::start();
     // from here on: keep our icon in The Vault's slot (the game streams that icon in when the wheel first shows our

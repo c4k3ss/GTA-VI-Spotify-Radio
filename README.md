@@ -139,6 +139,7 @@ game by its code, so it should work on any of them. Only a real run shows it doe
 | --- | --- | --- | --- | --- |
 | larp | 1.3.0 | v0.3.2-rc.2 | Works (short session so far) | c4k3ss (maintainer) |
 | larp | 1.3.0 | v0.3.1 | Works; can crash the game after a long session (fixed in v0.3.2-rc.1) | c4k3ss (maintainer) |
+| VODKA + VISE | 0.7.0 + VISE 0.5.0 | v0.3.2-rc.4 | Works | c4k3ss (maintainer) |
 | VODKA | 0.6.3 | v0.3.2-rc.2 | Works | c4k3ss (maintainer) |
 
 **Tried it on another runtime, or a newer version of one?** [Send a test report](../../issues/new?template=layer_report.yml)

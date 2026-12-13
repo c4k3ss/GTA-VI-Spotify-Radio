@@ -12,7 +12,9 @@
 //! so each song gets its own key: base + (generation % 64). tools/radio_link.py bumps the u32 generation at data+0x40
 //! after writing new text; the lookup accepts all 64 keys of each range (old keys the UI still holds resolve too).
 //! Every detour is a plain `jmp` into a Rust function (no stub frames), and the original runs through a trampoline of
-//! its own displaced prologue, so stack walks and exceptions see only real frames.
+//! its own displaced prologue, so stack walks and exceptions see only real frames. Another mod may hook the text lookup
+//! first (VISE's core does, issues #8/#10): ours then goes in front of its hook (hook::detour). If a hook cannot go in
+//! at all, the station still plays (lib.rs starts the link anyway), only without the song's name.
 use crate::game::*;
 use crate::{hook, log};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
@@ -43,7 +45,7 @@ pub static ARTIST_BUF: AtomicUsize = AtomicUsize::new(0);
 static ORIG_TITLE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_ARTIST: AtomicUsize = AtomicUsize::new(0);
 static ORIG_RESOLVE: AtomicUsize = AtomicUsize::new(0);
-static PATCHES: Mutex<Vec<(usize, Vec<u8>)>> = Mutex::new(Vec::new());
+static PATCHES: Mutex<Vec<(usize, Vec<u8>, Vec<u8>)>> = Mutex::new(Vec::new());
 static GEN: AtomicUsize = AtomicUsize::new(0);
 
 unsafe fn gen() -> u32 { let g = GEN.load(Ordering::Relaxed); if g == 0 { 0 } else { std::ptr::read_volatile(g as *const u32) % NKEYS } }
@@ -121,7 +123,6 @@ pub unsafe fn install(image: usize) -> Result<(usize, usize, usize), String> {
     TITLE_KEY.store(joaat("vi_radio_song_title") as usize, Ordering::SeqCst);
     ARTIST_KEY.store(joaat("vi_radio_song_artist") as usize, Ordering::SeqCst);
     TITLE_OBJ.store(tobj, Ordering::SeqCst); ARTIST_OBJ.store(aobj, Ordering::SeqCst); GEN.store(data + GEN_OFF, Ordering::SeqCst);
-    TITLE_BUF.store(tbuf, Ordering::SeqCst); ARTIST_BUF.store(abuf, Ordering::SeqCst);
     // code: trampolines + thunks within rel32 reach of the image
     let page = hook::near_page(image).ok_or("no free page near the image")?;
     let mut at = page;
@@ -129,6 +130,8 @@ pub unsafe fn install(image: usize) -> Result<(usize, usize, usize), String> {
     hook::detour(&mut at, image + FN_TEXT_RESOLVE, &PRO_RESOLVE, resolve_hook as *const () as usize, false, &ORIG_RESOLVE, &PATCHES)?;
     hook::detour(&mut at, image + FN_TITLE_KEY, &PRO_KEY, title_key_hook as *const () as usize, false, &ORIG_TITLE, &PATCHES)?;
     hook::detour(&mut at, image + FN_ARTIST_KEY, &PRO_KEY, artist_key_hook as *const () as usize, false, &ORIG_ARTIST, &PATCHES)?;
+    // only now: a failed install must not count as done (the check at the top)
+    TITLE_BUF.store(tbuf, Ordering::SeqCst); ARTIST_BUF.store(abuf, Ordering::SeqCst);
     log(&format!("songs: hooks in (title keys {:#010x}+0..{NKEYS}, artist keys {:#010x}+0..{NKEYS}); buffers title {tbuf:#x} artist {abuf:#x}, generation {:#x}",
         TITLE_KEY.load(Ordering::SeqCst), ARTIST_KEY.load(Ordering::SeqCst), data + GEN_OFF));
     Ok((tbuf, abuf, data + GEN_OFF))
