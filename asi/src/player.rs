@@ -113,6 +113,11 @@ mod live {
                  props.Title().unwrap(), props.Artist().unwrap(), props.AlbumTitle().unwrap(), props.TrackNumber().unwrap_or(-1));
         let root = crate::beat::player_root().unwrap_or_else(|| panic!("no {} process", p.exe));
         println!("{} audio from the process tree of pid {root} ({} processes named so)", p.name, crate::inject::spotify_pids().len());
+        // the volume inject.rs lowers while the station plays: read only here
+        let vols = unsafe { crate::inject::spotify_sessions() };
+        let levels: Vec<String> = vols.iter().map(|v| unsafe { v.GetMasterVolume() }.map_or("?".into(), |x| format!("{x:.2}"))).collect();
+        println!("{} audio sessions with a volume: {} [{}]", p.name, vols.len(), levels.join(" "));
+        assert!(!vols.is_empty(), "no audio session of {} to lower", p.exe);
         crate::beat::start();
         let t0 = std::time::Instant::now();
         while t0.elapsed() < std::time::Duration::from_secs(15) && crate::beat::current().is_none() {

@@ -530,7 +530,7 @@ pub(crate) fn spotify_pids() -> Vec<u32> {
 }
 
 /// Every audio session of a Spotify process on every active output device.
-unsafe fn spotify_sessions() -> Vec<ISimpleAudioVolume> {
+pub(crate) unsafe fn spotify_sessions() -> Vec<ISimpleAudioVolume> {
     let pids = spotify_pids();
     let mut out = Vec::new();
     if pids.is_empty() { return out; }
