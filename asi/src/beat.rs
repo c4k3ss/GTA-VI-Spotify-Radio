@@ -21,7 +21,10 @@ use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, IAgileObject, IAgileObject_Impl, COINIT_MULTITHREADED};
 use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
-use windows_sys::Win32::System::Threading::{CreateEventW, GetCurrentThreadId, OpenProcess, SetEvent, WaitForSingleObject, PROCESS_SYNCHRONIZE};
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, GetCurrentThread, GetCurrentThreadId, OpenProcess, SetEvent, SetThreadPriority, WaitForSingleObject,
+    PROCESS_SYNCHRONIZE, THREAD_PRIORITY_ABOVE_NORMAL,
+};
 
 const SR: u32 = 48000;
 const N: usize = 1024;           // FFT size (21 ms)
@@ -156,7 +159,11 @@ fn nap(ms: u64) -> bool {
 
 fn run() {
     let _dead = DeadOnPanic;
-    unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
+    // Stay ahead of 20 FPS city render spikes so WASAPI loopback packets drain smoothly into the 180 ms ring.
+    unsafe {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
     let mode = crate::player::configured_mode();
     let mut dsp = Dsp::new();
     let mut last_err = String::new();
@@ -303,8 +310,9 @@ unsafe fn capture_with(player: Player, mode: PlayerMode, pid: u32, proc_h: usize
     // would not hold; float keeps it exact
     let fmt = WAVEFORMATEX { wFormatTag: 3 /* WAVE_FORMAT_IEEE_FLOAT */, nChannels: 2, nSamplesPerSec: SR, nAvgBytesPerSec: SR * 8,
                              nBlockAlign: 8, wBitsPerSample: 32, cbSize: 0 };
+    // 300 ms WASAPI engine buffer absorbs OS/game scheduling jitter before packets reach our 180 ms ring.
     client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-        2_000_000, 0, &fmt, None).map_err(|e| format!("Initialize: {e}"))?;
+        3_000_000, 0, &fmt, None).map_err(|e| format!("Initialize: {e}"))?;
     client.SetEventHandle(HANDLE(ev as *mut _)).map_err(|e| format!("SetEventHandle: {e}"))?;
     let cap: IAudioCaptureClient = client.GetService().map_err(|e| format!("GetService: {e}"))?;
     client.Start().map_err(|e| format!("Start: {e}"))?;

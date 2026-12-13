@@ -30,6 +30,7 @@ pub mod link;
 pub mod artists;
 pub mod dance;
 pub mod beat;
+pub mod dsp;
 pub mod inject;
 pub mod loud;
 pub mod diag;
