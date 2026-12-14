@@ -216,7 +216,8 @@ mod live {
         let sessions = mgr.GetSessions().unwrap();
         for i in 0..sessions.Size().unwrap() {
             let s = sessions.GetAt(i).unwrap();
-            if !s.SourceAppUserModelId().unwrap().to_string().to_lowercase().contains("spotify") { continue; }
+            let id = s.SourceAppUserModelId().unwrap().to_string();
+            if !(crate::player::Player::AppleMusic.matches_aumid(&id) || crate::player::Player::Spotify.matches_aumid(&id)) { continue; }
             let p = s.TryGetMediaPropertiesAsync().unwrap().join().unwrap();
             let t0 = std::time::Instant::now();
             let (raw, stream) = super::thumbnail(&p).unwrap().expect("a thumbnail");
@@ -229,6 +230,6 @@ mod live {
             if let (Some(px), Ok(out)) = (px, std::env::var("VI_ART_OUT")) { std::fs::write(out, px).unwrap(); }
             return;
         }
-        println!("Spotify not running");
+        println!("Neither Apple Music nor Spotify is running");
     }
 }
