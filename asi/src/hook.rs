@@ -225,6 +225,31 @@ pub unsafe fn detour(at: &mut usize, site: usize, prologue: &[u8], hook_fn: usiz
     Ok(to)
 }
 
+/// Replace a whole leaf function by `hook_fn`, which must do everything the function did (there is no trampoline back
+/// into it). The function's `len` bytes are checked first against their SHA-256 (a build check: a function that differs
+/// in any byte is not ours to replace; the repo holds no game code, only the hash); only its first 5 bytes then become a
+/// jump to an entry thunk (`mov rax, hook_fn; jmp rax`) at `*at`. For functions whose prologue cannot be moved (a short
+/// jump in it). Another mod's hook at the site fails the check: nothing is changed then. Recorded in `patches` as
+/// `detour` does, so `undo_detours` puts the 5 bytes back.
+pub unsafe fn replace(at: &mut usize, site: usize, len: usize, sha256: &[u8; 32], hook_fn: usize,
+                      patches: &std::sync::Mutex<Vec<(usize, Vec<u8>, Vec<u8>)>>) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    if len < 5 { return Err(format!("site {site:#x}: a function of {len} bytes is too short to replace")); }
+    if !crate::probe::readable(site, len) { return Err(format!("site {site:#x} is not readable")); }
+    let cur = std::slice::from_raw_parts(site as *const u8, len).to_vec();
+    if Sha256::digest(&cur)[..] != sha256[..] {
+        return Err(format!("site {site:#x} is not the expected function (its {len} bytes hash otherwise; first bytes {:02x?})", &cur[..len.min(8)]));
+    }
+    let body = cur;
+    let thunk = *at;
+    let mut t: Vec<u8> = vec![0x48, 0xb8]; t.extend_from_slice(&(hook_fn as u64).to_le_bytes()); t.extend_from_slice(&[0xff, 0xe0]);
+    std::ptr::copy_nonoverlapping(t.as_ptr(), thunk as *mut u8, t.len());
+    *at = thunk + ((t.len() + 15) & !15);
+    patch_n(site, &body[..5], &jmp_rel32(site, thunk, 5)).map_err(|now| format!("site {site:#x} has unexpected bytes {now:02x?}"))?;
+    patches.lock().unwrap().push((site, body[..5].to_vec(), body[..5].to_vec()));
+    Ok(())
+}
+
 /// Undo detours recorded by `detour` (last first), then give in-flight calls time to leave our code. Where another
 /// mod's hook was under ours and that mod has taken it out since (its function's own bytes are back), nothing is put
 /// back: its jump would lead into code that may be gone.
@@ -380,6 +405,35 @@ mod tests {
             }
             assert!(mine.lock().unwrap().is_empty());
             assert!(other.lock().unwrap().is_empty());
+        }
+    }
+
+    extern "system" fn plus_2000(x: u32) -> u32 { x + 2000 }
+
+    /// `replace`: the whole body is checked, 5 bytes become our jump, undo puts them back; a body that differs anywhere
+    /// (here: its last byte) is left alone.
+    #[test]
+    fn whole_functions_are_replaced_only_when_they_match() {
+        unsafe {
+            let p = page();
+            let mut at = near_page(p).expect("near page");
+            let mine: Patches = Mutex::new(Vec::new());
+            let f = p + 0x40;
+            game_fn(f);
+            let body = bytes(f, PRO.len() + BODY.len());
+            let sha: [u8; 32] = { use sha2::{Digest, Sha256}; Sha256::digest(&body).into() };
+            replace(&mut at, f, body.len(), &sha, addr(plus_2000), &mine).expect("replace");
+            assert_eq!(*(f as *const u8), 0xe9);
+            assert_eq!(bytes(f + 5, body.len() - 5), &body[5..]);
+            assert_eq!(call(f, 5), 2005);
+            assert_eq!(undo_detours(&mine), 1);
+            assert_eq!(bytes(f, body.len()), body);
+            assert_eq!(call(f, 5), 1005);
+            put(f + body.len() - 1, &[0xcc]); // one byte changed (its last): another function
+            assert!(replace(&mut at, f, body.len(), &sha, addr(plus_2000), &mine).is_err());
+            put(f + body.len() - 1, &body[body.len() - 1..]);
+            assert_eq!(bytes(f, body.len()), body);
+            assert!(mine.lock().unwrap().is_empty());
         }
     }
 
