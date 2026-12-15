@@ -22,3 +22,7 @@
 !/tools/
 /tools/*
 !/tools/make_icon.py
+!/tools/linux/
+/tools/linux/*
+!/tools/linux/vi_radio.py
+!/tools/linux/README.md

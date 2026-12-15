@@ -147,6 +147,11 @@ impl Link {
 }
 
 fn run() {
+    #[cfg(feature = "linux-proton")]
+    if let Some(dir) = std::env::var_os("LARP_SPOTIFY_BRIDGE") {
+        pipewire(std::path::Path::new(&dir));
+        return;
+    }
     // Core Audio (inject.rs, Spotify's session volume) needs COM on this thread; WinRT works in the same MTA
     unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED); }
     let toml = std::fs::read_to_string(crate::our_dir().join("vi_radio.toml")).unwrap_or_default();
@@ -263,10 +268,66 @@ fn game_plays_us() -> bool {
     plays
 }
 
-/// Our station plays for the player (driver or passenger, or on the headphones) with the radio on, the game goes on
-/// playing it after that (OWN_AT_MS), or (world_radios) the game plays it at any receiver. Same answer as tick() gives;
-/// reads only (and the game's own vehicle -> emitter lookup, see game::player_station).
+#[cfg(feature = "linux-proton")]
+fn pipewire(dir: &std::path::Path) {
+    let config=std::fs::read_to_string(crate::our_dir().join("vi_radio.toml")).unwrap_or_default();
+    WORLD_RADIOS.store(toml_bool(&config,"world_radios").unwrap_or(false), Ordering::Relaxed);
+    if toml_bool(&config,"controller_skip").unwrap_or(true) { crate::pad::start(); }
+    let (mut next,mut prev)=(0u32,0u32);
+    let mut last=String::new();
+    let mut left=None;
+    let mut active=false;
+    let mut last_report=Instant::now();
+    let request=dir.join("request");
+    let tmp=dir.join("request.tmp");
+    log("link: Linux MPRIS controller ready");
+    while !STOP.load(Ordering::SeqCst) {
+        let want=check_station(true);
+        if want { left=None; }
+        else if active && left.is_none() {left=Some(Instant::now());}
+        let play=want || left.is_some_and(|t| t.elapsed()<GRACE);
+        let feed=play && crate::inject::installed() && crate::beat::available();
+        crate::inject::pipewire_feed(feed);
+        if want != active {
+            log(&format!("link: Spotify station={want} game_audio={feed}"));
+            active=want;
+        }
+        for (at,k) in crate::pad::take() {
+            if want && crate::pad::fresh(at) {
+                match k {crate::pad::Skip::Next=>next+=1,crate::pad::Skip::Previous=>prev+=1}
+            }
+        }
+        let command=format!("{} {} {next} {prev}",play as u8,feed as u8);
+        if let Err(e)=std::fs::write(&tmp,command).and_then(|_|std::fs::rename(&tmp,&request)) {
+            if last_report.elapsed().as_secs()>5 {log(&format!("MPRIS: {e}"));last_report=Instant::now();}
+        }
+        if let Ok(state)=std::fs::read_to_string(dir.join("state")) {
+            let mut lines=state.lines();
+            crate::dance::MUSIC.store(play && lines.next()==Some("1"),Ordering::Relaxed);
+            let title=lines.next().unwrap_or_default();
+            let artist=lines.next().unwrap_or_default();
+            let key=format!("{title} / {artist}");
+            if !title.is_empty() && last!=key {
+                let song=song_text(title,artist,None);
+                unsafe {songs::set_song(&song.0,&song.1);}
+                log(&format!("link: song text -> {key}"));
+                last=key;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    crate::inject::pipewire_feed(false);
+    let _=std::fs::remove_file(request);
+    crate::pad::stop();
+}
+
+/// Read-only check for the Windows controller between ticks.
 fn want_now() -> bool {
+    check_station(false)
+}
+
+/// The Proton controller uses this as its tick and commits own-radio credit.
+fn check_station(commit: bool) -> bool {
     let image = crate::image_base();
     if image == 0 { return false; }
     let r = radio_object(image);
@@ -277,7 +338,12 @@ fn want_now() -> bool {
     let by_radio = on && cur == clone;
     let other = on && cur != 0 && cur != clone;
     let (now, prev) = (uptime_ms(), TICK_AT_MS.load(Ordering::Relaxed));
-    let own = own_alive(own_credit(by_radio, other, plays, OWN_AT_MS.load(Ordering::Relaxed), prev, now), prev, now);
+    let credit=own_credit(by_radio, other, plays, OWN_AT_MS.load(Ordering::Relaxed), prev, now);
+    if commit {
+        OWN_AT_MS.store(credit,Ordering::Relaxed);
+        TICK_AT_MS.store(now,Ordering::Relaxed);
+    }
+    let own = own_alive(credit, prev, now);
     by_radio || game_counts(plays, own, WORLD_RADIOS.load(Ordering::Relaxed))
 }
 

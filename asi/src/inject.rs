@@ -252,6 +252,31 @@ pub fn take_overlap() -> Option<String> {
 
 pub fn installed() -> bool { INSTALLED.load(Ordering::SeqCst) }
 pub fn feeding() -> bool { FEED.load(Ordering::Relaxed) }
+#[cfg(feature = "linux-proton")]
+pub fn pipewire_feed(on: bool) {
+    // The virtual output is already isolated; no Windows mixer attenuation.
+    FEED.store(on, Ordering::Release);
+}
+
+#[cfg(feature = "linux-proton")]
+#[test]
+#[ignore = "requires the running Linux Spotify bridge"]
+fn pipewire_audio_test() {
+    let dir=std::path::PathBuf::from(std::env::var_os("LARP_SPOTIFY_BRIDGE").unwrap());
+    crate::beat::start();
+    pipewire_feed(true);
+    std::fs::write(dir.join("request"),"1 1 0 0").unwrap();
+    let mut blk=[0f32;FRAMES*3];
+    let mut heard=0;
+    for _ in 0..360 {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        unsafe { build(&mut blk); }
+        if blk.iter().any(|x| x.abs()>0.0001) {heard+=1;}
+    }
+    crate::beat::stop();
+    println!("non-silent mixer blocks: {heard}");
+    assert!(heard>20);
+}
 /// Spotify was just lowered (Some(true)) or put back (Some(false)) since the last call; for diag.rs.
 pub fn take_volume_event() -> Option<bool> {
     match VOL_EVENT.swap(0, Ordering::Relaxed) { 1 => Some(true), 2 => Some(false), _ => None }
