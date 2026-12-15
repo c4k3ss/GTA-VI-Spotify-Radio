@@ -165,8 +165,9 @@ VODKA have been tried.
 with your `vi_radio.log`. A working run helps as much as a broken one. The first report for each runtime or runtime
 version gets a row here, with your GitHub name and a link to your report.
 
-**Linux** (through Wine or Proton): untested, and unlikely to work, since the mod finds Spotify through Windows' own
-media controls and the Windows Spotify app.
+**Linux / Proton (experimental fork):** [Build and launch with the optional MPRIS and PipeWire bridge](tools/linux/README.md).
+In-car audio was tested on CachyOS with LarpCity v1.3.1-linux, Proton Experimental and the native Spotify desktop client.
+The default build still uses Windows media controls.
 
 ## What It Touches
 

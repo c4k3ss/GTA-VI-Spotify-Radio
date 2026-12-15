@@ -7,6 +7,8 @@ license = "MIT"
 repository = "https://github.com/c4k3ss/GTA-VI-Spotify-Radio"
 
 [features]
+# Opt-in host bridge for the Windows DLL running under Proton.
+linux-proton = []
 # research exports for tools/inject.py `call` (memory dumps, text/native logs, watchpoints, the mixer recorder)
 dev = []
 
