@@ -10,7 +10,8 @@
 //! the fake stream's tempo (+0x360) and beat offset (+0x364).
 //! Unload: stop() waits for the thread; called from vi_link_stop before FreeLibrary.
 use crate::log;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use crate::player::{Player, PlayerMode};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -20,8 +21,10 @@ use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, IAgileObject, IAgileObject_Impl, COINIT_MULTITHREADED};
 use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
-use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
-use windows_sys::Win32::System::Threading::{CreateEventW, GetCurrentThreadId, OpenProcess, SetEvent, WaitForSingleObject, PROCESS_SYNCHRONIZE};
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, GetCurrentThread, GetCurrentThreadId, OpenProcess, SetEvent, SetThreadPriority, WaitForSingleObject,
+    PROCESS_SYNCHRONIZE, THREAD_PRIORITY_ABOVE_NORMAL,
+};
 
 const SR: u32 = 48000;
 const N: usize = 1024;           // FFT size (21 ms)
@@ -47,6 +50,7 @@ static THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 /// Spotify (it would be heard nowhere); it is heard from the desktop instead.
 static DEAD: AtomicBool = AtomicBool::new(false);
 static CAPTURE_READY: AtomicBool = AtomicBool::new(false);
+static CAPTURE_PLAYER: AtomicU8 = AtomicU8::new(0);
 // An activation may finish after our 30s wait expires. Its callback owns the event and keeps unload blocked.
 static ACTIVATIONS: AtomicU32 = AtomicU32::new(0);
 // Once an activation is abandoned or finalized off-thread, COM cleanup may still execute DLL code after a count
@@ -57,12 +61,27 @@ const RESTARTS: u32 = 3;
 
 pub fn available() -> bool { CAPTURE_READY.load(Ordering::SeqCst) && !DEAD.load(Ordering::SeqCst) }
 
-struct CaptureReady<'a>(&'a AtomicBool);
+/// True when process loopback capture is live specifically for `player` (so link.rs never lowers a player before its
+/// own capture is feeding the game).
+pub fn available_for(player: Player) -> bool {
+    available() && CAPTURE_PLAYER.load(Ordering::SeqCst) == player.as_u8()
+}
+
+struct CaptureReady<'a> { ready: &'a AtomicBool, player: Option<&'a AtomicU8> }
 impl<'a> CaptureReady<'a> {
-    fn new(ready: &'a AtomicBool) -> Self { ready.store(true, Ordering::SeqCst); Self(ready) }
+    #[cfg(test)]
+    fn new(ready: &'a AtomicBool) -> Self { ready.store(true, Ordering::SeqCst); Self { ready, player: None } }
+    fn for_player(ready: &'a AtomicBool, slot: &'a AtomicU8, player: Player) -> Self {
+        slot.store(player.as_u8(), Ordering::SeqCst);
+        ready.store(true, Ordering::SeqCst);
+        Self { ready, player: Some(slot) }
+    }
 }
 impl Drop for CaptureReady<'_> {
-    fn drop(&mut self) { self.0.store(false, Ordering::SeqCst); }
+    fn drop(&mut self) {
+        self.ready.store(false, Ordering::SeqCst);
+        if let Some(slot) = self.player { slot.store(0, Ordering::SeqCst); }
+    }
 }
 
 fn activations_idle() -> bool { ACTIVATIONS.load(Ordering::SeqCst) == 0 }
@@ -103,6 +122,7 @@ pub fn start() {
     STOP.store(false, Ordering::SeqCst);
     DEAD.store(false, Ordering::SeqCst);
     CAPTURE_READY.store(false, Ordering::SeqCst);
+    CAPTURE_PLAYER.store(0, Ordering::SeqCst);
     match std::thread::Builder::new().name("vi_radio beat".into()).spawn(run) {
         Ok(h) => { *t = Some(h); log("beat: thread started"); }
         Err(e) => log(&format!("beat: thread spawn failed: {e}")),
@@ -139,21 +159,49 @@ fn nap(ms: u64) -> bool {
 
 fn run() {
     let _dead = DeadOnPanic;
-    unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
+    // Stay ahead of 20 FPS city render spikes so WASAPI loopback packets drain smoothly into the 180 ms ring.
+    unsafe {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+    let mode = crate::player::configured_mode();
     let mut dsp = Dsp::new();
     let mut last_err = String::new();
-    let mut announced = 0u32;
+    let mut announced: Option<Option<(Player, u32)>> = None;
     let mut restarts = 0u32;
     while !STOP.load(Ordering::SeqCst) {
-        let Some(pid) = spotify_root() else {
-            if announced != 1 { log("beat: Spotify is not running; waiting"); announced = 1; }
+        let Some(target) = (unsafe { crate::player::resolve_audio_target(mode, None, false) }) else {
+            if announced != Some(None) {
+                let waiting = match mode {
+                    PlayerMode::AppleMusic => "Apple Music",
+                    PlayerMode::Spotify => "Spotify",
+                    PlayerMode::Auto => "Apple Music or Spotify",
+                };
+                log(&format!("beat: {waiting} is not running; waiting"));
+                announced = Some(None);
+            }
             if !nap(2000) { break; }
             continue;
         };
-        if announced != pid { log(&format!("beat: capturing Spotify's audio (process tree of pid {pid})")); announced = pid; }
+        let (player, pid) = (target.player, target.pid);
+        if announced != Some(Some((player, pid))) {
+            let src = if target.from_session {
+                if target.active { "active audio session" } else { "audio session" }
+            } else {
+                "process tree"
+            };
+            let exe = if target.exe.is_empty() { player.exe_name() } else { target.exe.as_str() };
+            let sid = target.session_id.rsplit('|').next().unwrap_or("");
+            if sid.is_empty() {
+                log(&format!("beat: capturing {}'s audio (pid {pid}, {exe}, {src})", player.display_name()));
+            } else {
+                log(&format!("beat: capturing {}'s audio (pid {pid}, {exe}, {src}, sid={sid})", player.display_name()));
+            }
+            announced = Some(Some((player, pid)));
+        }
         // a panic in here (logged by the hook) drops the capture's COM objects on the way out; the tracker it left
         // half-updated is replaced
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { capture(pid, &mut dsp) })) {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { capture(player, mode, pid, &mut dsp) })) {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
                 if e != last_err { log(&format!("beat: capture error: {e}")); last_err = e; }
@@ -163,7 +211,7 @@ fn run() {
                 restarts += 1;
                 if restarts > RESTARTS {
                     DEAD.store(true, Ordering::SeqCst);
-                    log("beat: capture stopped after repeated bugs; Spotify is heard from the desktop, not through the game");
+                    log(&format!("beat: capture stopped after repeated bugs; {} is heard from the desktop, not through the game", player.display_name()));
                     break;
                 }
                 log(&format!("beat: capture restarted after the bug above ({restarts} of {RESTARTS})"));
@@ -173,27 +221,6 @@ fn run() {
         }
     }
     unsafe { CoUninitialize(); }
-}
-
-/// The Spotify.exe whose parent is not a Spotify.exe (its tree holds the audio).
-fn spotify_root() -> Option<u32> {
-    let mut procs: Vec<(u32, u32)> = Vec::new();
-    unsafe {
-        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snap as isize == -1 { return None; }
-        let mut e: PROCESSENTRY32W = std::mem::zeroed();
-        e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-        let mut ok = Process32FirstW(snap, &mut e) != 0;
-        while ok {
-            let n = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
-            if String::from_utf16_lossy(&e.szExeFile[..n]).eq_ignore_ascii_case("Spotify.exe") {
-                procs.push((e.th32ProcessID, e.th32ParentProcessID));
-            }
-            ok = Process32NextW(snap, &mut e) != 0;
-        }
-        CloseHandle(snap);
-    }
-    procs.iter().find(|(_, parent)| !procs.iter().any(|(p, _)| p == parent)).map(|(p, _)| *p)
 }
 
 /// Shared by the waiting capture thread and the COM completion handler. A late callback still owns a valid event.
@@ -236,13 +263,15 @@ impl IAgileObject_Impl for Done_Impl {}
 #[repr(C)]
 struct BlobVariant { vt: u16, r1: u16, r2: u16, r3: u16, cb: u32, _pad: u32, p: *const u8 }
 
-/// Capture until Spotify exits, an error happens or stop() is called.
-unsafe fn capture(pid: u32, dsp: &mut Dsp) -> Result<(), String> {
+/// Capture until the target player exits, its UWP audio session moves to another PID, `auto` switches to a
+/// higher-priority player, an error happens or stop() is called.
+unsafe fn capture(player: Player, mode: PlayerMode, pid: u32, dsp: &mut Dsp) -> Result<(), String> {
+    // Protected media processes (e.g. mfpmp.exe) may deny PROCESS_SYNCHRONIZE while still allowing process loopback;
+    // keep going with proc_h = 0 and rely on audio-session polling to notice exit/retargeting.
     let proc_h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
-    if proc_h.is_null() { return Err(format!("OpenProcess({pid}) failed")); }
     let ev = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
     let _close = Handles([ev, proc_h]); // also when a panic leaves capture_with (run restarts the capture)
-    capture_with(pid, proc_h as usize, ev as usize, dsp)
+    capture_with(player, mode, pid, proc_h as usize, ev as usize, dsp)
 }
 
 /// Closes capture()'s handles on every way out of it.
@@ -251,7 +280,7 @@ impl Drop for Handles {
     fn drop(&mut self) { for &h in &self.0 { if !h.is_null() { unsafe { CloseHandle(h); } } } }
 }
 
-unsafe fn capture_with(pid: u32, proc_h: usize, ev: usize, dsp: &mut Dsp) -> Result<(), String> {
+unsafe fn capture_with(player: Player, mode: PlayerMode, pid: u32, proc_h: usize, ev: usize, dsp: &mut Dsp) -> Result<(), String> {
     if ev == 0 { return Err("CreateEvent failed".into()); }
     let activation = Activation::new()?;
     let done = activation.event;
@@ -281,18 +310,49 @@ unsafe fn capture_with(pid: u32, proc_h: usize, ev: usize, dsp: &mut Dsp) -> Res
     // would not hold; float keeps it exact
     let fmt = WAVEFORMATEX { wFormatTag: 3 /* WAVE_FORMAT_IEEE_FLOAT */, nChannels: 2, nSamplesPerSec: SR, nAvgBytesPerSec: SR * 8,
                              nBlockAlign: 8, wBitsPerSample: 32, cbSize: 0 };
+    // 300 ms WASAPI engine buffer absorbs OS/game scheduling jitter before packets reach our 180 ms ring.
     client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-        2_000_000, 0, &fmt, None).map_err(|e| format!("Initialize: {e}"))?;
+        3_000_000, 0, &fmt, None).map_err(|e| format!("Initialize: {e}"))?;
     client.SetEventHandle(HANDLE(ev as *mut _)).map_err(|e| format!("SetEventHandle: {e}"))?;
     let cap: IAudioCaptureClient = client.GetService().map_err(|e| format!("GetService: {e}"))?;
     client.Start().map_err(|e| format!("Start: {e}"))?;
-    let _ready = CaptureReady::new(&CAPTURE_READY); // cleared on errors, normal exit and panic
+    log(&format!(
+        "beat: WASAPI loopback started ({SR} Hz, 2ch f32, autoconvert) for {} pid {pid}",
+        player.display_name()
+    ));
+    let _ready = CaptureReady::for_player(&CAPTURE_READY, &CAPTURE_PLAYER, player); // cleared on errors, normal exit and panic
     let mut res = Ok(());
     let mut mono: Vec<f32> = Vec::with_capacity(4096);
     let mut stereo: Vec<f32> = Vec::with_capacity(8192);
     let mut around = Around::new(crate::inject::capture_gain(), crate::inject::volume_gen());
+    let mut last_switch_check = Instant::now();
+    let mut last_signal: Option<Instant> = None;
     while !STOP.load(Ordering::SeqCst) {
-        if WaitForSingleObject(proc_h as _, 0) == WAIT_OBJECT_0 { log("beat: Spotify exited"); break; }
+        if proc_h != 0 && WaitForSingleObject(proc_h as _, 0) == WAIT_OBJECT_0 {
+            log(&format!("beat: {} pid {pid} exited", player.display_name()));
+            break;
+        }
+        if last_switch_check.elapsed() >= Duration::from_millis(500) {
+            last_switch_check = Instant::now();
+            let has_signal = last_signal.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+            match crate::player::resolve_audio_target(mode, Some(pid), has_signal) {
+                Some(next) if next.player != player => {
+                    log(&format!("beat: {} detected; switching audio capture from {}", next.player.display_name(), player.display_name()));
+                    break;
+                }
+                Some(next) if next.pid != pid && next.from_session => {
+                    let exe = if next.exe.is_empty() { next.player.exe_name() } else { next.exe.as_str() };
+                    let st = if next.active { "active" } else { "inactive" };
+                    log(&format!("beat: {} audio session on pid {} ({exe}, {st}); switching capture from pid {pid}", player.display_name(), next.pid));
+                    break;
+                }
+                None if proc_h == 0 => {
+                    log(&format!("beat: {} audio session ended", player.display_name()));
+                    break;
+                }
+                _ => {}
+            }
+        }
         WaitForSingleObject(ev as _, 100);
         loop {
             let n = match cap.GetNextPacketSize() { Ok(n) => n, Err(e) => { res = Err(format!("GetNextPacketSize: {e}")); break; } };
@@ -300,23 +360,25 @@ unsafe fn capture_with(pid: u32, proc_h: usize, ev: usize, dsp: &mut Dsp) -> Res
             let (mut data, mut frames, mut flags, mut qpc) = (std::ptr::null_mut::<u8>(), 0u32, 0u32, 0u64);
             if let Err(e) = cap.GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut qpc)) { res = Err(format!("GetBuffer: {e}")); break; }
             mono.clear();
-            let comp = crate::inject::capture_gain(); // 1, or 1/V_LOW while Spotify is lowered
+            let comp = crate::inject::capture_gain(); // 1, or 1/V_LOW while the player is lowered
             let now = now_s();
             let around_line; // logged after the buffer is released (the log writes a file)
+            let discont = flags & (AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32) != 0;
             if flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data.is_null() {
                 mono.resize(frames as usize, 0.0);
                 around_line = around.push(None, frames as usize, comp, crate::inject::volume_gen());
-                crate::inject::push(None, frames as usize, now);
+                crate::inject::push(None, frames as usize, now, discont);
             } else {
                 let s = std::slice::from_raw_parts(data as *const f32, frames as usize * 2);
                 clean_samples(s, &mut stereo);
+                if stereo.iter().any(|&x| x.abs() > 1e-7) { last_signal = Some(Instant::now()); }
                 mono.extend(stereo.chunks_exact(2).map(|c| (c[0] * 0.5 + c[1] * 0.5) * comp));
                 around_line = around.push(Some(&stereo), frames as usize, comp, crate::inject::volume_gen());
-                crate::inject::push(Some(&stereo), frames as usize, now);
+                crate::inject::push(Some(&stereo), frames as usize, now, discont);
             }
             let _ = cap.ReleaseBuffer(frames);
             if let Some(l) = around_line { log(&l); }
-            dsp.push(&mono, qpc as f64 * 1e-7, flags & (AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32) != 0);
+            dsp.push(&mono, qpc as f64 * 1e-7, discont);
         }
         if res.is_err() { break; }
     }

@@ -17,6 +17,7 @@
 //! Unload: tools/inject.py calls vi_link_stop first, which waits until the thread has fully exited; DLL code must not
 //! be running on any thread when FreeLibrary unmaps it.
 use crate::game::*;
+use crate::player::{Player, PlayerMode};
 use crate::{log, songs};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -95,6 +96,10 @@ fn status_name(s: Status) -> &'static str {
 }
 
 struct Link {
+    mode: PlayerMode,
+    active_player: Option<Player>,
+    station_player: Player,
+    files_started: bool,
     vol: crate::inject::SpotifyVolume,
     last_stats: Instant,
     left_at: Option<Instant>, // the player left our station while Spotify played for it
@@ -118,6 +123,8 @@ struct Link {
     pause_on_start: bool,           // vi_radio.toml, default true
     start_check: Option<Instant>,   // pause_on_start: the one look at Spotify at game start is still due (until then)
     was_playing: bool,              // Spotify was already playing when our station took it
+    user_paused: bool,              // explicitly paused via Play/Pause shortcut while tuned to our station
+    last_shuffle: bool,             // fallback shuffle state when SMTC does not expose IsShuffleActive
     loud: crate::loud::Loud,        // local files at the loudness of streamed songs
     local: Option<bool>,            // the song is a local file (None: not known yet)
     local_until: Option<Instant>,   // look for a local file's bar until then
@@ -150,32 +157,41 @@ fn run() {
     // Core Audio (inject.rs, Spotify's session volume) needs COM on this thread; WinRT works in the same MTA
     unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED); }
     let toml = std::fs::read_to_string(crate::our_dir().join("vi_radio.toml")).unwrap_or_default();
+    let mode = crate::player::configured_mode();
+    let initial_player = crate::player::initial_player(mode);
     let lufs = toml_num(&toml, "local_files_lufs").filter(|v| (-30.0..=-5.0).contains(v)).unwrap_or(-14.0);
     let loud = crate::loud::Loud::new(toml_bool(&toml, "normalize_local_files").unwrap_or(true), lufs);
-    let mut l = Link { vol: crate::inject::SpotifyVolume::new(), last_stats: Instant::now(), left_at: None, last_want: false,
+    let mut l = Link { mode, active_player: crate::player::resolve_running(mode), station_player: initial_player,
+                       files_started: false,
+                       vol: crate::inject::SpotifyVolume::new(), last_stats: Instant::now(), left_at: None, last_want: false,
                        last_playing: false, mgr: None, next_mgr_try: Instant::now(), ours_playing: false, last_state: String::new(),
                        last_song: (String::new(), String::new()), last_err: String::new(),
                        artists: crate::artists::Artists::new(), raw: (String::new(), String::new(), String::new(), -2), all: None, read_since: None,
                        next_read: Instant::now(), last_early: 0,
                        last_carrier: f32::NAN.to_bits(), last_sid: 0x10000, pause_on_start: true, start_check: None,
-                       was_playing: false, loud, local: None, local_until: None,
+                       was_playing: false, user_paused: false, last_shuffle: false, loud, local: None, local_until: None,
                        art: crate::art::Art::new(toml_bool(&toml, "album_art").unwrap_or(false)), diag: crate::diag::Diag::new() };
-    if l.loud.is_on() { crate::files::start(l.loud.file_keys()); } // local files measured before they play
     l.pause_on_start = toml_bool(&toml, "pause_on_start").unwrap_or(true);
-    if l.pause_on_start { l.start_check = Some(Instant::now() + START_CHECK); } else { log("link: pause_on_start = false: Spotify playing outside the game is left alone"); }
-    if toml_bool(&toml, "controller_skip").unwrap_or(true) { crate::pad::start(); } else { log("link: controller_skip = false: no skipping from the controller"); }
+    if l.pause_on_start { l.start_check = Some(Instant::now() + START_CHECK); } else { log("link: pause_on_start = false: music playing outside the game is left alone"); }
+    let controller_on = toml_bool(&toml, "controller_skip").unwrap_or(true);
+    let keyboard_on = toml_bool(&toml, "keyboard_controls").unwrap_or(true);
+    if !controller_on { log("link: controller_skip = false: controller shortcuts off"); }
+    if !keyboard_on { log("link: keyboard_controls = false: keyboard hotkeys off"); }
+    crate::pad::start(controller_on, keyboard_on, crate::pad::KeyConfig::parse(&toml));
     let world = toml_bool(&toml, "world_radios").unwrap_or(false);
     WORLD_RADIOS.store(world, Ordering::Relaxed);
-    log(if world { "link: world_radios = true: radios in the world tuned to the station play Spotify too" }
-        else { "link: only the player's own radio plays Spotify, also while the game goes on playing it after they get out (world_radios = true adds radios in the world)" });
+    log(if world { "link: world_radios = true: radios in the world tuned to the station play your music too" }
+        else { "link: only the player's own radio plays your music, also while the game goes on playing it after they get out (world_radios = true adds radios in the world)" });
     while !STOP.load(Ordering::SeqCst) {
         if let Err(e) = l.tick() {
             let s = format!("{e}");
             if s != l.last_err { log(&format!("link: media session error: {s}")); l.last_err = s; }
             l.mgr = None; // ask for the manager again
         }
-        // issue #11's diagnostics: after the tick, so a slow look into Spotify never holds up its controls
-        l.diag.tick(&mut l.artists);
+        // issue #11's diagnostics: Spotify-only UIA/prefs diagnostics (skip when Apple Music is active)
+        if l.active_player != Some(Player::AppleMusic) {
+            l.diag.tick(&mut l.artists);
+        }
         // next full tick in 0.25 s (a new song is seen within that), or at once when the player tunes to / away from our
         // station, when a new song's artists are due to be asked for again, or when its cover is due to be read
         for _ in 0..5 {
@@ -185,9 +201,9 @@ fn run() {
             if want_now() != l.last_want || l.read_due() || l.art.due() || crate::pad::pending() { break; }
         }
     }
-    // unload: Spotify playing for us (lowered) would come back at full volume; pause it first (not one to hand back)
+    // unload: player playing for us (lowered) would come back at full volume; pause it first (not one to hand back)
     if l.ours_playing && crate::inject::installed() && !(l.was_playing && !l.pause_on_start) {
-        if let Err(e) = l.pause_spotify() { log(&format!("link: pause on exit failed: {e}")); }
+        if let Err(e) = l.pause_active() { log(&format!("link: pause on exit failed: {e}")); }
     }
     #[cfg(feature = "dev")] crate::rec::shutdown();
     // vi_link_stop stopped these before this thread, but this thread may have started them after that (its own
@@ -298,19 +314,53 @@ impl Link {
         }
     }
 
-    fn pause_spotify(&mut self) -> windows::core::Result<()> {
+    fn pause_active(&mut self) -> windows::core::Result<()> {
+        let target = self.active_player.unwrap_or(self.station_player);
         let mgr = match self.mgr.take() { Some(m) => m, None => Manager::RequestAsync()?.join()? };
         let sessions = mgr.GetSessions()?;
         for i in 0..sessions.Size()? {
             let s = sessions.GetAt(i)?;
-            if s.SourceAppUserModelId().map(|id| id.to_string().to_lowercase().contains("spotify")).unwrap_or(false) {
+            if s.SourceAppUserModelId().map(|id| target.matches_aumid(&id.to_string())).unwrap_or(false) {
                 s.TryPauseAsync()?.join()?;
                 self.ours_playing = false;
-                log("link: Spotify paused (unload)");
+                log(&format!("link: {} paused (unload)", target.display_name()));
                 break;
             }
         }
         Ok(())
+    }
+
+    fn set_active_player(&mut self, r: usize, player: Player) {
+        if self.active_player != Some(player) {
+            if self.active_player.is_some() {
+                log(&format!("link: switching active player -> {}", player.display_name()));
+                self.ours_playing = false;
+                self.was_playing = false;
+                self.user_paused = false;
+                self.left_at = None;
+                self.last_playing = false;
+                self.raw = (String::new(), String::new(), String::new(), -2);
+                self.all = None;
+                self.read_since = None;
+                self.local = None;
+                self.local_until = None;
+            }
+            self.active_player = Some(player);
+        }
+        if self.station_player != player {
+            if unsafe { crate::setup::update_name(r, player.display_name()) } {
+                if self.last_song.0.is_empty() || self.last_song.0 == self.station_player.display_name() {
+                    unsafe { songs::set_song(player.display_name(), ""); }
+                    self.last_song = (player.display_name().to_string(), String::new());
+                }
+                self.station_player = player;
+            }
+        }
+        // Only start Spotify's local-files.bnk scanner when Spotify is actually active; never touch it for Apple Music.
+        if player.is_spotify() && !self.files_started && self.loud.is_on_for(Player::Spotify) {
+            self.files_started = true;
+            crate::files::start(self.loud.file_keys());
+        }
     }
 
     fn state(&mut self, s: String) {
@@ -333,18 +383,29 @@ impl Link {
         let own = plays && own_alive(own_at, prev, now);
         let by_game = game_counts(plays, own, WORLD_RADIOS.load(Ordering::Relaxed));
         let want = by_radio || by_game;
-        let skips = crate::pad::take(); // controller presses (pad.rs): acted on below, or dropped
-        // Lower Spotify only while a started capture can feed the game; errors/restarters restore desktop output.
-        let inj = crate::inject::installed() && crate::beat::available();
+        if !want { self.user_paused = false; }
+        let events = crate::pad::take(); // controller/keyboard playback actions (pad.rs): acted on below, or dropped
+        // Resolve the target player (in `auto`, prefers AppleMusic.exe whenever it is running, else Spotify.exe).
+        let target_player = match self.mode {
+            PlayerMode::AppleMusic => Some(Player::AppleMusic),
+            PlayerMode::Spotify => Some(Player::Spotify),
+            PlayerMode::Auto => crate::player::resolve_running(PlayerMode::Auto),
+        };
+        if let Some(p) = target_player { self.set_active_player(r, p); }
+        let active = target_player.or(self.active_player);
+        // Lower the app only while a started capture for that exact player can feed the game; errors/restarters restore desktop output.
+        let inj = crate::inject::installed() && active.is_some_and(crate::beat::available_for);
         if want { self.left_at = None; } else if self.ours_playing && self.left_at.is_none() { self.left_at = Some(Instant::now()); }
-        // just left our station: Spotify plays on, lowered (only through the game; without the hook it would be heard)
+        // just left our station: app plays on, lowered (only through the game; without the hook it would be heard)
         let grace_len = if self.was_playing && !self.pause_on_start { HANDBACK_GRACE } else { GRACE };
         let grace = inj && !want && self.ours_playing && self.left_at.map(|t| t.elapsed() < grace_len).unwrap_or(false);
         self.last_want = want;
         WANTED.store(want || grace, Ordering::Relaxed); // songs.rs: the station's song text follows what it plays
-        // item 3: Spotify through the game while our station plays (lowers / restores Spotify's own output)
-        self.vol.tick(want && inj, grace, self.last_playing);
-        self.loud.file_measured(crate::files::take_done()); // local files measured from their files (files.rs)
+        // item 3: player's audio through the game while our station plays (lowers / restores its own output)
+        self.vol.tick(active, want && inj && !self.user_paused, grace, self.last_playing);
+        if self.files_started {
+            self.loud.file_measured(crate::files::take_done()); // local files measured from their files (files.rs)
+        }
         let early = songs::EARLY.load(Ordering::Relaxed);
         if early != self.last_early {
             log(&format!("songs: {} retune frame(s) given our text (emitter state {}), {early} in all",
@@ -373,50 +434,106 @@ impl Link {
         }
         let Some(mgr) = self.mgr.as_ref() else { return Ok(()) };
         let sessions = mgr.GetSessions()?;
-        let mut spotify: Option<Session> = None;
-        for i in 0..sessions.Size()? {
-            let s = sessions.GetAt(i)?;
-            if s.SourceAppUserModelId().map(|id| id.to_string().to_lowercase().contains("spotify")).unwrap_or(false) {
-                spotify = Some(s); break;
+        let current_aumid = mgr
+            .GetCurrentSession()
+            .ok()
+            .and_then(|cs| cs.SourceAppUserModelId().ok())
+            .map(|id| id.to_string());
+        let find_for = |player: Player| -> windows::core::Result<Option<Session>> {
+            for i in 0..sessions.Size()? {
+                let s = sessions.GetAt(i)?;
+                if s.SourceAppUserModelId().map(|id| player.matches_aumid(&id.to_string())).unwrap_or(false) {
+                    return Ok(Some(s));
+                }
             }
-        }
-        let Some(s) = spotify else {
-            if !skips.is_empty() { log("pad: skip ignored (Spotify is not running)"); }
+            Ok(None)
+        };
+        let (player, session): (Option<Player>, Option<Session>) = match target_player {
+            Some(p) => (Some(p), find_for(p)?),
+            None => {
+                if let Some(s) = find_for(Player::AppleMusic)? { (Some(Player::AppleMusic), Some(s)) }
+                else if let Some(s) = find_for(Player::Spotify)? { (Some(Player::Spotify), Some(s)) }
+                else { (None, None) }
+            }
+        };
+        if let Some(p) = player { self.set_active_player(r, p); }
+        let (Some(player), Some(s)) = (player, session) else {
+            let waiting = match self.mode {
+                PlayerMode::AppleMusic => "Apple Music",
+                PlayerMode::Spotify => "Spotify",
+                PlayerMode::Auto => target_player.map(Player::display_name).unwrap_or("Apple Music or Spotify"),
+            };
+            if !events.is_empty() { log(&format!("pad: playback control ignored ({waiting} is not running)")); }
             self.start_check = None; // not running when the game started: nothing to pause
             crate::dance::MUSIC.store(false, Ordering::Relaxed);
-            self.state(format!("ours={want} radio_on={on} spotify=not running"));
+            self.state(format!("ours={want} radio_on={on} player={waiting}: not running"));
             return Ok(());
         };
+        let pname = player.display_name();
         let status = s.GetPlaybackInfo()?.PlaybackStatus()?;
         let mut playing = status == Status::Playing;
-        // game start (pause_on_start): Spotify playing on the PC is paused once. The first look at its play state
+        // game start (pause_on_start): player already playing on the PC is paused once. The first look at its play state
         // decides (before anything else here can fail); a failed or refused pause is tried again until the deadline.
         if let Some(until) = self.start_check {
             if !playing || want {
                 self.start_check = None;
             } else if Instant::now() >= until {
                 self.start_check = None;
-                log("link: Spotify was playing when the game started and could not be paused");
+                log(&format!("link: {pname} was playing when the game started and could not be paused"));
             } else if s.TryPauseAsync()?.join()? {
                 self.start_check = None;
                 playing = false;
-                log("link: Spotify was playing when the game started: paused (pause_on_start = false in vi_radio.toml keeps it playing)");
+                log(&format!("link: {pname} was playing when the game started: paused (pause_on_start = false in vi_radio.toml keeps it playing)"));
             }
         }
-        // controller skip (pad.rs): only while our station plays (Spotify playing for anything else is not ours to skip)
+        // controller / keyboard playback actions (pad.rs): only while our station plays
         let mut sent = false;
-        for (at, k) in skips {
-            let what = if k == crate::pad::Skip::Next { "next song" } else { "previous song" };
-            // checked right before each skip: the calls above (or an earlier skip) take time, the player can tune away
-            if !crate::pad::fresh(at) { log(&format!("pad: {what} dropped (pressed too long ago)")); continue; }
-            if !want_now() { log("pad: skip ignored (the game is not playing the Spotify station)"); continue; }
+        let current_is_ours = current_aumid.as_deref().is_some_and(|id| player.matches_aumid(id));
+        for ev in events {
+            let what = ev.action.label();
+            let src = ev.source.label();
+            if !crate::pad::fresh(ev.at) { log(&format!("pad: {what} dropped (pressed too long ago)")); continue; }
+            if !want_now() { log(&format!("pad: {what} ignored (the game is not playing the {pname} station)")); continue; }
+            // Hardware OS media keys are already delivered by Windows to the current SMTC session: avoid double-firing
+            // when our player already owns the global media session, while still honoring manual Play/Pause state.
+            if matches!(ev.source, crate::pad::Source::Keyboard { os_media_key: true }) && current_is_ours {
+                if ev.action == crate::pad::Action::PlayPause {
+                    self.user_paused = playing;
+                    if self.user_paused { self.ours_playing = false; }
+                }
+                log(&format!("link: {what} (OS media key already routed to {pname})"));
+                continue;
+            }
             sent = true;
-            let op = match k {
-                crate::pad::Skip::Next => s.TrySkipNextAsync(),
-                crate::pad::Skip::Previous => s.TrySkipPreviousAsync(),
+            let mut next_shuffle_val: Option<bool> = None;
+            let op = match ev.action {
+                crate::pad::Action::Next => s.TrySkipNextAsync(),
+                crate::pad::Action::Previous => s.TrySkipPreviousAsync(),
+                crate::pad::Action::PlayPause => {
+                    if playing {
+                        self.user_paused = true;
+                        self.ours_playing = false;
+                        s.TryPauseAsync()
+                    } else {
+                        self.user_paused = false;
+                        self.ours_playing = true;
+                        s.TryPlayAsync()
+                    }
+                }
+                crate::pad::Action::ToggleShuffle => {
+                    let cur_shuffle = s
+                        .GetPlaybackInfo()
+                        .ok()
+                        .and_then(|pi| pi.IsShuffleActive().ok())
+                        .and_then(|r| r.Value().ok())
+                        .unwrap_or(self.last_shuffle);
+                    let target = !cur_shuffle;
+                    next_shuffle_val = Some(target);
+                    s.TryChangeShuffleActiveAsync(target)
+                }
             };
-            // waited for 1 s at most (a Spotify that never answers must not hold up the volume, the station or an
-            // unload); its errors stay here (the rest of the tick goes on)
+            // waited for 1 s at most (an unresponsive app must not hold up the volume, the station or an unload);
+            // its errors stay here (the rest of the tick goes on)
             let res = op.and_then(|op| {
                 let t0 = Instant::now();
                 while op.Status()?.0 == 0 /* Started */ {
@@ -426,31 +543,45 @@ impl Link {
                 op.GetResults().map(Some)
             });
             match res {
-                Ok(Some(true)) => log(&format!("link: {what} (controller)")),
-                Ok(Some(false)) => log(&format!("link: {what} (controller): Spotify refused")),
-                Ok(None) => log(&format!("link: {what} (controller): no answer from Spotify within 1 s")),
-                Err(e) => log(&format!("link: {what} (controller) failed: {e}")),
+                Ok(Some(true)) => {
+                    if let Some(shuf) = next_shuffle_val {
+                        self.last_shuffle = shuf;
+                        log(&format!("link: shuffle -> {} ({src})", if shuf { "on" } else { "off" }));
+                    } else if ev.action == crate::pad::Action::PlayPause {
+                        log(&format!("link: {} ({src})", if self.user_paused { "paused" } else { "resumed" }));
+                    } else {
+                        log(&format!("link: {what} ({src})"));
+                    }
+                }
+                Ok(Some(false)) => log(&format!("link: {what} ({src}): {pname} refused")),
+                Ok(None) => log(&format!("link: {what} ({src}): no answer from {pname} within 1 s")),
+                Err(e) => log(&format!("link: {what} ({src}) failed: {e}")),
             }
         }
-        // a skip waited: `want` and `playing` above may be stale now (the player tuned away meanwhile); the rest is
+        // an action waited: `want` and `playing` above may be stale now (the player tuned away meanwhile); the rest is
         // decided by the next tick from fresh reads
         if sent { return Ok(()); }
         let props = s.TryGetMediaPropertiesAsync()?.join()?;
         let title = props.Title()?.to_string();
-        let artist = props.Artist()?.to_string();
-        let album = props.AlbumTitle().map(|s| s.to_string()).unwrap_or_default();
+        let raw_artist = props.Artist()?.to_string();
+        let raw_album = props.AlbumTitle().map(|s| s.to_string()).unwrap_or_default();
         let track_no = props.TrackNumber().unwrap_or(-1);
+        let (artist, album) = if player.is_apple_music() {
+            clean_apple_music_metadata(&raw_artist, &raw_album)
+        } else {
+            (raw_artist, raw_album)
+        };
         self.last_playing = playing;
         crate::dance::MUSIC.store(playing, Ordering::Relaxed); // Lucia and Jason only dance while there is music
-        // the station takes Spotify: was it already playing? (pause_on_start = false hands it back so)
-        if want && !self.ours_playing { self.was_playing = playing; }
-        if want && playing { self.ours_playing = true; }
-        if want && !playing {
+        // the station takes the player: was it already playing? (pause_on_start = false hands it back so)
+        if want && !self.ours_playing && !self.user_paused { self.was_playing = playing; }
+        if want && playing { self.user_paused = false; self.ours_playing = true; }
+        if want && !playing && !self.user_paused {
             s.TryPlayAsync()?.join()?; self.ours_playing = true;
         } else if !want && playing && self.ours_playing && !grace {
             if self.was_playing && !self.pause_on_start {
                 self.ours_playing = false; // keeps playing; its volume comes back (SpotifyVolume, 600 ms)
-                log("link: Spotify handed back playing (it was playing before the station took it)");
+                log(&format!("link: {pname} handed back playing (it was playing before the station took it)"));
             } else {
                 s.TryPauseAsync()?.join()?; self.ours_playing = false;
             }
@@ -463,64 +594,85 @@ impl Link {
             if raw != self.raw {
                 self.raw = raw;
                 self.all = None;
-                self.read_since = Some(Instant::now());
-                self.next_read = Instant::now();
-                self.local = None;
-                self.local_until = Some(Instant::now() + LOCAL_LOOK);
+                if player.is_apple_music() {
+                    // Apple Music reads title, artist and album art directly from SMTC (no Spotify UIA / local-files.bnk)
+                    self.read_since = None;
+                    self.local = Some(true);
+                    self.local_until = None;
+                } else {
+                    self.read_since = Some(Instant::now());
+                    self.next_read = Instant::now();
+                    self.local = None;
+                    self.local_until = Some(Instant::now() + LOCAL_LOOK);
+                }
                 self.publish_song(&title, &artist);
             }
             let key = crate::loud::key(&title, &artist, &album);
             self.art.tick(&props, &key);
-            self.loud.tick(&key, &title, None); // reset before a UI Automation search can stall this thread
-            let was_local = self.local;
-            // a local file? (loud.rs) A streamed song has a track number (0 for local files, seen 2026-12-10) and links
-            // in Spotify's bar; a local file shows there as text. Checked before the artists: a local file has no links.
-            if self.local.is_none() {
-                // in Spotify's list of local files (files.rs measured it from its file): with no track number, a local
-                // file at once (Crashëd Dat Bitch played as streamed, 4 dB too loud, when the bar search missed it
-                // after quick skips, 2026-12-12); with one, a local file tagged with one or a streamed song of the same
-                // title, artist and album: the bar or the artist links tell, else the list
-                let listed = self.loud.has_file(&key);
-                if listed && track_no == 0 {
-                    self.local = Some(true);
-                } else if self.all.is_some() || (track_no != 0 && !listed) {
-                    self.local = Some(false);
-                } else if self.artists.local_bar(&title) == Some(true) {
-                    self.local = Some(true);
-                } else if self.local_until.map_or(true, |t| Instant::now() >= t) {
-                    // not seen in the bar: listed, a local file; else Spotify's page unreadable: the track number decides
-                    self.local = Some(listed || !self.artists.available());
-                }
-            }
-            if self.local == Some(true) { self.read_since = None; } // no artist links to wait for
-            self.loud.tick(&key, &title, self.local);
-            if was_local.is_none() && self.local == Some(true) && self.loud.is_on() && !self.loud.has_file(&key) {
-                crate::files::want(&key); // not measured from its file yet: next
-            }
-            if let Some(since) = self.read_since {
-                let age = since.elapsed();
-                match read_wait(age) {
-                    None => {
-                        self.read_since = None;
-                        log(&format!("link: all artists not found for {title} in {} s (shown: {artist})", READ_GIVE_UP.as_secs()));
+            if player.is_apple_music() {
+                self.loud.tick_player(Player::AppleMusic, &key, &title, Some(true));
+            } else {
+                self.loud.tick_player(Player::Spotify, &key, &title, None); // reset before a UI Automation search can stall this thread
+                let was_local = self.local;
+                // a local file? (loud.rs) A streamed song has a track number (0 for local files, seen 2026-12-10) and links
+                // in Spotify's bar; a local file shows there as text. Checked before the artists: a local file has no links.
+                if self.local.is_none() {
+                    let listed = self.loud.has_file(&key);
+                    if listed && track_no == 0 {
+                        self.local = Some(true);
+                    } else if self.all.is_some() || (track_no != 0 && !listed) {
+                        self.local = Some(false);
+                    } else if self.artists.local_bar(&title) == Some(true) {
+                        self.local = Some(true);
+                    } else if self.local_until.map_or(true, |t| Instant::now() >= t) {
+                        self.local = Some(listed || !self.artists.available());
                     }
-                    Some(wait) => if Instant::now() >= self.next_read {
-                        self.next_read = Instant::now() + wait;
-                        if let Some(a) = self.artists.read(&title, &artist, &album) {
-                            if age >= READ_FAST_FOR { log(&format!("link: all artists of {title} found after {} s", age.as_secs())); }
-                            self.all = Some(a);
+                }
+                if self.local == Some(true) { self.read_since = None; } // no artist links to wait for
+                self.loud.tick_player(Player::Spotify, &key, &title, self.local);
+                if was_local.is_none() && self.local == Some(true) && self.loud.is_on_for(Player::Spotify) && !self.loud.has_file(&key) {
+                    crate::files::want(&key); // not measured from its file yet: next
+                }
+                if let Some(since) = self.read_since {
+                    let age = since.elapsed();
+                    match read_wait(age) {
+                        None => {
                             self.read_since = None;
+                            log(&format!("link: all artists not found for {title} in {} s (shown: {artist})", READ_GIVE_UP.as_secs()));
                         }
-                    },
+                        Some(wait) => if Instant::now() >= self.next_read {
+                            self.next_read = Instant::now() + wait;
+                            if let Some(a) = self.artists.read(&title, &artist, &album) {
+                                if age >= READ_FAST_FOR { log(&format!("link: all artists of {title} found after {} s", age.as_secs())); }
+                                self.all = Some(a);
+                                self.read_since = None;
+                            }
+                        },
+                    }
                 }
             }
             self.publish_song(&title, &artist);
         }
         let via = if by_radio || !by_game { "" } else if own { " via=own" } else { " via=world" };
-        self.state(format!("ours={want} radio_on={on}{via}{} spotify={} {title}",
-            if grace { " (grace)" } else { "" }, status_name(status)));
+        self.state(format!("ours={want} radio_on={on}{via}{} {}={} {title}",
+            if grace { " (grace)" } else { "" }, player.id(), status_name(status)));
         Ok(())
     }
+}
+
+/// Windows Apple Music frequently puts `"Artist — Album"` (em-dash `U+2014`) in the SMTC `Artist` field while
+/// leaving `AlbumTitle` empty (or repeating the album). Strip the `" — Album"` suffix so only the artist appears on
+/// the radio wheel, and recover the album name for song keys when `AlbumTitle` is blank.
+fn clean_apple_music_metadata(artist: &str, album: &str) -> (String, String) {
+    if let Some((a, rest)) = artist.split_once(" \u{2014} ") {
+        let a = a.trim();
+        let rest = rest.trim();
+        if !a.is_empty() {
+            let out_album = if album.trim().is_empty() { rest.to_string() } else { album.to_string() };
+            return (a.to_string(), out_album);
+        }
+    }
+    (artist.to_string(), album.to_string())
 }
 
 /// Immediately usable session metadata, with the full artist list substituted when it becomes available.
@@ -801,5 +953,24 @@ mod tests {
         // Spotify's list: whole names only, each feature once
         assert_eq!(add(&["Tyler, The Creator"], &["Tyler", "Kali Uchis", "Kali Uchis"], false), v(&["Tyler, The Creator", "Tyler", "Kali Uchis"]));
         assert_eq!(add(&["Yeat", "Lyfestyle Corporation"], &["yeat"], false), v(&["Yeat", "Lyfestyle Corporation"]));
+    }
+    #[test]
+    fn apple_music_smtc_artist_album_cleanup() {
+        assert_eq!(
+            clean_apple_music_metadata("The Weeknd \u{2014} After Hours", ""),
+            ("The Weeknd".into(), "After Hours".into())
+        );
+        assert_eq!(
+            clean_apple_music_metadata("The Weeknd \u{2014} After Hours", "After Hours"),
+            ("The Weeknd".into(), "After Hours".into())
+        );
+        assert_eq!(
+            clean_apple_music_metadata("Drake & 21 Savage \u{2014} Her Loss", ""),
+            ("Drake & 21 Savage".into(), "Her Loss".into())
+        );
+        assert_eq!(
+            clean_apple_music_metadata("Daft Punk", "Discovery"),
+            ("Daft Punk".into(), "Discovery".into())
+        );
     }
 }

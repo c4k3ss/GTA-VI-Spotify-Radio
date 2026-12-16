@@ -30,6 +30,7 @@ pub mod link;
 pub mod artists;
 pub mod dance;
 pub mod beat;
+pub mod dsp;
 pub mod inject;
 pub mod loud;
 pub mod diag;
@@ -37,6 +38,7 @@ pub mod files;
 pub mod art;
 pub mod update;
 pub mod pad;
+pub mod player;
 mod hidpad;
 
 /// The game build every address in this DLL is for: the Xbox Series master build 1.0.2.1 (larp maps it as
@@ -311,7 +313,8 @@ fn start_up() -> u32 { unsafe {
     if let Err(e) = silence::install(base, clone) { log(&format!("silence: {e}")); }
     // the station name, then the text lookup's hook that answers it (and the song names, step 4), then our wheel row
     // that hands its key out
-    setup::write_name(clone + setup::NAME_OFF, "Spotify");
+    let initial_name = player::initial_player(player::configured_mode()).display_name();
+    setup::write_name(clone + setup::NAME_OFF, initial_name);
     let (tbuf, abuf, sgen) = match songs::install(base, clone + setup::NAME_OFF) {
         Ok(x) => x,
         Err(e) => {

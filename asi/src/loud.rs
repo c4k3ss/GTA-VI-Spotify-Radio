@@ -212,6 +212,7 @@ struct Kept { lufs: f64, secs: f64, file: bool }
 pub struct Loud {
     kept: HashMap<String, Kept>,
     path: PathBuf,
+    cfg_on: bool,
     on: bool,
     target: f64,
     cur: String,
@@ -221,30 +222,36 @@ pub struct Loud {
 
 impl Loud {
     /// `on`: normalize_local_files; `target`: local_files_lufs.
-    pub fn new(on: bool, target: f64) -> Self {
+    pub fn new(cfg_on: bool, target: f64) -> Self {
         let path = crate::our_dir().join("vi_radio_loudness.txt");
         let kept = std::fs::read_to_string(&path).map(|t| parse(&t)).unwrap_or_default();
-        let mut on = on;
-        if !on {
-            log("loud: normalize_local_files = false: local files play as Spotify gives them");
+        let mut on = cfg_on;
+        if !cfg_on {
+            log("loud: normalize_local_files = false: loudness normalization is off");
         } else {
             let prefs = spotify_prefs().unwrap_or_default();
             if prefs.lines().any(|l| l.trim() == "audio.normalize_v2=false") {
                 on = false;
-                log("loud: Spotify's loudness normalization is off: local files are left as they are too");
+                log("loud: Spotify's loudness normalization is off: Spotify local files are left as they are (Apple Music still targets configured LUFS)");
             } else {
                 let level = prefs.lines().find_map(|l| l.trim().strip_prefix("audio.loudness.environment=")).unwrap_or("not set");
-                log(&format!("loud: local files go to {target:.1} LUFS ({} measured before, {} from their files; Spotify's \
+                log(&format!("loud: target {target:.1} LUFS ({} measured before, {} from files; Spotify's \
                     volume level setting: {level})", kept.len(), kept.values().filter(|k| k.file).count()));
             }
         }
         { let mut st = state(); st.on = on; st.target = target; }
-        Self { kept, path, on, target, cur: String::new(), title: String::new(), known: None }
+        Self { kept, path, cfg_on, on, target, cur: String::new(), title: String::new(), known: None }
     }
 
-    /// Every link tick with a song: its key, its title (for the log), and whether it is a local file (None: not known
-    /// yet). A new key ends the last song's measurement (logged, kept if it is a local file) and starts one.
+    /// Every link tick with a song (Spotify compatibility wrapper).
     pub fn tick(&mut self, key: &str, title: &str, local: Option<bool>) {
+        self.tick_player(crate::player::Player::Spotify, key, title, local);
+    }
+
+    /// Every link tick with a song: active `player`, its key, its title (for the log), and whether it should be
+    /// normalized live (`Some(true)` for Apple Music tracks and Spotify local files, `Some(false)` for Spotify
+    /// streamed tracks, `None` while Spotify local detection is pending).
+    pub fn tick_player(&mut self, player: crate::player::Player, key: &str, title: &str, local: Option<bool>) {
         if key != self.cur {
             self.finish();
             self.cur = key.to_string();
@@ -253,20 +260,27 @@ impl Loud {
         }
         if local.is_none() || local == self.known { return; }
         self.known = local;
-        let (start, kept) = if local == Some(true) { self.start_for(key) } else { (0.0, None) };
+        let eff_on = self.is_on_for(player);
+        let (start, kept) = if local == Some(true) {
+            if player.is_apple_music() { self.start_for_apple_music(key) } else { self.start_for(key) }
+        } else {
+            (0.0, None)
+        };
         {
             let mut st = state();
+            st.on = eff_on;
             st.local = local;
             st.start_db = start as f32;
             st.kept = kept.is_some();
             retarget(&st);
         }
         if local == Some(true) {
-            log(&match (self.on, kept) {
-                (false, _) => format!("loud: {title}: a local file (left as it is)"),
-                (true, Some(k)) => format!("loud: {title}: a local file, {:.1} LUFS ({}): {start:+.1} dB", k.lufs,
+            let kind = if player.is_apple_music() { "Apple Music" } else { "a local file" };
+            log(&match (eff_on, kept) {
+                (false, _) => format!("loud: {title}: {kind} (left as it is)"),
+                (true, Some(k)) => format!("loud: {title}: {kind}, {:.1} LUFS ({}): {start:+.1} dB", k.lufs,
                     if k.file { "measured from its file" } else { "measured when it last played" }),
-                (true, None) => format!("loud: {title}: a local file, not measured yet: starts at {start:+.1} dB, then follows its measurement"),
+                (true, None) => format!("loud: {title}: {kind}, not measured yet: starts at {start:+.1} dB, then follows its measurement"),
             });
         }
     }
@@ -300,6 +314,11 @@ impl Loud {
     /// Local files are normalized (normalize_local_files, and Spotify's own normalization on).
     pub fn is_on(&self) -> bool { self.on }
 
+    /// Whether loudness normalization is enabled for `player`.
+    pub fn is_on_for(&self, player: crate::player::Player) -> bool {
+        if player.is_apple_music() { self.cfg_on } else { self.on }
+    }
+
     /// The songs measured from their files (files.rs skips them).
     pub fn file_keys(&self) -> std::collections::HashSet<String> {
         self.kept.iter().filter(|(_, k)| k.file).map(|(key, _)| key.clone()).collect()
@@ -327,6 +346,13 @@ impl Loud {
     fn start_for(&self, key: &str) -> (f64, Option<Kept>) {
         if let Some(&k) = self.kept.get(key) { return ((self.target - k.lufs).clamp(MAX_CUT, 0.0), Some(k)); }
         (median(self.kept.values().map(|v| v.lufs)).map_or(0.0, |m| (self.target - m).clamp(MAX_CUT, 0.0)), None)
+    }
+
+    /// Apple Music tracks start from their own kept measurement if previously played, otherwise 0 dB (so Sound Check
+    /// tracks at -16 LUFS are never dipped, while unnormalized louder tracks smoothly attenuate to target LUFS).
+    fn start_for_apple_music(&self, key: &str) -> (f64, Option<Kept>) {
+        if let Some(&k) = self.kept.get(key) { return ((self.target - k.lufs).clamp(MAX_CUT, 0.0), Some(k)); }
+        (0.0, None)
     }
 }
 
@@ -472,7 +498,7 @@ mod tests {
     #[test]
     fn file_beats_live() {
         let path = std::env::temp_dir().join(format!("vi_radio_loudness_test2_{}.txt", std::process::id()));
-        let mut l = Loud { kept: HashMap::new(), path: path.clone(), on: true, target: -14.0, cur: "x".into(),
+        let mut l = Loud { kept: HashMap::new(), path: path.clone(), cfg_on: true, on: true, target: -14.0, cur: "x".into(),
                            title: String::new(), known: None };
         l.file_measured(vec![("x".into(), -8.0, 180.0)]);
         assert!(l.has_file("x") && l.file_keys().contains("x"));
@@ -484,7 +510,7 @@ mod tests {
     #[test]
     fn transitions_and_finish() {
         let path = std::env::temp_dir().join(format!("vi_radio_loudness_test_{}.txt", std::process::id()));
-        let mut l = Loud { kept: HashMap::new(), path: path.clone(), on: true, target: -14.0, cur: String::new(),
+        let mut l = Loud { kept: HashMap::new(), path: path.clone(), cfg_on: true, on: true, target: -14.0, cur: String::new(),
                            title: String::new(), known: None };
         { let mut st = state(); st.on = true; st.target = -14.0; }
         l.tick("old", "old", Some(true));
@@ -515,7 +541,7 @@ mod tests {
 
     #[test]
     fn start_gain() {
-        let mut l = Loud { kept: HashMap::new(), path: PathBuf::new(), on: true, target: -14.0, cur: String::new(),
+        let mut l = Loud { kept: HashMap::new(), path: PathBuf::new(), cfg_on: true, on: true, target: -14.0, cur: String::new(),
                            title: String::new(), known: None };
         assert_eq!(l.start_for("x"), (0.0, None)); // nothing measured yet
         l.kept.insert("a".into(), k(-8.0, 100.0, false));
@@ -524,5 +550,7 @@ mod tests {
         assert_eq!(l.start_for("a"), (-6.0, Some(k(-8.0, 100.0, false))));
         assert_eq!(l.start_for("c"), (0.0, Some(k(-16.0, 100.0, true)))); // quieter than the target: never turned up
         assert_eq!(l.start_for("new"), (-6.0, None));     // the median (-8)
+        assert_eq!(l.start_for_apple_music("a"), (-6.0, Some(k(-8.0, 100.0, false))));
+        assert_eq!(l.start_for_apple_music("new"), (0.0, None)); // unmeasured Apple Music tracks never start dipped
     }
 }

@@ -280,3 +280,14 @@ pub(crate) unsafe fn copy<const N: usize>(a: usize) -> Option<[u8; N]> {
     let ok = ReadProcessMemory(GetCurrentProcess(), a as *const _, out.as_mut_ptr() as *mut _, N, &mut got);
     (ok != 0 && got == N).then_some(out)
 }
+
+/// The station's name on the wheel, rewritten in place after the start (the player the station follows changed). The
+/// name object (songs.rs) points at the label buffer, so the text is all that changes; the wheel then redraws.
+pub unsafe fn update_name(r: usize, text: &str) -> bool {
+    let clone = CLONE.load(Ordering::SeqCst);
+    if clone == 0 { return false; }
+    write_name(clone + NAME_OFF, text);
+    if r != 0 { set_changed(r); }
+    log(&format!("setup: station display name -> \"{text}\""));
+    true
+}

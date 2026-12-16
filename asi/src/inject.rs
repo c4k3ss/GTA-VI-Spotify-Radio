@@ -27,9 +27,7 @@ use crate::log;
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
-use windows::core::Interface;
 use windows::Win32::Media::Audio::*;
-use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 use windows_sys::Win32::System::Memory::{VirtualProtect, PAGE_READWRITE};
 
 pub const VT_WAVE_PLAYER: usize = 0x65f4e20;
@@ -55,9 +53,13 @@ const HEADROOM_MAX: f32 = 24.0;          // dB; anything else read there = not a
 
 const SR: f64 = 48000.0;
 const NFR: usize = 1 << 16;              // ring frames (1.37 s), stereo f32
-const PREROLL: u32 = 2880;               // start (again) once 60 ms are queued
-const HIGH: u32 = 14400;                 // more than 300 ms queued: drop back to PREROLL (only after a stall)
-pub const V_LOW: f32 = 0.0001;           // Spotify's session volume while it plays through the game (-80 dB)
+const TARGET_Q: u32 = 8640;              // ~180 ms jitter cushion at 48 kHz (absorbs 20 FPS city spikes)
+const PREROLL: u32 = TARGET_Q;           // start (again) once 180 ms are queued
+const HIGH: u32 = 24000;                 // > 500 ms queued: drop back to TARGET_Q (only after a long stall)
+const MIN_AVAIL: u32 = 264;              // ceil(256 * 1.008) + 4 cubic interpolation guard frames
+const FADE_LEN: usize = 64;              // 1.33 ms cosine fade-in / fade-out (eliminates underrun clicks/pops)
+const DECLICK_LEN: usize = 96;           // 2.0 ms cosine de-click on WASAPI discontinuities / silent transitions
+pub const V_LOW: f32 = 0.0001;           // player's session volume while it plays through the game (-80 dB)
 const HOLD: Duration = Duration::from_millis(700); // after lowering a playing Spotify: Windows ramps it, don't feed meanwhile
 const HOLD_PAUSED: Duration = Duration::from_millis(150); // lowered while paused: nothing to ramp
 const PEAK_MAX: f32 = 2.0;               // a compensated packet louder than this = the volume is not where we think
@@ -97,6 +99,97 @@ static R: AtomicU32 = AtomicU32::new(0);     // frames played (mixer)
 static PRIMED: AtomicBool = AtomicBool::new(false);
 static QUEUED: AtomicU32 = AtomicU32::new(0); // frames queued at the last block
 static QAVG: AtomicU32 = AtomicU32::new(0);   // its average (f32 bits; ~1 s), for the dance delay
+static RESAMPLE_RATE: AtomicU32 = AtomicU32::new(0x3f80_0000); // adaptive drift step (f32 bits)
+
+struct MixerState {
+    frac: f64,          // fractional sample offset in [0.0, 1.0) past integer R
+    q_ema: f64,         // smoothed queue fill (frames) for drift compensation
+    was_ok: bool,       // produced audio on the previous tick
+    fade_in: usize,     // remaining cosine fade-in samples
+    fade_from: [f32; 2], // starting level for skip/prime crossfade
+    last_out: [f32; 2], // last stereo sample written (for soft underrun/stop decay)
+    dsp: crate::dsp::CarDsp,
+}
+struct MixerCell(UnsafeCell<MixerState>); // the tick builder's only (ordered by CLOCK)
+unsafe impl Sync for MixerCell {}
+static MIXER: MixerCell = MixerCell(UnsafeCell::new(MixerState {
+    frac: 0.0,
+    q_ema: TARGET_Q as f64,
+    was_ok: false,
+    fade_in: 0,
+    fade_from: [0.0, 0.0],
+    last_out: [0.0, 0.0],
+    dsp: crate::dsp::CarDsp::bypassed(),
+}));
+
+struct DeclickState {
+    last_pushed: [f32; 2],
+    was_silent: bool,
+}
+
+impl DeclickState {
+    const fn new() -> Self {
+        Self { last_pushed: [0.0, 0.0], was_silent: true }
+    }
+
+    fn reset(&mut self) {
+        self.last_pushed = [0.0, 0.0];
+        self.was_silent = true;
+    }
+
+    fn write_packet(
+        &mut self,
+        data: Option<&[f32]>,
+        frames: usize,
+        comp: f32,
+        discontinuity: bool,
+        mut emit: impl FnMut(f32, f32),
+    ) {
+        let declick = DECLICK_LEN.min(frames);
+        match data {
+            None => {
+                if !self.was_silent
+                    && (self.last_pushed[0].abs() > 1e-6 || self.last_pushed[1].abs() > 1e-6)
+                    && declick > 0
+                {
+                    for i in 0..declick {
+                        let env = 0.5 + 0.5 * (std::f32::consts::PI * (i + 1) as f32 / declick as f32).cos();
+                        emit(self.last_pushed[0] * env, self.last_pushed[1] * env);
+                    }
+                    for _ in declick..frames {
+                        emit(0.0, 0.0);
+                    }
+                } else {
+                    for _ in 0..frames {
+                        emit(0.0, 0.0);
+                    }
+                }
+                self.last_pushed = [0.0, 0.0];
+                self.was_silent = true;
+            }
+            Some(d) => {
+                let fade = (discontinuity || self.was_silent) && declick > 0;
+                let prev = self.last_pushed;
+                let mut last = prev;
+                for i in 0..frames {
+                    let mut l = d[2 * i] * comp;
+                    let mut r = d[2 * i + 1] * comp;
+                    if fade && i < declick {
+                        let env = 0.5 - 0.5 * (std::f32::consts::PI * i as f32 / declick as f32).cos();
+                        l = prev[0] * (1.0 - env) + l * env;
+                        r = prev[1] * (1.0 - env) + r * env;
+                    }
+                    emit(l, r);
+                    last = [l, r];
+                }
+                self.last_pushed = last;
+                self.was_silent = false;
+            }
+        }
+    }
+}
+
+static PUSH_STATE: std::sync::Mutex<DeclickState> = std::sync::Mutex::new(DeclickState::new());
 
 struct Blocks(UnsafeCell<[[f32; FRAMES * 3]; 2]>); // per tick parity: L, R, mono
 unsafe impl Sync for Blocks {}
@@ -112,6 +205,7 @@ pub static UNDERRUNS: AtomicU64 = AtomicU64::new(0);
 pub static SKIPS: AtomicU64 = AtomicU64::new(0);
 pub static SPINS_LOST: AtomicU64 = AtomicU64::new(0);
 pub static GATED: AtomicU64 = AtomicU64::new(0);
+pub static DISCONTINUITIES: AtomicU64 = AtomicU64::new(0);
 
 /// Diagnostics for "louder for half a second, mid-song" (2026-12-12): more than one wave player of our station in one
 /// mixer tick. Each gets the same block, so the copies add up (in step: +6 dB for two at one level); vi_radio.log had
@@ -278,9 +372,12 @@ pub fn delay_s() -> f64 {
 }
 
 /// Capture thread: one packet, interleaved stereo f32 as captured (None = silent packet of `frames`).
-pub fn push(data: Option<&[f32]>, frames: usize, now: f64) {
-    if !FEED.load(Ordering::Relaxed) || frames == 0 { return; }
-    if now < f64::from_bits(HOLD_UNTIL.load(Ordering::Relaxed)) { return; }
+pub fn push(data: Option<&[f32]>, frames: usize, now: f64, discontinuity: bool) {
+    if frames == 0 { return; }
+    if !FEED.load(Ordering::Relaxed) || now < f64::from_bits(HOLD_UNTIL.load(Ordering::Relaxed)) {
+        if let Ok(mut st) = PUSH_STATE.lock() { st.reset(); }
+        return;
+    }
     let comp = f(&COMP);
     if let Some(d) = data {
         let peak = d.iter().fold(0f32, |m, x| m.max(x.abs())) * comp;
@@ -288,56 +385,143 @@ pub fn push(data: Option<&[f32]>, frames: usize, now: f64) {
             // the volume is ramping (or someone raised Spotify): this would be painfully loud; hold a bit
             GATED.fetch_add(1, Ordering::Relaxed);
             HOLD_UNTIL.store((now + 0.3).to_bits(), Ordering::Relaxed);
+            if let Ok(mut st) = PUSH_STATE.lock() { st.reset(); }
             return;
         }
     }
+    if discontinuity {
+        DISCONTINUITIES.fetch_add(1, Ordering::Relaxed);
+    }
     crate::loud::measure(data, frames, comp);
     let mut w = W.load(Ordering::Relaxed);
-    for i in 0..frames {
-        let at = (w as usize & (NFR - 1)) * 2;
-        let (l, r) = match data { Some(d) => (d[2 * i] * comp, d[2 * i + 1] * comp), None => (0.0, 0.0) };
-        RING[at].store(l.to_bits(), Ordering::Relaxed);
-        RING[at + 1].store(r.to_bits(), Ordering::Relaxed);
-        w = w.wrapping_add(1);
+    if let Ok(mut st) = PUSH_STATE.lock() {
+        st.write_packet(data, frames, comp, discontinuity, |l, r| {
+            let at = (w as usize & (NFR - 1)) * 2;
+            RING[at].store(l.to_bits(), Ordering::Relaxed);
+            RING[at + 1].store(r.to_bits(), Ordering::Relaxed);
+            w = w.wrapping_add(1);
+        });
     }
     W.store(w, Ordering::Release);
 }
 
-/// Build the 256-frame block for one tick from the ring (or silence).
+#[inline]
+fn ring_lr(idx: u32) -> (f32, f32) {
+    let at = (idx as usize & (NFR - 1)) * 2;
+    (
+        f32::from_bits(RING[at].load(Ordering::Relaxed)),
+        f32::from_bits(RING[at + 1].load(Ordering::Relaxed)),
+    )
+}
+
+/// Build the 256-frame block for one tick from the ring with adaptive cubic-Hermite drift resampling,
+/// car-audio EQ/limiter DSP, and soft zero-crossing fade-in/out on underruns or stops.
 unsafe fn build(blk: &mut [f32; FRAMES * 3]) {
+    let m = &mut *MIXER.0.get();
     let w = W.load(Ordering::Acquire);
     let mut r = R.load(Ordering::Relaxed);
     let mut avail = w.wrapping_sub(r);
     let mut ok = false;
     if !FEED.load(Ordering::Relaxed) || avail > NFR as u32 {
-        r = w; PRIMED.store(false, Ordering::Relaxed);
+        r = w;
+        m.frac = 0.0;
+        PRIMED.store(false, Ordering::Relaxed);
     } else {
-        if avail > HIGH { r = w.wrapping_sub(PREROLL); avail = PREROLL; SKIPS.fetch_add(1, Ordering::Relaxed); }
-        if !PRIMED.load(Ordering::Relaxed) && avail >= PREROLL { PRIMED.store(true, Ordering::Relaxed); }
+        if avail > HIGH {
+            r = w.wrapping_sub(TARGET_Q);
+            m.frac = 0.0;
+            avail = TARGET_Q;
+            m.q_ema = TARGET_Q as f64;
+            m.fade_from = m.last_out;
+            m.fade_in = FADE_LEN;
+            SKIPS.fetch_add(1, Ordering::Relaxed);
+        }
+        if !PRIMED.load(Ordering::Relaxed) && avail >= PREROLL {
+            PRIMED.store(true, Ordering::Relaxed);
+            m.frac = 0.0;
+            m.q_ema = avail as f64;
+            m.fade_from = [0.0, 0.0];
+            m.fade_in = FADE_LEN;
+            m.dsp.reset();
+        }
         if PRIMED.load(Ordering::Relaxed) {
-            if avail >= FRAMES as u32 { ok = true; } else { PRIMED.store(false, Ordering::Relaxed); UNDERRUNS.fetch_add(1, Ordering::Relaxed); }
+            if avail >= MIN_AVAIL {
+                ok = true;
+            } else {
+                PRIMED.store(false, Ordering::Relaxed);
+                UNDERRUNS.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
     let want = crate::loud::target_db();
     if ok {
-        // a local file's loudness gain (loud.rs): ramped, across the block sample by sample
+        // Gentle proportional clock-drift resampling keeps queue centered near ~180 ms without pitch artifacts.
+        m.q_ema += (avail as f64 - m.q_ema) * 0.0008;
+        let step = crate::dsp::drift_step_for(SR, SR, m.q_ema, TARGET_Q as f64);
+        RESAMPLE_RATE.store((step as f32).to_bits(), Ordering::Relaxed);
+
+        // Loudness gain (loud.rs): ramped smoothly across the block sample by sample.
         let cur = f(&NORM_DB);
-        let step = crate::loud::RAMP_DB_PER_S * FRAMES as f32 / SR as f32;
-        let next = if want > cur { (cur + step).min(want) } else { (cur - step).max(want) };
+        let norm_step = crate::loud::RAMP_DB_PER_S * FRAMES as f32 / SR as f32;
+        let next = if want > cur { (cur + norm_step).min(want) } else { (cur - norm_step).max(want) };
         NORM_DB.store(next.to_bits(), Ordering::Relaxed);
         let g = f(&GAIN);
         let g0 = g * 10f32.powf(cur / 20.0);
         let dg = (g * 10f32.powf(next / 20.0) - g0) / FRAMES as f32;
+
+        let base_r = r;
+        let mut pos = m.frac;
         for k in 0..FRAMES {
             let gk = g0 + dg * k as f32;
-            let at = ((r as usize + k) & (NFR - 1)) * 2;
-            let (l, rr) = (f32::from_bits(RING[at].load(Ordering::Relaxed)) * gk, f32::from_bits(RING[at + 1].load(Ordering::Relaxed)) * gk);
-            blk[k] = l; blk[FRAMES + k] = rr; blk[2 * FRAMES + k] = (l + rr) * 0.5;
+            let whole = pos.floor() as u32;
+            let t = (pos - whole as f64) as f32;
+            let i1 = base_r.wrapping_add(whole);
+            let i0 = if k == 0 && !m.was_ok && whole == 0 { i1 } else { i1.wrapping_sub(1) };
+            let i2 = i1.wrapping_add(1);
+            let i3 = i1.wrapping_add(2);
+            let (l0, r0) = ring_lr(i0);
+            let (l1, r1) = ring_lr(i1);
+            let (l2, r2) = ring_lr(i2);
+            let (l3, r3) = ring_lr(i3);
+            let l_in = crate::dsp::cubic_hermite(l0, l1, l2, l3, t) * gk;
+            let r_in = crate::dsp::cubic_hermite(r0, r1, r2, r3, t) * gk;
+            let (mut l, mut rr) = m.dsp.process(l_in, r_in);
+            if m.fade_in > 0 {
+                let done = FADE_LEN - m.fade_in;
+                let env = 0.5 - 0.5 * (std::f32::consts::PI * done as f32 / FADE_LEN as f32).cos();
+                l = m.fade_from[0] * (1.0 - env) + l * env;
+                rr = m.fade_from[1] * (1.0 - env) + rr * env;
+                m.fade_in -= 1;
+            }
+            blk[k] = l;
+            blk[FRAMES + k] = rr;
+            blk[2 * FRAMES + k] = (l + rr) * 0.5;
+            m.last_out = [l, rr];
+            pos += step;
         }
-        r = r.wrapping_add(FRAMES as u32);
+        m.dsp.flush_denormals();
+        let adv = pos.floor() as u32;
+        r = base_r.wrapping_add(adv);
+        m.frac = pos - adv as f64;
+        m.was_ok = true;
         BLOCKS.fetch_add(1, Ordering::Relaxed);
     } else {
         blk.fill(0.0);
+        // Soft cosine fade-out from the last sample on underrun/stop so there is never an audible click or pop.
+        if m.was_ok && (m.last_out[0].abs() > 1e-6 || m.last_out[1].abs() > 1e-6) {
+            for k in 0..FADE_LEN {
+                let env = 0.5 + 0.5 * (std::f32::consts::PI * (k + 1) as f32 / FADE_LEN as f32).cos();
+                let l = m.last_out[0] * env;
+                let rr = m.last_out[1] * env;
+                blk[k] = l;
+                blk[FRAMES + k] = rr;
+                blk[2 * FRAMES + k] = (l + rr) * 0.5;
+            }
+        }
+        m.last_out = [0.0, 0.0];
+        m.was_ok = false;
+        m.dsp.reset();
+        RESAMPLE_RATE.store(1.0f32.to_bits(), Ordering::Relaxed);
         NORM_DB.store(want.to_bits(), Ordering::Relaxed); // nothing playing: no ramp to hear
     }
     R.store(r, Ordering::Relaxed);
@@ -460,6 +644,15 @@ pub unsafe fn install(image: usize, clone: usize) -> Result<(), String> {
         log(&format!("inject: clone asset effect {:#x} -> none", rd(asset + AS_EFFECT)));
         core::ptr::write_unaligned((asset + AS_EFFECT) as *mut u32, 0xffff_ffff);
     }
+    // Initialize car-audio DSP from vi_radio.toml [audio] BEFORE installing the vtable hook (zero audio-thread locks).
+    let toml = std::fs::read_to_string(crate::our_dir().join("vi_radio.toml")).unwrap_or_default();
+    let audio_cfg = crate::dsp::AudioConfig::parse(&toml);
+    (*MIXER.0.get()).dsp = crate::dsp::CarDsp::from_config(audio_cfg, SR);
+    log(&format!(
+        "inject: car DSP bass {:+.1} dB @ {:.0} Hz, treble {:+.1} dB @ {:.0} Hz, headroom {:.1} dB, width {:.2}, limiter {}; jitter cushion {:.0} ms",
+        audio_cfg.bass_boost_db, crate::dsp::BASS_FREQ_HZ, audio_cfg.treble_boost_db, crate::dsp::TREBLE_FREQ_HZ,
+        crate::dsp::PRE_EQ_HEADROOM_DB, audio_cfg.stereo_width, if audio_cfg.limiter { "on" } else { "off" }, TARGET_Q as f64 * 1000.0 / SR
+    ));
     IMAGE.store(image, Ordering::SeqCst);
     SLOT.store(slot, Ordering::SeqCst);
     CLONE.store(clone, Ordering::SeqCst);
@@ -498,113 +691,98 @@ pub unsafe extern "system" fn vi_inject_gain(p: *const u64) -> u32 {
 }
 
 pub fn stats() -> String {
-    format!("calls {} hits {} blocks {} underruns {} skips {} lost {} gated {} queued {:.0} ms local-file gain {:+.1} dB overlap {} ticks ({} out of order) muted {}",
+    format!("calls {} hits {} blocks {} underruns {} skips {} lost {} gated {} discont {} queued {:.0} ms rate {:.4}x local-file gain {:+.1} dB overlap {} ticks ({} out of order) muted {}",
         CALLS.load(Ordering::Relaxed), HITS.load(Ordering::Relaxed), BLOCKS.load(Ordering::Relaxed), UNDERRUNS.load(Ordering::Relaxed),
         SKIPS.load(Ordering::Relaxed), SPINS_LOST.load(Ordering::Relaxed), GATED.load(Ordering::Relaxed),
-        QUEUED.load(Ordering::Relaxed) as f64 * 1000.0 / SR, f(&NORM_DB), OVERLAP_TICKS.load(Ordering::Relaxed),
+        DISCONTINUITIES.load(Ordering::Relaxed),
+        QUEUED.load(Ordering::Relaxed) as f64 * 1000.0 / SR, f(&RESAMPLE_RATE), f(&NORM_DB), OVERLAP_TICKS.load(Ordering::Relaxed),
         OUT_OF_ORDER.load(Ordering::Relaxed), MUTED.load(Ordering::Relaxed))
 }
 
-// ---- Spotify's own output (runs on the link thread; COM initialized there) ----
+// ---- player's own output (runs on the link thread; COM initialized there) ----
 
 fn vol_file() -> std::path::PathBuf { crate::our_dir().join("vi_radio_spotify_volume.txt") }
 
 pub(crate) fn spotify_pids() -> Vec<u32> {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
-    let mut out = Vec::new();
-    unsafe {
-        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snap as isize == -1 { return out; }
-        let mut e: PROCESSENTRY32W = std::mem::zeroed();
-        e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-        let mut ok = Process32FirstW(snap, &mut e) != 0;
-        while ok {
-            let n = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
-            if String::from_utf16_lossy(&e.szExeFile[..n]).eq_ignore_ascii_case("Spotify.exe") { out.push(e.th32ProcessID); }
-            ok = Process32NextW(snap, &mut e) != 0;
-        }
-        CloseHandle(snap);
-    }
-    out
+    crate::player::pids_for(crate::player::Player::Spotify)
 }
 
-/// Every audio session of a Spotify process on every active output device.
-unsafe fn spotify_sessions() -> Vec<ISimpleAudioVolume> {
-    let pids = spotify_pids();
-    let mut out = Vec::new();
-    if pids.is_empty() { return out; }
-    let Ok(en) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else { return out };
-    let Ok(col) = en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else { return out };
-    for i in 0..col.GetCount().unwrap_or(0) {
-        let Ok(dev) = col.Item(i) else { continue };
-        let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { continue };
-        let Ok(se) = mgr.GetSessionEnumerator() else { continue };
-        for j in 0..se.GetCount().unwrap_or(0) {
-            let Ok(c) = se.GetSession(j) else { continue };
-            let Ok(c2) = c.cast::<IAudioSessionControl2>() else { continue };
-            if !pids.contains(&c2.GetProcessId().unwrap_or(0)) { continue; }
-            if let Ok(v) = c.cast::<ISimpleAudioVolume>() { out.push(v); }
-        }
-    }
-    out
+/// Every Core Audio session belonging to `player` across all active output devices (matched via `IAudioSessionManager2`
+/// / `IAudioSessionEnumerator` by UWP session identifier, process exe, or Volume Mixer grouping param).
+unsafe fn player_sessions(player: crate::player::Player) -> Vec<crate::player::AudioSession> {
+    crate::player::audio_sessions(player)
 }
 
-/// Spotify's volume while it plays through the game. Owned by the link thread.
+/// The active player's volume while it plays through the game. Owned by the link thread.
 pub struct SpotifyVolume {
-    /// the volume (and Spotify's own mute) to put back, saved when we first lowered it; None = we have not lowered it
-    saved: Option<(f32, bool)>,
+    /// the player, volume and mute state to put back, saved when we first lowered it; None = we have not lowered it
+    saved: Option<(crate::player::Player, f32, bool)>,
     restore_due: Option<Instant>,
     last_check: Option<Instant>,
+    last_playing: bool,
 }
 
 impl SpotifyVolume {
     /// Start of the link thread: a volume left low by a crash is put back.
     pub fn new() -> Self {
-        let mut s = SpotifyVolume { saved: None, restore_due: None, last_check: None };
+        let mut s = SpotifyVolume { saved: None, restore_due: None, last_check: None, last_playing: false };
         let lock = FileLock::take();
         // no lock: an older guard is restoring right now; the file stays its job
         if let (Some(_), Ok(t)) = (&lock, std::fs::read_to_string(vol_file())) {
-            let (v, m) = parse_saved(&t);
-            s.saved = Some((v, m));
-            log(&format!("inject: Spotify volume was left lowered (crash?); putting back {v:.2}"));
-            // take the file over: an older guard still waiting for Spotify then leaves it alone. Our guard first, so
+            let (v, m, player) = parse_saved_with_player(&t);
+            s.saved = Some((player, v, m));
+            log(&format!("inject: {} volume was left lowered (crash?); putting back {v:.2}", player.display_name()));
+            // take the file over: an older guard still waiting for the player then leaves it alone. Our guard first, so
             // a crash in between still has one (the old guard until the write, ours after it)
             spawn_guard();
-            let _ = std::fs::write(vol_file(), saved_line(v, m));
+            let _ = std::fs::write(vol_file(), saved_line_for(v, m, player));
         }
         drop(lock);
         if s.saved.is_some() { s.restore_now(); }
         s
     }
 
-    /// Called every link tick: `on` = our station plays and the hook is in; `grace` = the player just left it and
-    /// Spotify keeps playing (link.rs GRACE): stay lowered and keep the ring filled, so coming back is instant;
-    /// `playing` = Spotify was playing at the last look (decides how long the volume ramp is waited out).
-    pub fn tick(&mut self, on: bool, grace: bool, playing: bool) {
+    /// Called every link tick: `player` = active player; `on` = our station plays and the hook/capture for `player` is
+    /// ready; `grace` = the player just left it and the app keeps playing (link.rs GRACE): stay lowered and keep the
+    /// ring filled, so coming back is instant; `playing` = app was playing at the last look (decides how long the
+    /// volume ramp is waited out).
+    pub fn tick(&mut self, player: Option<crate::player::Player>, on: bool, grace: bool, playing: bool) {
+        let started_playing = playing && !self.last_playing;
+        self.last_playing = playing;
+        // if another player is currently lowered (e.g. auto switched from Spotify to Apple Music), restore it first
+        if let Some((saved_player, _, _)) = self.saved {
+            if player.is_some_and(|p| p != saved_player) {
+                if FEED.swap(false, Ordering::SeqCst) { log("inject: feeding off (player switched)"); }
+                self.restore_now();
+                if self.saved.is_some() { return; }
+            }
+        }
         if on {
+            let Some(player) = player else { return };
             self.restore_due = None;
-            // (re)lower every 2 s at most: Spotify makes its session when it starts playing, and a user may raise it
-            if self.last_check.map(|t| t.elapsed() < Duration::from_secs(2)).unwrap_or(false) && FEED.load(Ordering::Relaxed) { return; }
+            // (re)lower right when playback begins and every 0.5 s: UWP apps (Apple Music) may spawn a new playback
+            // session on another PID only after Play starts, and a user may raise the mixer slider
+            if !started_playing && self.last_check.map(|t| t.elapsed() < Duration::from_millis(500)).unwrap_or(false) && FEED.load(Ordering::Relaxed) { return; }
             self.last_check = Some(Instant::now());
-            unsafe { self.lower(playing); }
-        } else if grace && self.saved.is_some() {
+            unsafe { self.lower(player, playing); }
+        } else if grace && self.saved.is_some_and(|(p, _, _)| Some(p) == player) {
             self.restore_due = None; // nothing to do: no wave player of ours runs, the ring just keeps the latest audio
         } else {
             if FEED.swap(false, Ordering::SeqCst) { log("inject: feeding off"); }
             if self.saved.is_some() {
-                // after the link paused Spotify, so its full-volume tail is not heard
+                // after the link paused the player, so its full-volume tail is not heard
                 let due = *self.restore_due.get_or_insert_with(|| Instant::now() + Duration::from_millis(600));
                 if Instant::now() >= due { self.restore_now(); }
             }
         }
     }
 
-    unsafe fn lower(&mut self, playing: bool) {
-        let sess = spotify_sessions();
+    unsafe fn lower(&mut self, player: crate::player::Player, playing: bool) {
+        let sess = player_sessions(player);
         if sess.is_empty() { return; }
-        let mut changed = false;
-        for v in &sess {
+        let mut changed = 0usize;
+        for s in &sess {
+            let v = &s.volume;
             let Ok(cur) = v.GetMasterVolume() else { continue };
             // muted (in the volume mixer) silences the capture too: unmute while we play, mute again after
             let Ok(muted) = v.GetMute().map(|b| b.as_bool()) else { continue };
@@ -614,24 +792,31 @@ impl SpotifyVolume {
                     let Some(_lock) = FileLock::take() else { return };
                     let keep = cur;
                     // no file = nothing could put the volume back after the game exits: then do not lower at all
-                    if let Err(e) = std::fs::write(vol_file(), saved_line(keep, muted)) {
-                        if !WRITE_WARNED.swap(true, Ordering::Relaxed) { log(&format!("inject: cannot write the volume file ({e}); Spotify is not lowered")); }
+                    if let Err(e) = std::fs::write(vol_file(), saved_line_for(keep, muted, player)) {
+                        if !WRITE_WARNED.swap(true, Ordering::Relaxed) { log(&format!("inject: cannot write the volume file ({e}); {} is not lowered", player.display_name())); }
                         return;
                     }
-                    self.saved = Some((keep, muted));
+                    self.saved = Some((player, keep, muted));
                     spawn_guard();
                 }
             }
+            let mut this_changed = false;
             if cur > V_LOW * 1.5 || muted {
                 if v.SetMasterVolume(V_LOW, std::ptr::null()).is_err() { continue; }
-                changed = true;
+                this_changed = true;
             }
-            if muted && v.SetMute(false, std::ptr::null()).is_ok() { changed = true; }
+            if muted && v.SetMute(false, std::ptr::null()).is_ok() { this_changed = true; }
+            if this_changed { changed += 1; }
         }
-        if changed {
+        if changed > 0 {
             let hold = if playing { HOLD } else { HOLD_PAUSED };
             HOLD_UNTIL.store((crate::beat::now_s() + hold.as_secs_f64()).to_bits(), Ordering::SeqCst);
-            log(&format!("inject: Spotify lowered to {V_LOW} (was {:.2}); its audio goes through the game", self.saved.map_or(1.0, |s| s.0)));
+            let desc: Vec<String> = sess.iter().map(|s| {
+                let exe = if s.exe.is_empty() { "?" } else { s.exe.as_str() };
+                format!("{}:{exe}({})", s.pid, if s.active { "active" } else { "idle" })
+            }).collect();
+            log(&format!("inject: {} lowered to {V_LOW} (was {:.2}; {changed}/{} sessions [{}]); its audio goes through the game",
+                player.display_name(), self.saved.map_or(1.0, |s| s.1), sess.len(), desc.join(", ")));
             VOL_EVENT.store(1, Ordering::Relaxed);
             VOL_GEN.fetch_add(1, Ordering::Relaxed);
         }
@@ -642,12 +827,13 @@ impl SpotifyVolume {
     fn restore_now(&mut self) {
         FEED.store(false, Ordering::SeqCst);
         COMP.store(1f32.to_bits(), Ordering::SeqCst);
-        let (v, muted) = self.saved.unwrap_or((1.0, false));
-        let sess = unsafe { spotify_sessions() };
+        let (player, v, muted) = self.saved.unwrap_or((crate::player::Player::Spotify, 1.0, false));
+        let sess = unsafe { player_sessions(player) };
+        let vols: Vec<ISimpleAudioVolume> = sess.into_iter().map(|s| s.volume).collect();
         let lock = FileLock::take();
-        // Spotify closed (or no session yet): Windows keeps the low volume for it. Or a call failed, or no lock. Either
+        // Player closed (or no session yet): Windows keeps the low volume for it. Or a call failed, or no lock. Either
         // way: keep the file and try again in 5 s
-        if lock.is_none() || sess.is_empty() || !unsafe { put_back(&sess, v, muted) } {
+        if lock.is_none() || vols.is_empty() || !unsafe { put_back(&vols, v, muted) } {
             self.restore_due = Some(Instant::now() + Duration::from_secs(5));
             return;
         }
@@ -655,7 +841,7 @@ impl SpotifyVolume {
         let _ = std::fs::remove_file(vol_file());
         drop(lock);
         self.restore_due = None;
-        log(&format!("inject: Spotify volume back to {v:.2}{} ({} sessions)", if muted { ", muted" } else { "" }, sess.len()));
+        log(&format!("inject: {} volume back to {v:.2}{} ({} sessions)", player.display_name(), if muted { ", muted" } else { "" }, vols.len()));
         VOL_EVENT.store(2, Ordering::Relaxed);
         VOL_GEN.fetch_add(1, Ordering::Relaxed);
     }
@@ -709,11 +895,11 @@ impl Drop for FileLock {
     }
 }
 
-/// The volume file: "<volume>[ muted] pid=<game pid>" ("muted": Spotify was muted in the volume mixer before we
-/// unmuted it; pid: the game that owns the file, so the guard of an older game leaves a newer game's file alone).
-/// Files without a pid (older builds) are read too.
-fn saved_line(v: f32, muted: bool) -> String {
-    format!("{v}{} pid={}", if muted { " muted" } else { "" }, std::process::id())
+/// The volume file: "<volume>[ muted] pid=<game pid> player=<apple_music|spotify>" ("muted": the app was muted in
+/// the volume mixer before we unmuted it; pid: the game that owns the file, so the guard of an older game leaves a
+/// newer game's file alone; player: which app's volume was lowered, defaulting to Spotify for older files).
+fn saved_line_for(v: f32, muted: bool, player: crate::player::Player) -> String {
+    format!("{v}{} pid={} player={}", if muted { " muted" } else { "" }, std::process::id(), player.id())
 }
 fn saved_owner(t: &str) -> Option<u32> {
     t.split_whitespace().find_map(|x| x.strip_prefix("pid=")).and_then(|x| x.parse().ok())
@@ -722,6 +908,15 @@ fn parse_saved(t: &str) -> (f32, bool) {
     let mut it = t.split_whitespace();
     let v = it.next().and_then(|x| x.parse::<f32>().ok()).filter(|v| *v >= 0.0 && *v <= 1.0).unwrap_or(1.0);
     (v, it.next() == Some("muted"))
+}
+fn parse_saved_with_player(t: &str) -> (f32, bool, crate::player::Player) {
+    let (v, muted) = parse_saved(t);
+    let player = t
+        .split_whitespace()
+        .find_map(|x| x.strip_prefix("player="))
+        .and_then(crate::player::Player::from_id)
+        .unwrap_or(crate::player::Player::Spotify);
+    (v, muted, player)
 }
 
 #[cfg(test)]
@@ -798,6 +993,106 @@ mod tests {
         assert_eq!(saved_owner("0.42 pid=77"), Some(77));
         assert_eq!(saved_owner("0.42 muted"), None);
         assert_eq!(saved_owner("0.42 pid=x"), None);
+        assert_eq!(
+            super::parse_saved_with_player("0.75 muted pid=99 player=apple_music"),
+            (0.75, true, crate::player::Player::AppleMusic)
+        );
+        assert_eq!(
+            super::parse_saved_with_player("0.5 pid=99 player=spotify"),
+            (0.5, false, crate::player::Player::Spotify)
+        );
+        assert_eq!(
+            super::parse_saved_with_player("0.42 pid=99"),
+            (0.42, false, crate::player::Player::Spotify)
+        );
+    }
+
+    #[test]
+    fn soft_fade_on_prime_and_underrun() {
+        use super::*;
+        unsafe {
+            FEED.store(true, Ordering::SeqCst);
+            COMP.store(1.0f32.to_bits(), Ordering::SeqCst);
+            HOLD_UNTIL.store(0, Ordering::SeqCst);
+            GAIN.store(1.0f32.to_bits(), Ordering::SeqCst);
+            NORM_DB.store(0, Ordering::SeqCst);
+            PRIMED.store(false, Ordering::SeqCst);
+            W.store(0, Ordering::SeqCst);
+            R.store(0, Ordering::SeqCst);
+            (*MIXER.0.get()).dsp = crate::dsp::CarDsp::bypassed();
+            (*MIXER.0.get()).was_ok = false;
+            (*MIXER.0.get()).fade_from = [0.0, 0.0];
+            {
+                let mut st = PUSH_STATE.lock().unwrap();
+                st.was_silent = false;
+                st.last_pushed = [0.5, 0.5];
+            }
+
+            // Fill exactly PREROLL (180 ms) with DC 0.5 so any pop/step discontinuity is immediately visible.
+            let chunk = vec![0.5f32; 512 * 2];
+            let mut pushed = 0u32;
+            while pushed < PREROLL {
+                push(Some(&chunk), 512, 100.0, false);
+                pushed += 512;
+            }
+            let mut blk = [0.0f32; FRAMES * 3];
+            build(&mut blk);
+            // Starts smoothly from 0.0 (cosine fade-in over FADE_LEN = 64 samples) and reaches 0.5 afterward.
+            assert!(blk[0].abs() < 1e-5, "fade-in must start at zero, got {}", blk[0]);
+            assert!(blk[FADE_LEN / 2] > 0.2 && blk[FADE_LEN / 2] < 0.35);
+            assert!((blk[FADE_LEN + 4] - 0.5).abs() < 0.02, "steady sample should be ~0.5, got {}", blk[FADE_LEN + 4]);
+
+            // Drain until underrun occurs; the underrun block must smoothly fade down from ~0.5 to 0.0.
+            let mut underrun_blk = None;
+            for _ in 0..80 {
+                let before = UNDERRUNS.load(Ordering::Relaxed);
+                build(&mut blk);
+                if UNDERRUNS.load(Ordering::Relaxed) > before {
+                    underrun_blk = Some(blk);
+                    break;
+                }
+            }
+            let ub = underrun_blk.expect("expected underrun after draining ring");
+            assert!(ub[0] > 0.45, "fade-out should start near last output (~0.5), got {}", ub[0]);
+            assert!(ub[FADE_LEN / 2] > 0.15 && ub[FADE_LEN / 2] < 0.35);
+            assert!(ub[FADE_LEN - 1].abs() < 1e-4, "fade-out must end at zero, got {}", ub[FADE_LEN - 1]);
+            assert_eq!(ub[FADE_LEN], 0.0);
+            FEED.store(false, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn declick_smooths_discontinuity_and_silent_packets() {
+        let mut st = super::DeclickState::new();
+        st.was_silent = false;
+        st.last_pushed = [0.6, -0.6];
+
+        // Discontinuous jump from +0.6 to -0.6 must crossfade smoothly over DECLICK_LEN samples.
+        let neg = vec![-0.6f32; 256 * 2];
+        let mut out = Vec::with_capacity(256);
+        st.write_packet(Some(&neg), 256, 1.0, true, |l, _| out.push(l));
+        assert!((out[0] - 0.6).abs() < 1e-6, "discontinuity fade must start from previous sample, got {}", out[0]);
+        let max_step = out.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+        assert!(max_step < 0.04, "discontinuity step too sharp: {max_step}");
+        assert!((out[255] + 0.6).abs() < 1e-6);
+
+        // Silent packet after non-zero audio must cosine-fade smoothly down to 0.0.
+        out.clear();
+        st.write_packet(None, 256, 1.0, false, |l, _| out.push(l));
+        assert!(out[0] < -0.55, "silent fade-out should start near -0.6, got {}", out[0]);
+        let max_step_sil = out.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+        assert!(max_step_sil < 0.04, "silent transition step too sharp: {max_step_sil}");
+        assert!(out[super::DECLICK_LEN - 1].abs() < 1e-5);
+        assert_eq!(out[super::DECLICK_LEN], 0.0);
+
+        // Resuming audio (+0.5) after silence must cosine-fade smoothly up from 0.0.
+        out.clear();
+        let pos = vec![0.5f32; 256 * 2];
+        st.write_packet(Some(&pos), 256, 1.0, false, |l, _| out.push(l));
+        assert_eq!(out[0], 0.0);
+        let max_step_res = out.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+        assert!(max_step_res < 0.04, "resume from silence step too sharp: {max_step_res}");
+        assert!((out[255] - 0.5).abs() < 1e-6);
     }
 }
 
@@ -874,12 +1169,12 @@ pub unsafe extern "system" fn vi_guard(_hwnd: usize, _hinst: usize, cmd: *const 
                     true
                 }
                 Ok(t) => {
-                    let (v, muted) = parse_saved(&t);
-                    let sess = spotify_sessions();
-                    let ok = !sess.is_empty() && put_back(&sess, v, muted);
+                    let (v, muted, player) = parse_saved_with_player(&t);
+                    let vols: Vec<ISimpleAudioVolume> = player_sessions(player).into_iter().map(|s| s.volume).collect();
+                    let ok = !vols.is_empty() && put_back(&vols, v, muted);
                     if ok {
                         let _ = std::fs::remove_file(vol_file());
-                        log(&format!("guard: game {pid} exited with Spotify lowered; volume back to {v:.2}"));
+                        log(&format!("guard: game {pid} exited with {} lowered; volume back to {v:.2} ({} sessions)", player.display_name(), vols.len()));
                     }
                     ok
                 }
