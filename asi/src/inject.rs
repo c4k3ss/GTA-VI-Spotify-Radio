@@ -1137,6 +1137,20 @@ fn spawn_guard() {
     }
 }
 
+/// Pauses `player` through its media session (a closed player or no session: nothing to do).
+fn pause_session(player: crate::player::Player) {
+    use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager as Manager;
+    let Ok(Ok(mgr)) = Manager::RequestAsync().map(|op| op.join()) else { return };
+    let Ok(sessions) = mgr.GetSessions() else { return };
+    for i in 0..sessions.Size().unwrap_or(0) {
+        let Ok(s) = sessions.GetAt(i) else { continue };
+        if s.SourceAppUserModelId().map(|id| player.matches_aumid(&id.to_string())).unwrap_or(false) {
+            if let Ok(op) = s.TryPauseAsync() { let _ = op.join(); }
+            log(&format!("guard: {} paused before its volume comes back", player.display_name()));
+        }
+    }
+}
+
 /// rundll32 entry (runs in the guard process, not in the game): wait for the game, then put Spotify's volume back.
 #[no_mangle]
 pub unsafe extern "system" fn vi_guard(_hwnd: usize, _hinst: usize, cmd: *const u8, _show: i32) {
@@ -1157,6 +1171,8 @@ pub unsafe extern "system" fn vi_guard(_hwnd: usize, _hinst: usize, cmd: *const 
         CloseHandle(h);
     }
     let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+    let pause_on_start = crate::link::toml_bool(&std::fs::read_to_string(crate::our_dir().join("vi_radio.toml")).unwrap_or_default(), "pause_on_start").unwrap_or(true);
+    let mut paused = false;
     // Spotify may be closed right now: keep trying for a while (it gets its session back when it plays again)
     for _ in 0..2400 {
         let done = match FileLock::take() {
@@ -1171,6 +1187,13 @@ pub unsafe extern "system" fn vi_guard(_hwnd: usize, _hinst: usize, cmd: *const 
                 Ok(t) => {
                     let (v, muted, player) = parse_saved_with_player(&t);
                     let vols: Vec<ISimpleAudioVolume> = player_sessions(player).into_iter().map(|s| s.volume).collect();
+                    // paused first: a player still playing would burst out at full volume the moment it is put back
+                    // (pause_on_start = false: its music was the user's own and goes on)
+                    if !paused && !vols.is_empty() && pause_on_start {
+                        paused = true;
+                        pause_session(player);
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
                     let ok = !vols.is_empty() && put_back(&vols, v, muted);
                     if ok {
                         let _ = std::fs::remove_file(vol_file());

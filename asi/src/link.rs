@@ -816,7 +816,7 @@ pub fn split_features(title: &str) -> (String, Vec<String>) {
 }
 
 /// `key = true` / `key = false` (any spacing and case, `#` comments) in vi_radio.toml; None = not set.
-fn toml_bool(toml: &str, key: &str) -> Option<bool> {
+pub(crate) fn toml_bool(toml: &str, key: &str) -> Option<bool> {
     match toml_value(toml, key)?.as_str() { "true" => Some(true), "false" => Some(false), _ => None }
 }
 
