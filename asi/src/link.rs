@@ -695,6 +695,7 @@ impl Link {
                 self.publish_song(&title, &artist);
             }
             let key = crate::loud::key(&title, &artist, &album);
+            self.art.set_badge(match self.last_repeat { MediaPlaybackAutoRepeatMode::List => 1, MediaPlaybackAutoRepeatMode::Track => 2, _ => 0 });
             self.art.tick(&props, &key);
             if player.is_apple_music() {
                 self.loud.tick_player(Player::AppleMusic, &key, &title, Some(true));

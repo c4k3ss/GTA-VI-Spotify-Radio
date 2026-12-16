@@ -30,13 +30,15 @@ pub struct Art {
     started: Option<Instant>,
     next: usize,           // the next FETCH_AT entry for this song
     last_err: String,
-    decoded: Option<(u64, u64)>, // the last decoded thumbnail: hash of its bytes, hash of its pixels
+    decoded: Option<(u64, u64)>, // the last decoded thumbnail: hash of its bytes, hash of its pixels (badge included)
+    orig: Option<Vec<u8>>,       // its pixels as decoded, without the badge
+    badge: u8,                   // repeat badge on the cover's corner: 0 none, 1 album, 2 song
 }
 
 impl Art {
     pub fn new(on: bool) -> Self {
         if on { log("art: album_art = true: the wheel icon shows the song's album cover"); }
-        Art { on, key: String::new(), started: None, next: 0, last_err: String::new(), decoded: None }
+        Art { on, key: String::new(), started: None, next: 0, last_err: String::new(), decoded: None, orig: None, badge: 0 }
     }
 
     /// A read is due now (the link loop wakes up for it). Only in the song's read window: a tick that never gets to
@@ -46,11 +48,23 @@ impl Art {
             && s.elapsed() < FETCH_AT[FETCH_AT.len() - 1] + Duration::from_secs(1))
     }
 
+    /// The repeat badge the cover wears (0 none, 1 album, 2 song): a cover already on the wheel is made again with it.
+    pub fn set_badge(&mut self, badge: u8) {
+        if badge == self.badge { return; }
+        self.badge = badge;
+        let (Some(orig), Some((raw, _))) = (&self.orig, self.decoded) else { return };
+        if !self.on || crate::icon::art_target().is_none() { return; }
+        let (h, px) = compose(orig, badge);
+        self.decoded = Some((raw, h));
+        crate::icon::show_art(Some((h, px)));
+    }
+
     /// Each link tick with the song's media properties (`key`: loud::key of the song).
     pub fn tick(&mut self, props: &Props, key: &str) {
         if !self.on { return; }
         if key != self.key {
             self.key = key.to_string();
+            self.orig = None;
             self.started = Some(Instant::now());
             self.next = 0;
         }
@@ -72,9 +86,10 @@ impl Art {
         });
         match r {
             Ok(Some(Some((raw, px)))) => {
-                let h = hash(&px);
+                let (h, shown) = compose(&px, self.badge);
+                self.orig = Some(px);
                 self.decoded = Some((raw, h));
-                if crate::icon::art_target() != Some(h) { crate::icon::show_art(Some((h, px))); }
+                if crate::icon::art_target() != Some(h) { crate::icon::show_art(Some((h, shown))); }
             }
             Ok(Some(None)) => {}
             Ok(None) => none(last),
@@ -160,6 +175,56 @@ fn crop(w: u32, h: u32) -> (u32, u32, u32, u32) {
     (sw, sh, (sw - SIDE) / 2, (sh - SIDE) / 2)
 }
 
+/// The cover with its repeat badge, and the hash of that.
+fn compose(px: &[u8], badge: u8) -> (u64, Vec<u8>) {
+    let mut out = px.to_vec();
+    draw_badge(&mut out, badge);
+    (hash(&out) ^ (badge as u64).wrapping_mul(0x9e3779b97f4a7c15), out)
+}
+
+/// The repeat badge in the top-right corner: a dark disc with a circular arrow, and a 1 in it for repeating the song
+/// (`mode` 2; 1 = the album, the arrow alone; 0 = nothing). Drawn with 3x3 samples a pixel, so its edges are smooth.
+fn draw_badge(px: &mut [u8], mode: u8) {
+    if mode == 0 || px.len() != (SIDE * SIDE * 4) as usize { return; }
+    const R: f32 = 30.0;
+    let (cx, cy) = (SIDE as f32 - 6.0 - R, 6.0 + R);
+    // the ring has a gap from g0 to g1; its arrowhead sits at g0 and points on, into the gap
+    let (g0, g1) = (-50f32.to_radians(), -15f32.to_radians());
+    let (n, t) = ((g0.cos(), g0.sin()), (-g0.sin(), g0.cos()));
+    let p = (15.0 * n.0, 15.0 * n.1);
+    let tri = [(p.0 + 9.0 * n.0 - 2.0 * t.0, p.1 + 9.0 * n.1 - 2.0 * t.1), (p.0 - 9.0 * n.0 - 2.0 * t.0, p.1 - 9.0 * n.1 - 2.0 * t.1),
+               (p.0 + 11.0 * t.0, p.1 + 11.0 * t.1)];
+    let inside = |q: (f32, f32), v: &[(f32, f32); 3]| {
+        let s = |a: (f32, f32), b: (f32, f32)| (b.0 - a.0) * (q.1 - a.1) - (b.1 - a.1) * (q.0 - a.0);
+        let (d1, d2, d3) = (s(v[0], v[1]), s(v[1], v[2]), s(v[2], v[0]));
+        !((d1 < 0.0 || d2 < 0.0 || d3 < 0.0) && (d1 > 0.0 || d2 > 0.0 || d3 > 0.0))
+    };
+    let flag = [(-1.5, -8.5), (-1.5, -2.5), (-6.5, -2.5)];
+    let (x0, y0) = ((cx - R) as i32 - 1, (cy - R) as i32 - 1);
+    for y in y0..y0 + 2 * R as i32 + 3 {
+        for x in x0..x0 + 2 * R as i32 + 3 {
+            if x < 0 || y < 0 || x >= SIDE as i32 || y >= SIDE as i32 { continue; }
+            let (mut disc, mut glyph) = (0u32, 0u32);
+            for sy in 0..3 { for sx in 0..3 {
+                let q = (x as f32 + (sx as f32 + 0.5) / 3.0 - cx, y as f32 + (sy as f32 + 0.5) / 3.0 - cy);
+                let d = q.0.hypot(q.1);
+                if d > R { continue; }
+                disc += 1;
+                let a = q.1.atan2(q.0);
+                let ring = (12.5..=17.5).contains(&d) && !(g0..=g1).contains(&a);
+                let one = mode == 2 && ((-1.5..=2.0).contains(&q.0) && (-8.0..=8.0).contains(&q.1)
+                    || (-5.0..=5.5).contains(&q.0) && (6.5..=8.5).contains(&q.1) || inside(q, &flag));
+                if ring || inside(q, &tri) || one { glyph += 1; }
+            } }
+            if disc == 0 { continue; }
+            let o = ((y as u32 * SIDE + x as u32) * 4) as usize;
+            let blend = |px: &mut [u8], to: f32, a: f32| for c in &mut px[o..o + 3] { *c = (*c as f32 + (to - *c as f32) * a).round() as u8; };
+            blend(px, 0.0, 0.7 * disc as f32 / 9.0);
+            if glyph > 0 { blend(px, 255.0, glyph as f32 / 9.0); }
+        }
+    }
+}
+
 fn hash(px: &[u8]) -> u64 {
     // FNV-1a over every 4th pixel: enough to tell covers apart
     let mut h: u64 = 0xcbf29ce484222325;
@@ -193,6 +258,18 @@ mod tests {
         assert_eq!(crop(300, 400), (256, 341, 0, 42));
         assert_eq!(crop(1, 1), (256, 256, 0, 0));
         assert_eq!(crop(8192, 2048), (1024, 256, 384, 0));
+    }
+
+    #[test]
+    fn the_repeat_badge_stays_in_the_top_right_corner() {
+        let plain = vec![128u8; (SIDE * SIDE * 4) as usize];
+        let (none, album, song) = (compose(&plain, 0), compose(&plain, 1), compose(&plain, 2));
+        assert_eq!(none.1, plain);
+        assert!(album.1 != plain && song.1 != album.1);
+        assert!(none.0 != album.0 && album.0 != song.0 && none.0 != song.0);
+        for (i, (a, b)) in plain.chunks_exact(4).zip(song.1.chunks_exact(4)).enumerate() {
+            if a != b { assert!(i as u32 % SIDE >= SIDE - 70 && (i as u32 / SIDE) < 70, "pixel {i} changed"); }
+        }
     }
 
     #[test]
