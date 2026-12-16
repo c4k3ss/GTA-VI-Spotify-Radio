@@ -337,8 +337,7 @@ impl Link {
 
     /// `auto`: of the running players, the one that plays (as the last tick saw); the first of ORDER if none or several.
     fn pick_auto(&self) -> Option<Player> {
-        let running = crate::player::running(PlayerMode::Auto);
-        running.iter().copied().find(|p| self.playing[p.index()]).or(running.first().copied())
+        choose_auto(&crate::player::running(PlayerMode::Auto), &self.playing, self.active_player)
     }
 
     fn set_active_player(&mut self, r: usize, player: Player) {
@@ -745,6 +744,14 @@ impl Link {
     }
 }
 
+/// `auto`: the running player that plays (the first of ORDER if several do); with none playing (a song change, a pause)
+/// the one followed so far stays, or the player that is not playing would be lowered while the other one plays on.
+fn choose_auto(running: &[Player], playing: &[bool; 4], current: Option<Player>) -> Option<Player> {
+    running.iter().copied().find(|p| playing[p.index()])
+        .or(current.filter(|c| running.contains(c)))
+        .or(running.first().copied())
+}
+
 /// Repeat goes off -> album (the list) -> song (the track) -> off, as Spotify's own button does.
 fn next_repeat(cur: MediaPlaybackAutoRepeatMode) -> MediaPlaybackAutoRepeatMode {
     match cur {
@@ -984,6 +991,21 @@ mod tests {
         assert_eq!(p("paused\tS\tB\tA\t0\t1\t50\toff\tcontext\t\tno\t"), Some((false, M::List)));
         assert_eq!(p("paused\tS\tB\tA\t0\t1\t50\toff\toff\t\tno\t"), Some((false, M::None)));
         assert_eq!(p("nothing playing"), None);
+    }
+
+    #[test]
+    fn auto_keeps_the_player_through_a_pause() {
+        use super::{choose_auto, Player::*};
+        let none = [false; 4];
+        let only = |p: super::Player| { let mut a = [false; 4]; a[p.index()] = true; a };
+        let both = [Spotify, Spotifast];
+        assert_eq!(choose_auto(&both, &none, Some(Spotifast)), Some(Spotifast)); // Spotifast between two songs
+        assert_eq!(choose_auto(&both, &none, None), Some(Spotify));
+        assert_eq!(choose_auto(&both, &only(Spotifast), Some(Spotify)), Some(Spotifast));
+        let mut two = only(Spotifast); two[Spotify.index()] = true;
+        assert_eq!(choose_auto(&both, &two, Some(Spotifast)), Some(Spotify)); // both play: Spotify wins
+        assert_eq!(choose_auto(&[Spotifast], &none, Some(Spotify)), Some(Spotifast)); // the followed one closed
+        assert_eq!(choose_auto(&[], &none, Some(Spotify)), None);
     }
 
     #[test]

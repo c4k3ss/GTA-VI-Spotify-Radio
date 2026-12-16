@@ -720,12 +720,15 @@ pub struct SpotifyVolume {
     restore_due: Option<Instant>,
     last_check: Option<Instant>,
     last_playing: bool,
+    /// a volume left low by a crash for a player that is not running (and not the one playing now): put back when it shows
+    stale: Option<(crate::player::Player, f32, bool)>,
+    stale_at: Instant,
 }
 
 impl SpotifyVolume {
     /// Start of the link thread: a volume left low by a crash is put back.
     pub fn new() -> Self {
-        let mut s = SpotifyVolume { saved: None, restore_due: None, last_check: None, last_playing: false };
+        let mut s = SpotifyVolume { saved: None, restore_due: None, last_check: None, last_playing: false, stale: None, stale_at: Instant::now() };
         let lock = FileLock::take();
         // no lock: an older guard is restoring right now; the file stays its job
         if let (Some(_), Ok(t)) = (&lock, std::fs::read_to_string(vol_file())) {
@@ -754,7 +757,27 @@ impl SpotifyVolume {
             if player.is_some_and(|p| p != saved_player) {
                 if FEED.swap(false, Ordering::SeqCst) { log("inject: feeding off (player switched)"); }
                 self.restore_now();
-                if self.saved.is_some() { return; }
+                if let Some(old) = self.saved.take() {
+                    // not running, so nothing to put back yet: it must not keep the player that plays now from being
+                    // lowered (the file is rewritten for that one); tried again below until the old one shows
+                    log(&format!("inject: {} is not running: its volume (was {:.2}) is put back when it starts", old.0.display_name(), old.1));
+                    self.stale = Some(old);
+                    self.restore_due = None;
+                }
+            }
+        }
+        if let Some((p, v, m)) = self.stale {
+            if Instant::now() >= self.stale_at {
+                self.stale_at = Instant::now() + Duration::from_secs(5);
+                let vols: Vec<ISimpleAudioVolume> = unsafe { player_sessions(p) }.into_iter().map(|s| s.volume).collect();
+                if !vols.is_empty() && unsafe { put_back(&vols, v, m) } {
+                    self.stale = None;
+                    log(&format!("inject: {} volume back to {v:.2} (late)", p.display_name()));
+                    // its record in the file goes with it (the file may belong to another player by now)
+                    if let Some(_lock) = FileLock::take() {
+                        if std::fs::read_to_string(vol_file()).is_ok_and(|t| parse_saved_with_player(&t).2 == p) { let _ = std::fs::remove_file(vol_file()); }
+                    }
+                }
             }
         }
         if on {
