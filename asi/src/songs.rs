@@ -4,8 +4,10 @@
 //! image+0x4c0bd00, both `(16-byte entity handle*) -> u32 key`) resolve the entity's station, its current track and the
 //! track's text ID, and return joaat("<id>s") / joaat("<id>a"), or 0 with no track. Our station has no track, so they
 //! return 0 for it. Two detours:
-//! - the helpers: when the player's car radio is tuned to our clone (emitter+0x1c0, as the helpers read it), answer
-//!   our own keys, whatever the game's answer (item 3 gives the clone a carrier song with a name of its own);
+//! - the helpers: when the player's car radio is tuned to our clone (emitter+0x1c0, as the helpers read it), or, on
+//!   foot, the headphones are, answer our own keys, whatever the game's answer (item 3 gives the clone a carrier song
+//!   with a name of its own). Any other radio on foot (a world radio the player holds) is told by its
+//!   song: our keys only when the helper's key is our clone's carrier song's (on_foot_text);
 //! - the text lookup (image+0x37580d0 `(ctx, key, flag, out) -> text object`): for our keys, our text objects
 //!   {the game's text vtable, char* to our buffer}; `out` (a text-block reference) is left as it is. Every text object
 //!   the lookup returned in a dev session (296 keys, 2026-12-14) had the one vtable at image+0x6501a20; its first
@@ -35,6 +37,10 @@ const VT_TEXT: usize = 0x6501a20;
 const VT_TEXT_FIRST: usize = 0x3756740;
 const GEN_OFF: usize = 0x40;     // u32 song generation in the data page, bumped by radio_link
 const NKEYS: u32 = 64;
+/// A station's current song id, the <id> of the helpers' keys: station+0x20 -> +0xc0 -> u32 at +0x4. Found at run
+/// time (2026-12-12): of the paths from our clone to an id whose key the helpers gave for it, the one that followed a
+/// carrier song change.
+const SONG_PATH: [usize; 3] = [0x20, 0xc0, 0x4];
 
 pub fn joaat(s: &str) -> u32 {
     let mut h: u32 = 0;
@@ -64,36 +70,84 @@ unsafe fn gen() -> u32 { let g = GEN.load(Ordering::Relaxed); if g == 0 { 0 } el
 /// a retune): before 2026-12-10 those frames showed the carrier song's own name. Logged by link.rs.
 pub static EARLY: AtomicU32 = AtomicU32::new(0);
 pub static EARLY_STATE: AtomicU32 = AtomicU32::new(0);
-
-/// Our station is the one the player's car radio is tuned to (driver or passenger), playing or not. The helpers read
-/// the station the same way (emitter+0x1c0, no state check: 0x4c0bc3a), so this agrees with them on every frame.
-/// player_station() also wants state 2, which a retune leaves for a frame or two: then the carrier's name got through.
-unsafe fn ours_tuned() -> bool {
-    let image = crate::image_base(); if image == 0 { return false; }
-    let r = radio_object(image); if r == 0 { return false; }
-    let clone = crate::setup::CLONE.load(Ordering::Relaxed);
-    if clone == 0 { return false; }
-    let em = player_emitter(image, r);
-    if em == 0 { return current_station(r) == clone; }
-    let ours = rq(em + EM_STATION) == clone;
-    if ours {
-        let s = rd(em + EM_STATE);
-        if s != 2 { EARLY.fetch_add(1, Ordering::Relaxed); EARLY_STATE.store(s, Ordering::Relaxed); }
-    }
-    ours
+/// The helpers' key for song `id`: joaat("<id>s") for the title (`suffix` b's'), joaat("<id>a") for the artist.
+fn id_key(id: u32, suffix: u8) -> u32 {
+    let mut b = [0u8; 11];
+    let mut n = b.len() - 1;
+    b[n] = suffix;
+    let mut x = id;
+    loop { n -= 1; b[n] = b'0' + (x % 10) as u8; x /= 10; if x == 0 { break; } }
+    joaat(std::str::from_utf8(&b[n..]).unwrap_or(""))
 }
 
-// Our keys whenever the player's radio is on our station: with item 3 the station has a carrier song of its own (its
-// key is not 0), and that song's name must not show.
+/// The helpers' keys (title, artist) for our clone's current song (SONG_PATH), or None while it has none. Read with
+/// copies: the song's records go away when its stream stops.
+unsafe fn clone_keys(clone: usize) -> Option<(u32, u32)> {
+    let p = usize::from_le_bytes(crate::setup::copy::<8>(clone + SONG_PATH[0])?);
+    if p <= 0x10000 { return None; }
+    let q = usize::from_le_bytes(crate::setup::copy::<8>(p + SONG_PATH[1])?);
+    if q <= 0x10000 { return None; }
+    let id = u32::from_le_bytes(crate::setup::copy::<4>(q + SONG_PATH[2])?);
+    (id != 0).then(|| (id_key(id, b's'), id_key(id, b'a')))
+}
+
+/// What a song-text helper answers: our keys, the game's own key, or 0 (no song).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Text { Ours, Game, Silent }
+
+/// On foot (no vehicle emitter). The headphones (R+0xF60) on our clone: ours. Any other radio (a world radio the
+/// player holds) never sets R+0xF60, and the helpers' handle is not resolved here, so the station asked about
+/// is told by its song: it is ours when the helper's key (`key`) is our clone's current song's (`clone_key`); any other
+/// station keeps its own text (a station playing the very same song at that moment would get ours too). Ours plays
+/// Spotify (`spotify`, link.rs) or silence (world_radios off, not the player's own radio): then no song, not the
+/// carrier's.
+fn on_foot_text(cur: usize, clone: usize, key: u32, clone_key: Option<u32>, spotify: bool) -> Text {
+    if cur == clone { return Text::Ours; }
+    if key == 0 || clone_key != Some(key) { return Text::Game; }
+    if spotify { Text::Ours } else { Text::Silent }
+}
+
+/// What to answer for the station the helpers were asked about (`key`: their own answer; `artist`: which helper). In a
+/// car: ours when the player's car radio is tuned to our clone (driver or passenger), playing or not. The helpers read
+/// the station the same way (emitter+0x1c0, no state check: 0x4c0bc3a), so this agrees with them on every frame.
+/// player_station() also wants state 2, which a retune leaves for a frame or two: then the carrier's name got through.
+/// On foot: on_foot_text.
+unsafe fn text_for(key: u32, artist: bool) -> Text {
+    let image = crate::image_base(); if image == 0 { return Text::Game; }
+    let r = radio_object(image); if r == 0 { return Text::Game; }
+    let clone = crate::setup::CLONE.load(Ordering::Relaxed);
+    if clone == 0 { return Text::Game; }
+    let em = player_emitter(image, r);
+    if em == 0 {
+        let cur = current_station(r);
+        let ck = if cur != clone && key != 0 { clone_keys(clone).map(|(t, a)| if artist { a } else { t }) } else { None };
+        return on_foot_text(cur, clone, key, ck, crate::link::spotify_plays());
+    }
+    if rq(em + EM_STATION) != clone { return Text::Game; }
+    let s = rd(em + EM_STATE);
+    if s != 2 { EARLY.fetch_add(1, Ordering::Relaxed); EARLY_STATE.store(s, Ordering::Relaxed); }
+    Text::Ours
+}
+
+// Our keys whenever the station asked about is ours (text_for): with item 3 the station has a carrier song of its
+// own (its key is not 0), and that song's name must not show. 0 (no song) while ours plays silence.
 unsafe extern "system" fn title_key_hook(handle: usize) -> u32 {
     let f: unsafe extern "system" fn(usize) -> u32 = std::mem::transmute(ORIG_TITLE.load(Ordering::Relaxed));
     let k = f(handle);
-    if ours_tuned() { (TITLE_KEY.load(Ordering::Relaxed) as u32).wrapping_add(gen()) } else { k }
+    match text_for(k, false) {
+        Text::Ours => (TITLE_KEY.load(Ordering::Relaxed) as u32).wrapping_add(gen()),
+        Text::Silent => 0,
+        Text::Game => k,
+    }
 }
 unsafe extern "system" fn artist_key_hook(handle: usize) -> u32 {
     let f: unsafe extern "system" fn(usize) -> u32 = std::mem::transmute(ORIG_ARTIST.load(Ordering::Relaxed));
     let k = f(handle);
-    if ours_tuned() { (ARTIST_KEY.load(Ordering::Relaxed) as u32).wrapping_add(gen()) } else { k }
+    match text_for(k, true) {
+        Text::Ours => (ARTIST_KEY.load(Ordering::Relaxed) as u32).wrapping_add(gen()),
+        Text::Silent => 0,
+        Text::Game => k,
+    }
 }
 unsafe extern "system" fn resolve_hook(ctx: usize, key: u32, flag: usize, out: usize) -> usize {
     if key == crate::setup::NAME_KEY {
@@ -213,5 +267,27 @@ mod tests {
         for base in [joaat("vi_radio_song_title"), joaat("vi_radio_song_artist")] {
             assert!(name.wrapping_sub(base) >= NKEYS, "{base:#x}");
         }
+    }
+
+    #[test]
+    fn a_song_id_gives_the_helpers_keys() {
+        for id in [0u32, 7, 1536, 1570, u32::MAX] {
+            assert_eq!(id_key(id, b's'), joaat(&format!("{id}s")), "title key of {id}");
+            assert_eq!(id_key(id, b'a'), joaat(&format!("{id}a")), "artist key of {id}");
+        }
+    }
+
+    #[test]
+    fn on_foot_only_our_station_gets_our_text() {
+        let (clone, other) = (0x1000, 0x2000);
+        let (ours, theirs) = (id_key(1570, b's'), id_key(1536, b's'));
+        assert_eq!(on_foot_text(clone, clone, 0, None, false), Text::Ours, "headphones on ours, whatever the helper said");
+        assert_eq!(on_foot_text(0, clone, ours, Some(ours), true), Text::Ours, "a radio on ours that plays Spotify");
+        assert_eq!(on_foot_text(0, clone, ours, Some(ours), false), Text::Silent, "a radio on ours that plays silence");
+        assert_eq!(on_foot_text(0, clone, theirs, Some(ours), true), Text::Game, "another station, Spotify plays nearby");
+        assert_eq!(on_foot_text(0, clone, theirs, None, true), Text::Game, "our song not known");
+        assert_eq!(on_foot_text(0, clone, 0, Some(0), true), Text::Game, "a station without a song");
+        assert_eq!(on_foot_text(other, clone, ours, Some(ours), true), Text::Ours, "headphones elsewhere, a radio on ours");
+        assert_eq!(on_foot_text(other, clone, theirs, Some(ours), true), Text::Game, "the headphones' own station");
     }
 }

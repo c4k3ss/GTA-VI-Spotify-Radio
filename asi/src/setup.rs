@@ -12,7 +12,9 @@ use crate::game::*;
 use crate::{hook, log};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
+use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::Memory::{VirtualAlloc, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE};
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 pub const RC_HASH: u32 = 0xF60CF1EA;   // joaat("vip_radio_custom")
 pub const TEMPLATE: u32 = 0xa7e557a1;  // VCRR
@@ -268,4 +270,13 @@ mod tests {
             println!("{p}: the game's scan and ours agree");
         }
     }
+}
+
+/// `N` bytes at `a` in this process, copied with ReadProcessMemory: None (not a fault inside the game) when that
+/// memory is not there or was freed meanwhile (songs.rs reads the station's song id with it).
+pub(crate) unsafe fn copy<const N: usize>(a: usize) -> Option<[u8; N]> {
+    let mut out = [0u8; N];
+    let mut got = 0usize;
+    let ok = ReadProcessMemory(GetCurrentProcess(), a as *const _, out.as_mut_ptr() as *mut _, N, &mut got);
+    (ok != 0 && got == N).then_some(out)
 }

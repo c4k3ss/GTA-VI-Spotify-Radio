@@ -263,6 +263,12 @@ fn game_plays_us() -> bool {
     plays
 }
 
+/// tick()'s last `want` (Spotify plays through our station; without it, the station's wave players get silence).
+static WANTED: AtomicBool = AtomicBool::new(false);
+/// Whether our station plays Spotify now, as tick() last found (every 50 ms or so), for songs.rs's key hooks on the
+/// game's threads: a load only, no log.
+pub(crate) fn spotify_plays() -> bool { WANTED.load(Ordering::Relaxed) }
+
 /// Our station plays for the player (driver or passenger, or on the headphones) with the radio on, the game goes on
 /// playing it after that (OWN_AT_MS), or (world_radios) the game plays it at any receiver. Same answer as tick() gives;
 /// reads only (and the game's own vehicle -> emitter lookup, see game::player_station).
@@ -335,6 +341,7 @@ impl Link {
         let grace_len = if self.was_playing && !self.pause_on_start { HANDBACK_GRACE } else { GRACE };
         let grace = inj && !want && self.ours_playing && self.left_at.map(|t| t.elapsed() < grace_len).unwrap_or(false);
         self.last_want = want;
+        WANTED.store(want || grace, Ordering::Relaxed); // songs.rs: the station's song text follows what it plays
         // item 3: Spotify through the game while our station plays (lowers / restores Spotify's own output)
         self.vol.tick(want && inj, grace, self.last_playing);
         self.loud.file_measured(crate::files::take_done()); // local files measured from their files (files.rs)
