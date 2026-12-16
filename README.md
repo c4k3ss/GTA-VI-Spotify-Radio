@@ -104,7 +104,7 @@ Keep their own volume sliders at 100%.
 
 **Playback controls (`[controls]`):** while the game window is focused and our station is playing:
 * **Controller:** hold d-pad left (the radio wheel) and press **B** (next), **X** (previous), **Y** (play/pause), or
-  **RB** (toggle shuffle), or **LB** (repeat: off, album, song, off; the wheel adds "Repeat Album" / "Repeat Song" after the artist while it is on) — **Circle**, **Square**, **Triangle**, **R1** and **L1** on a DualSense. `controller_skip = false`
+  **RB** (toggle shuffle), or **R3** (press the right stick; repeat: off, album, song, off; the wheel adds "Repeat Album" / "Repeat Song" after the artist while it is on) — **Circle**, **Square**, **Triangle**, **R1** and **R3** on a DualSense. `controller_skip = false`
   turns controller shortcuts off.
 * **Keyboard:** customizable in `vi_radio.toml` under `[controls]` (defaults: `key_next = "MediaNextTrack, ]"`,
   `key_prev = "MediaPrevTrack, ["`, `key_play_pause = "MediaPlayPause, \\"`, `key_shuffle = "Ctrl+S, F7"`, `key_repeat = "Ctrl+R, F6"`). Set

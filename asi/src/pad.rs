@@ -1,7 +1,7 @@
 //! Playback controls from controller and keyboard while the game window is focused:
 //! - Controller (XInput, or DualSense over HID via `hidpad.rs`): hold D-pad Left (radio wheel) and press
 //!   `B`/`Circle` = Next, `X`/`Square` = Previous, `Y`/`Triangle` = Play/Pause, `RB`/`R1` = Toggle Shuffle,
-//!   `LB`/`L1` = Cycle Repeat (off -> album -> song -> off).
+//!   `R3` (right stick click) = Cycle Repeat (off -> album -> song -> off).
 //!   Disabled with `controller_skip = false` in `vi_radio.toml`.
 //! - Keyboard (`[controls]` in `vi_radio.toml`; disabled with `keyboard_controls = false`):
 //!   `key_next` (default `"MediaNextTrack, ]"`), `key_prev` (default `"MediaPrevTrack, ["`),
@@ -24,7 +24,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindow
 
 // XINPUT_GAMEPAD wButtons (hidpad.rs reports a DualSense in the same layout)
 pub(crate) const DPAD_LEFT: u16 = 0x0004;
-pub(crate) const LB: u16 = 0x0100;
+pub(crate) const R3: u16 = 0x0080;
 pub(crate) const RB: u16 = 0x0200;
 pub(crate) const B: u16 = 0x2000;
 pub(crate) const X: u16 = 0x4000;
@@ -293,7 +293,7 @@ fn game_in_front() -> bool {
     }
 }
 
-/// The actions a controller's new reading asks for: B/X/Y/RB/LB pressed since the last one (`last`), with D-pad Left held.
+/// The actions a controller's new reading asks for: B/X/Y/RB/R3 pressed since the last one (`last`), with D-pad Left held.
 fn actions(last: u16, now: u16) -> impl Iterator<Item = Action> {
     let down = now & !last;
     let held = now & DPAD_LEFT != 0;
@@ -302,7 +302,7 @@ fn actions(last: u16, now: u16) -> impl Iterator<Item = Action> {
         (X, Action::Previous),
         (Y, Action::PlayPause),
         (RB, Action::ToggleShuffle),
-        (LB, Action::CycleRepeat),
+        (R3, Action::CycleRepeat),
     ]
     .into_iter()
     .filter(move |&(bit, _)| held && down & bit != 0)
@@ -355,10 +355,10 @@ fn run(controller_on: bool, keyboard_on: bool, keys: KeyConfig) {
     let xi = if controller_on { xinput() } else { None };
     if controller_on {
         match xi {
-            Some(_) => log("pad: hold d-pad left (radio wheel) + B = next, X = prev, Y = play/pause, RB = shuffle, LB = repeat"),
+            Some(_) => log("pad: hold d-pad left (radio wheel) + B = next, X = prev, Y = play/pause, RB = shuffle, R3 (right stick click) = repeat"),
             None => log("pad: XInput not found (a DualSense is still read over HID)"),
         }
-        log("pad: DualSense: hold d-pad left + Circle = next, Square = prev, Triangle = play/pause, R1 = shuffle, L1 = repeat");
+        log("pad: DualSense: hold d-pad left + Circle = next, Square = prev, Triangle = play/pause, R1 = shuffle, R3 = repeat");
     }
     if keyboard_on && !keys.hotkeys.is_empty() {
         log(&format!("pad: keyboard controls active ({} bindings, focused game window only)", keys.hotkeys.len()));
@@ -443,8 +443,8 @@ mod tests {
         assert_eq!(v(DPAD_LEFT, DPAD_LEFT | B), vec![Action::Next]);
         assert_eq!(v(DPAD_LEFT, DPAD_LEFT | Y), vec![Action::PlayPause]);
         assert_eq!(v(DPAD_LEFT, DPAD_LEFT | RB), vec![Action::ToggleShuffle]);
-        assert_eq!(v(0, LB), vec![]);                                          // LB alone: the game's
-        assert_eq!(v(DPAD_LEFT, DPAD_LEFT | LB), vec![Action::CycleRepeat]);
+        assert_eq!(v(0, R3), vec![]);  // R3 alone: the game's
+        assert_eq!(v(DPAD_LEFT, DPAD_LEFT | R3), vec![Action::CycleRepeat]);
         assert_eq!(v(0, DPAD_LEFT | X), vec![Action::Previous]);               // both in the same poll
         assert_eq!(v(DPAD_LEFT | X, DPAD_LEFT | X), vec![]);                   // held: once, not every poll
         assert_eq!(v(X, DPAD_LEFT | X), vec![]);                               // X first, then the wheel: not a new press
