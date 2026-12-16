@@ -12,7 +12,7 @@
 //! pad and prints what the three buttons do), and the Bluetooth layouts have not been tried on a pad at all.
 //! DualShock 4s are not read.
 use crate::log;
-use crate::pad::{B, DPAD_LEFT, LB, RB, X, Y};
+use crate::pad::{B, DPAD_LEFT, RB, X, Y};
 use std::mem::ManuallyDrop;
 use windows_sys::Win32::Devices::HumanInterfaceDevice::{HidD_FreePreparsedData, HidD_GetPreparsedData, HidP_GetCaps, HIDP_CAPS};
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, GENERIC_READ, HANDLE,
@@ -50,7 +50,6 @@ fn buttons(bluetooth: bool, report: &[u8]) -> Option<u16> {
     if b0 & 0x10 != 0 { x |= X; }                     // Square -> Previous
     if b0 & 0x80 != 0 { x |= Y; }                     // Triangle -> Play/Pause
     if b1 & 0x02 != 0 { x |= RB; }                    // R1 -> Toggle Shuffle
-    if b1 & 0x01 != 0 { x |= LB; }                    // L1 -> Cycle Repeat
     Some(x)
 }
 
@@ -213,7 +212,6 @@ mod tests {
         assert_eq!(buttons(false, &usb(0x06 | 0x10)), Some(DPAD_LEFT | X));    // left + Square
         assert_eq!(buttons(false, &usb(0x06 | 0x80)), Some(DPAD_LEFT | Y));    // left + Triangle
         assert_eq!(buttons(false, &usb2(0x06, 0x02)), Some(DPAD_LEFT | RB));   // left + R1
-        assert_eq!(buttons(false, &usb2(0x06, 0x01)), Some(DPAD_LEFT | LB));   // left + L1
         assert_eq!(buttons(false, &usb(0x08 | 0x20)), Some(0));                // Cross alone is not used
     }
 

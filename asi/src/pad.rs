@@ -1,12 +1,10 @@
 //! Playback controls from controller and keyboard while the game window is focused:
 //! - Controller (XInput, or DualSense over HID via `hidpad.rs`): hold D-pad Left (radio wheel) and press
-//!   `B`/`Circle` = Next, `X`/`Square` = Previous, `Y`/`Triangle` = Play/Pause, `RB`/`R1` = Toggle Shuffle,
-//!   `LB`/`L1` = Cycle Repeat (off -> album -> song -> off).
+//!   `B`/`Circle` = Next, `X`/`Square` = Previous, `Y`/`Triangle` = Play/Pause, `RB`/`R1` = Toggle Shuffle.
 //!   Disabled with `controller_skip = false` in `vi_radio.toml`.
 //! - Keyboard (`[controls]` in `vi_radio.toml`; disabled with `keyboard_controls = false`):
 //!   `key_next` (default `"MediaNextTrack, ]"`), `key_prev` (default `"MediaPrevTrack, ["`),
-//!   `key_play_pause` (default `"MediaPlayPause, \\"`), `key_shuffle` (default `"Ctrl+S, F7"`),
-//!   `key_repeat` (default `"Ctrl+R, F6"`).
+//!   `key_play_pause` (default `"MediaPlayPause, \\"`), `key_shuffle` (default `"Ctrl+S, F7"`).
 //! `link.rs` acts on queued events only while the game plays our station.
 
 use crate::log;
@@ -24,7 +22,6 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindow
 
 // XINPUT_GAMEPAD wButtons (hidpad.rs reports a DualSense in the same layout)
 pub(crate) const DPAD_LEFT: u16 = 0x0004;
-pub(crate) const LB: u16 = 0x0100;
 pub(crate) const RB: u16 = 0x0200;
 pub(crate) const B: u16 = 0x2000;
 pub(crate) const X: u16 = 0x4000;
@@ -40,7 +37,6 @@ pub const DEFAULT_KEY_NEXT: &str = "MediaNextTrack, ]";
 pub const DEFAULT_KEY_PREV: &str = "MediaPrevTrack, [";
 pub const DEFAULT_KEY_PLAY_PAUSE: &str = r"MediaPlayPause, \";
 pub const DEFAULT_KEY_SHUFFLE: &str = "Ctrl+S, F7";
-pub const DEFAULT_KEY_REPEAT: &str = "Ctrl+R, F6";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Action {
@@ -48,7 +44,6 @@ pub enum Action {
     Previous,
     PlayPause,
     ToggleShuffle,
-    CycleRepeat,
 }
 
 impl Action {
@@ -58,7 +53,6 @@ impl Action {
             Action::Previous => "previous song",
             Action::PlayPause => "play/pause",
             Action::ToggleShuffle => "toggle shuffle",
-            Action::CycleRepeat => "cycle repeat",
         }
     }
 }
@@ -108,7 +102,6 @@ impl KeyConfig {
             ("key_prev", DEFAULT_KEY_PREV, Action::Previous),
             ("key_play_pause", DEFAULT_KEY_PLAY_PAUSE, Action::PlayPause),
             ("key_shuffle", DEFAULT_KEY_SHUFFLE, Action::ToggleShuffle),
-            ("key_repeat", DEFAULT_KEY_REPEAT, Action::CycleRepeat),
         ];
         for (key, default_spec, action) in specs {
             let spec = crate::player::toml_string(toml, key)
@@ -293,7 +286,7 @@ fn game_in_front() -> bool {
     }
 }
 
-/// The actions a controller's new reading asks for: B/X/Y/RB/LB pressed since the last one (`last`), with D-pad Left held.
+/// The actions a controller's new reading asks for: B/X/Y/RB pressed since the last one (`last`), with D-pad Left held.
 fn actions(last: u16, now: u16) -> impl Iterator<Item = Action> {
     let down = now & !last;
     let held = now & DPAD_LEFT != 0;
@@ -302,7 +295,6 @@ fn actions(last: u16, now: u16) -> impl Iterator<Item = Action> {
         (X, Action::Previous),
         (Y, Action::PlayPause),
         (RB, Action::ToggleShuffle),
-        (LB, Action::CycleRepeat),
     ]
     .into_iter()
     .filter(move |&(bit, _)| held && down & bit != 0)
@@ -355,10 +347,10 @@ fn run(controller_on: bool, keyboard_on: bool, keys: KeyConfig) {
     let xi = if controller_on { xinput() } else { None };
     if controller_on {
         match xi {
-            Some(_) => log("pad: hold d-pad left (radio wheel) + B = next, X = prev, Y = play/pause, RB = shuffle, LB = repeat"),
+            Some(_) => log("pad: hold d-pad left (radio wheel) + B = next, X = prev, Y = play/pause, RB = shuffle"),
             None => log("pad: XInput not found (a DualSense is still read over HID)"),
         }
-        log("pad: DualSense: hold d-pad left + Circle = next, Square = prev, Triangle = play/pause, R1 = shuffle, L1 = repeat");
+        log("pad: DualSense: hold d-pad left + Circle = next, Square = prev, Triangle = play/pause, R1 = shuffle");
     }
     if keyboard_on && !keys.hotkeys.is_empty() {
         log(&format!("pad: keyboard controls active ({} bindings, focused game window only)", keys.hotkeys.len()));
@@ -443,8 +435,6 @@ mod tests {
         assert_eq!(v(DPAD_LEFT, DPAD_LEFT | B), vec![Action::Next]);
         assert_eq!(v(DPAD_LEFT, DPAD_LEFT | Y), vec![Action::PlayPause]);
         assert_eq!(v(DPAD_LEFT, DPAD_LEFT | RB), vec![Action::ToggleShuffle]);
-        assert_eq!(v(0, LB), vec![]);                                          // LB alone: the game's
-        assert_eq!(v(DPAD_LEFT, DPAD_LEFT | LB), vec![Action::CycleRepeat]);
         assert_eq!(v(0, DPAD_LEFT | X), vec![Action::Previous]);               // both in the same poll
         assert_eq!(v(DPAD_LEFT | X, DPAD_LEFT | X), vec![]);                   // held: once, not every poll
         assert_eq!(v(X, DPAD_LEFT | X), vec![]);                               // X first, then the wheel: not a new press
@@ -460,11 +450,9 @@ mod tests {
         assert!(def.hotkeys.contains(&Hotkey { vk: 0xDC, ctrl: false, alt: false, shift: false, os_media_key: false, action: Action::PlayPause }));
         assert!(def.hotkeys.contains(&Hotkey { vk: b'S' as i32, ctrl: true, alt: false, shift: false, os_media_key: false, action: Action::ToggleShuffle }));
         assert!(def.hotkeys.contains(&Hotkey { vk: 0x76, ctrl: false, alt: false, shift: false, os_media_key: false, action: Action::ToggleShuffle }));
-        assert!(def.hotkeys.contains(&Hotkey { vk: b'R' as i32, ctrl: true, alt: false, shift: false, os_media_key: false, action: Action::CycleRepeat }));
-        assert!(def.hotkeys.contains(&Hotkey { vk: 0x75, ctrl: false, alt: false, shift: false, os_media_key: false, action: Action::CycleRepeat }));
 
         let custom = KeyConfig::parse(
-            "[controls]\nkey_next = \"F9\"\nkey_prev = \"F8\"\nkey_play_pause = \"off\"\nkey_shuffle = \"Ctrl+Alt+R\"\nkey_repeat = \"off\"\n",
+            "[controls]\nkey_next = \"F9\"\nkey_prev = \"F8\"\nkey_play_pause = \"off\"\nkey_shuffle = \"Ctrl+Alt+R\"\n",
         );
         assert_eq!(custom.hotkeys.len(), 3);
         assert!(custom.hotkeys.contains(&Hotkey { vk: 0x78, ctrl: false, alt: false, shift: false, os_media_key: false, action: Action::Next }));
