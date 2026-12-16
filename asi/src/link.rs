@@ -129,6 +129,7 @@ struct Link {
     user_paused: bool,              // explicitly paused via Play/Pause shortcut while tuned to our station
     last_repeat: MediaPlaybackAutoRepeatMode, // fallback repeat state when SMTC does not expose AutoRepeatMode
     shown_repeat: MediaPlaybackAutoRepeatMode, // the repeat mode the song text on the wheel was last made for
+    next_cli_poll: Instant,         // Spotifast: its repeat mode is asked for again then (its command line)
     last_shuffle: bool,             // fallback shuffle state when SMTC does not expose IsShuffleActive
     loud: crate::loud::Loud,        // local files at the loudness of streamed songs
     local: Option<bool>,            // the song is a local file (None: not known yet)
@@ -174,7 +175,7 @@ fn run() {
                        artists: crate::artists::Artists::new(), raw: (String::new(), String::new(), String::new(), -2), all: None, read_since: None,
                        next_read: Instant::now(), last_early: 0,
                        last_carrier: f32::NAN.to_bits(), last_sid: 0x10000, pause_on_start: true, start_check: None,
-                       was_playing: false, user_paused: false, last_shuffle: false, last_repeat: MediaPlaybackAutoRepeatMode::None, shown_repeat: MediaPlaybackAutoRepeatMode::None, loud, local: None, local_until: None,
+                       was_playing: false, user_paused: false, last_shuffle: false, last_repeat: MediaPlaybackAutoRepeatMode::None, shown_repeat: MediaPlaybackAutoRepeatMode::None, next_cli_poll: Instant::now(), loud, local: None, local_until: None,
                        art: crate::art::Art::new(toml_bool(&toml, "album_art").unwrap_or(false)), diag: crate::diag::Diag::new() };
     l.pause_on_start = toml_bool(&toml, "pause_on_start").unwrap_or(true);
     if l.pause_on_start { l.start_check = Some(Instant::now() + START_CHECK); } else { log("link: pause_on_start = false: music playing outside the game is left alone"); }
@@ -500,7 +501,13 @@ impl Link {
         let mut playing = status == Status::Playing;
         // repeat as the player reports it (ours from the last press when it does not): shown with the song
         if !repeat_enabled(&s) {
-            self.last_repeat = MediaPlaybackAutoRepeatMode::None;
+            if player != Player::Spotifast {
+                self.last_repeat = MediaPlaybackAutoRepeatMode::None;
+            } else if want && Instant::now() >= self.next_cli_poll {
+                // Spotifast keeps it from Windows: asked of its command line, now and then, while the station plays
+                self.next_cli_poll = Instant::now() + Duration::from_secs(3);
+                self.last_repeat = spotifast_modes().map_or(MediaPlaybackAutoRepeatMode::None, |m| m.1);
+            }
         } else if let Some(m) = s.GetPlaybackInfo().ok().and_then(|pi| pi.AutoRepeatMode().ok()).and_then(|r| r.Value().ok()) {
             self.last_repeat = m;
         }
@@ -548,7 +555,19 @@ impl Link {
                 _ => None,
             };
             if offered == Some(false) {
-                log(&format!("link: {what} ({src}): {pname} does not offer it to Windows"));
+                if player == Player::Spotifast {
+                    // not offered to Windows, but its command line does shuffle and repeat
+                    sent = true;
+                    match spotifast_press(ev.action) {
+                        Some((shuffle, repeat)) => {
+                            if let Some(r) = repeat { self.last_repeat = r; log(&format!("link: repeat -> {} ({src}, command line)", repeat_name(r))); }
+                            if let Some(sh) = shuffle { self.last_shuffle = sh; log(&format!("link: shuffle -> {} ({src}, command line)", if sh { "on" } else { "off" })); }
+                        }
+                        None => log(&format!("link: {what} ({src}): {pname}'s command line refused (nothing playing?)")),
+                    }
+                } else {
+                    log(&format!("link: {what} ({src}): {pname} does not offer it to Windows"));
+                }
                 continue;
             }
             sent = true;
@@ -739,6 +758,63 @@ fn next_repeat(cur: MediaPlaybackAutoRepeatMode) -> MediaPlaybackAutoRepeatMode 
     }
 }
 
+/// Runs Spotifast's command line (`spotifast repeat`, `shuffle`, `now-playing --raw`) against the running app: its
+/// output, or None when it fails or takes over 1 s.
+fn spotifast_cli(args: &[&str]) -> Option<String> {
+    use std::io::Read;
+    use std::os::windows::process::CommandExt;
+    let exe = crate::player::exe_path(Player::Spotifast)?;
+    let mut c = std::process::Command::new(exe).args(args).creation_flags(0x0800_0000 /* CREATE_NO_WINDOW */)
+        .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().ok()?;
+    let t0 = Instant::now();
+    loop {
+        match c.try_wait() {
+            Ok(Some(st)) if st.success() => break,
+            Ok(None) if t0.elapsed() < Duration::from_secs(1) => std::thread::sleep(Duration::from_millis(10)),
+            Ok(None) => { let _ = c.kill(); return None; }
+            _ => return None,
+        }
+    }
+    let mut out = String::new();
+    c.stdout.take()?.read_to_string(&mut out).ok()?;
+    Some(out)
+}
+
+/// Spotifast's shuffle and repeat, from `now-playing --raw`: tab-separated state, title, artists, album, position_ms,
+/// duration_ms, volume, shuffle (on/off), repeat (off/context/track), ...
+fn parse_spotifast_modes(line: &str) -> Option<(bool, MediaPlaybackAutoRepeatMode)> {
+    let f: Vec<&str> = line.trim_end().split('\t').collect();
+    let repeat = match *f.get(8)? {
+        "off" => MediaPlaybackAutoRepeatMode::None,
+        "context" => MediaPlaybackAutoRepeatMode::List,
+        "track" => MediaPlaybackAutoRepeatMode::Track,
+        _ => return None,
+    };
+    Some((*f.get(7)? == "on", repeat))
+}
+
+fn spotifast_modes() -> Option<(bool, MediaPlaybackAutoRepeatMode)> {
+    parse_spotifast_modes(&spotifast_cli(&["now-playing", "--raw"])?)
+}
+
+/// A shuffle or repeat press for Spotifast: the new (shuffle, repeat) that was set, None when it did not work.
+fn spotifast_press(action: crate::pad::Action) -> Option<(Option<bool>, Option<MediaPlaybackAutoRepeatMode>)> {
+    let (shuffle, repeat) = spotifast_modes()?;
+    match action {
+        crate::pad::Action::ToggleShuffle => {
+            spotifast_cli(&["shuffle", if shuffle { "off" } else { "on" }])?;
+            Some((Some(!shuffle), None))
+        }
+        crate::pad::Action::CycleRepeat => {
+            let to = next_repeat(repeat);
+            let arg = match to { MediaPlaybackAutoRepeatMode::List => "context", MediaPlaybackAutoRepeatMode::Track => "track", _ => "off" };
+            spotifast_cli(&["repeat", arg])?;
+            Some((None, Some(to)))
+        }
+        _ => None,
+    }
+}
+
 /// The player offers repeat to Windows (its media session says so).
 fn repeat_enabled(s: &Session) -> bool { controls(s, |c| c.IsRepeatEnabled()) }
 
@@ -914,6 +990,15 @@ fn toml_value(toml: &str, key: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn spotifast_modes_are_read_from_its_now_playing() {
+        use super::{parse_spotifast_modes as p, MediaPlaybackAutoRepeatMode as M};
+        assert_eq!(p("playing\tSong\tBand\tAlbum\t1000\t200000\t80\ton\ttrack\thttp://x\tyes\tPC\n"), Some((true, M::Track)));
+        assert_eq!(p("paused\tS\tB\tA\t0\t1\t50\toff\tcontext\t\tno\t"), Some((false, M::List)));
+        assert_eq!(p("paused\tS\tB\tA\t0\t1\t50\toff\toff\t\tno\t"), Some((false, M::None)));
+        assert_eq!(p("nothing playing"), None);
+    }
+
     #[test]
     fn repeat_cycles_off_album_song_off() {
         use super::{next_repeat, repeat_name, MediaPlaybackAutoRepeatMode as M};

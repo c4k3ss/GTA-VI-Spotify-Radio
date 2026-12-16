@@ -236,6 +236,22 @@ pub fn root_pid_for(player: Player) -> Option<u32> {
     find_root(&procs)
 }
 
+/// The full path of `player`'s running exe (to run its command line).
+pub fn exe_path(player: Player) -> Option<std::path::PathBuf> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION};
+    let pid = root_pid_for(player)?;
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() { return None; }
+        let mut buf = [0u16; 1024];
+        let mut n = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut n);
+        CloseHandle(h);
+        (ok != 0).then(|| std::path::PathBuf::from(String::from_utf16_lossy(&buf[..n as usize])))
+    }
+}
+
 /// Which configured player is currently running (`auto`: the first running one of ORDER).
 pub fn resolve_running(mode: PlayerMode) -> Option<Player> {
     resolve_root(mode).map(|(p, _)| p)
