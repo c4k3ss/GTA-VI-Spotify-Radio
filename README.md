@@ -59,7 +59,8 @@ And with `album_art = true`, showing the cover of the song:
   newer (tested with v1.3.0). Other runtimes for that build should work through an .asi loader (see Install);
   [Tested Layers](#tested-layers) lists the ones tried so far.
   The DLL finds the game by its code; on any other game build it logs it and changes nothing.
-* The **Spotify desktop app** (Free or Premium, not the web player) or the **Windows Apple Music desktop app** (`AppleMusic.exe`)
+* The **Spotify desktop app** (Free or Premium, not the web player), **Spotifast** (`spotifast.exe`), the **Deezer desktop app** or the
+  **Windows Apple Music desktop app** (`AppleMusic.exe`)
 * **Windows 11**. Windows 10 is untested: capturing one app's audio needs a recent Windows.
 
 ## Install
@@ -94,7 +95,12 @@ Streamed songs are never changed. In `vi_radio.toml`: `normalize_local_files = f
 **Player selection:** by default (`player = "auto"` in `vi_radio.toml`), Spotify stays the default experience when
 Spotify is running, and the mod automatically switches to **Apple Music** (station name `"Apple Music"`, UWP Core Audio
 session capture/attenuation, SMTC metadata/cover art, and live -14 LUFS loudness matching) when `AppleMusic.exe` is
-running. To pin one app explicitly, set `player = "spotify"` or `player = "apple_music"`.
+running. To pin one app explicitly, set `player = "spotify"`, `"spotifast"`, `"apple_music"` or `"deezer"`.
+
+With several of them running, `auto` follows the one that is playing; if more than one plays (or none), the first of
+Spotify, Spotifast, Apple Music, Deezer. Only Spotify has the all-artists list, local-file loudness matching and the volume
+slider diagnostics: the others show the artist Windows gives (Spotifast joins several with commas) and play as they are.
+Keep their own volume sliders at 100%.
 
 **Playback controls (`[controls]`):** while the game window is focused and our station is playing:
 * **Controller:** hold d-pad left (the radio wheel) and press **B** (next), **X** (previous), **Y** (play/pause), or

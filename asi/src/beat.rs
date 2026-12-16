@@ -172,12 +172,7 @@ fn run() {
     while !STOP.load(Ordering::SeqCst) {
         let Some(target) = (unsafe { crate::player::resolve_audio_target(mode, None, false) }) else {
             if announced != Some(None) {
-                let waiting = match mode {
-                    PlayerMode::AppleMusic => "Apple Music",
-                    PlayerMode::Spotify => "Spotify",
-                    PlayerMode::Auto => "Apple Music or Spotify",
-                };
-                log(&format!("beat: {waiting} is not running; waiting"));
+                log(&format!("beat: {} is not running; waiting", mode.label()));
                 announced = Some(None);
             }
             if !nap(2000) { break; }

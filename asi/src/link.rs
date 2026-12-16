@@ -97,6 +97,8 @@ fn status_name(s: Status) -> &'static str {
 
 struct Link {
     mode: PlayerMode,
+    /// which player's media session was playing at the last tick (Player::index); `auto` follows the one that plays
+    playing: [bool; 4],
     active_player: Option<Player>,
     station_player: Player,
     files_started: bool,
@@ -161,7 +163,7 @@ fn run() {
     let initial_player = crate::player::initial_player(mode);
     let lufs = toml_num(&toml, "local_files_lufs").filter(|v| (-30.0..=-5.0).contains(v)).unwrap_or(-14.0);
     let loud = crate::loud::Loud::new(toml_bool(&toml, "normalize_local_files").unwrap_or(true), lufs);
-    let mut l = Link { mode, active_player: crate::player::resolve_running(mode), station_player: initial_player,
+    let mut l = Link { mode, playing: [false; 4], active_player: crate::player::resolve_running(mode), station_player: initial_player,
                        files_started: false,
                        vol: crate::inject::SpotifyVolume::new(), last_stats: Instant::now(), left_at: None, last_want: false,
                        last_playing: false, mgr: None, next_mgr_try: Instant::now(), ours_playing: false, last_state: String::new(),
@@ -188,8 +190,8 @@ fn run() {
             if s != l.last_err { log(&format!("link: media session error: {s}")); l.last_err = s; }
             l.mgr = None; // ask for the manager again
         }
-        // issue #11's diagnostics: Spotify-only UIA/prefs diagnostics (skip when Apple Music is active)
-        if l.active_player != Some(Player::AppleMusic) {
+        // issue #11's diagnostics: Spotify-only UIA/prefs diagnostics (skip when another player is active)
+        if l.active_player.map_or(true, Player::is_spotify) {
             l.diag.tick(&mut l.artists);
         }
         // next full tick in 0.25 s (a new song is seen within that), or at once when the player tunes to / away from our
@@ -330,7 +332,14 @@ impl Link {
         Ok(())
     }
 
+    /// `auto`: of the running players, the one that plays (as the last tick saw); the first of ORDER if none or several.
+    fn pick_auto(&self) -> Option<Player> {
+        let running = crate::player::running(PlayerMode::Auto);
+        running.iter().copied().find(|p| self.playing[p.index()]).or(running.first().copied())
+    }
+
     fn set_active_player(&mut self, r: usize, player: Player) {
+        crate::player::set_active(player);
         if self.active_player != Some(player) {
             if self.active_player.is_some() {
                 log(&format!("link: switching active player -> {}", player.display_name()));
@@ -385,11 +394,13 @@ impl Link {
         let want = by_radio || by_game;
         if !want { self.user_paused = false; }
         let events = crate::pad::take(); // controller/keyboard playback actions (pad.rs): acted on below, or dropped
-        // Resolve the target player (in `auto`, prefers AppleMusic.exe whenever it is running, else Spotify.exe).
+        // Resolve the target player (in `auto`, the running one that plays: Spotify first when several do, or none).
         let target_player = match self.mode {
             PlayerMode::AppleMusic => Some(Player::AppleMusic),
             PlayerMode::Spotify => Some(Player::Spotify),
-            PlayerMode::Auto => crate::player::resolve_running(PlayerMode::Auto),
+            PlayerMode::Spotifast => Some(Player::Spotifast),
+            PlayerMode::Deezer => Some(Player::Deezer),
+            PlayerMode::Auto => self.pick_auto(),
         };
         if let Some(p) = target_player { self.set_active_player(r, p); }
         let active = target_player.or(self.active_player);
@@ -448,20 +459,26 @@ impl Link {
             }
             Ok(None)
         };
+        let mut playing = [false; 4];
+        for p in crate::player::ORDER {
+            if let Some(s) = find_for(p)? { playing[p.index()] = s.GetPlaybackInfo()?.PlaybackStatus()? == Status::Playing; }
+        }
+        self.playing = playing;
         let (player, session): (Option<Player>, Option<Session>) = match target_player {
             Some(p) => (Some(p), find_for(p)?),
             None => {
-                if let Some(s) = find_for(Player::AppleMusic)? { (Some(Player::AppleMusic), Some(s)) }
-                else if let Some(s) = find_for(Player::Spotify)? { (Some(Player::Spotify), Some(s)) }
-                else { (None, None) }
+                let mut hit = (None, None);
+                for p in crate::player::ORDER {
+                    if let Some(s) = find_for(p)? { hit = (Some(p), Some(s)); break; }
+                }
+                hit
             }
         };
         if let Some(p) = player { self.set_active_player(r, p); }
         let (Some(player), Some(s)) = (player, session) else {
             let waiting = match self.mode {
-                PlayerMode::AppleMusic => "Apple Music",
-                PlayerMode::Spotify => "Spotify",
-                PlayerMode::Auto => target_player.map(Player::display_name).unwrap_or("Apple Music or Spotify"),
+                PlayerMode::Auto => target_player.map(Player::display_name).unwrap_or(PlayerMode::Auto.label()),
+                m => m.label(),
             };
             if !events.is_empty() { log(&format!("pad: playback control ignored ({waiting} is not running)")); }
             self.start_check = None; // not running when the game started: nothing to pause
@@ -599,6 +616,12 @@ impl Link {
                     self.read_since = None;
                     self.local = Some(true);
                     self.local_until = None;
+                } else if !player.is_spotify() {
+                    // no page to read (no artist links, no local-file bar): the media session has the artists
+                    // (tag_artists splits them) and the songs count as streamed
+                    self.read_since = None;
+                    self.local = Some(false);
+                    self.local_until = None;
                 } else {
                     self.read_since = Some(Instant::now());
                     self.next_read = Instant::now();
@@ -611,6 +634,8 @@ impl Link {
             self.art.tick(&props, &key);
             if player.is_apple_music() {
                 self.loud.tick_player(Player::AppleMusic, &key, &title, Some(true));
+            } else if !player.is_spotify() {
+                self.loud.tick_player(player, &key, &title, Some(false));
             } else {
                 self.loud.tick_player(Player::Spotify, &key, &title, None); // reset before a UI Automation search can stall this thread
                 let was_local = self.local;

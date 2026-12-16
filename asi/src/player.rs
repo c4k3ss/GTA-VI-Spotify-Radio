@@ -1,9 +1,12 @@
-//! Media player selection (`player = "auto" | "apple_music" | "spotify"` in `vi_radio.toml`) and process/SMTC matching.
+//! Media player selection (`player = "auto" | "spotify" | "spotifast" | "apple_music" | "deezer"` in `vi_radio.toml`)
+//! and process/SMTC matching.
 //!
-//! Default is `auto`: prefers Windows Apple Music (`AppleMusic.exe`) whenever it is running, otherwise falls back to
-//! `Spotify.exe`. Explicit `apple_music` or `spotify` pins the mod to that player.
+//! Default is `auto`: of the running players, the one that is playing; Spotify first, then Spotifast, Apple Music and
+//! Deezer (`ORDER`) when several play or none does. An explicit value pins the mod to that player.
 use crate::log;
 use std::collections::HashMap;
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::OnceLock;
 use windows::core::{Interface, GUID, PWSTR};
 use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
@@ -23,6 +26,8 @@ pub enum PlayerMode {
     Auto,
     AppleMusic,
     Spotify,
+    Spotifast,
+    Deezer,
 }
 
 impl PlayerMode {
@@ -31,6 +36,19 @@ impl PlayerMode {
             PlayerMode::Auto => "auto",
             PlayerMode::AppleMusic => "apple_music",
             PlayerMode::Spotify => "spotify",
+            PlayerMode::Spotifast => "spotifast",
+            PlayerMode::Deezer => "deezer",
+        }
+    }
+
+    /// For "is not running" messages.
+    pub fn label(self) -> &'static str {
+        match self {
+            PlayerMode::Auto => "Spotify, Spotifast, Apple Music or Deezer",
+            PlayerMode::AppleMusic => Player::AppleMusic.display_name(),
+            PlayerMode::Spotify => Player::Spotify.display_name(),
+            PlayerMode::Spotifast => Player::Spotifast.display_name(),
+            PlayerMode::Deezer => Player::Deezer.display_name(),
         }
     }
 
@@ -44,6 +62,8 @@ impl PlayerMode {
             "auto" => (PlayerMode::Auto, None),
             "apple_music" | "applemusic" | "apple-music" | "apple" => (PlayerMode::AppleMusic, None),
             "spotify" => (PlayerMode::Spotify, None),
+            "spotifast" => (PlayerMode::Spotifast, None),
+            "deezer" => (PlayerMode::Deezer, None),
             _ => (PlayerMode::Auto, Some(raw)),
         }
     }
@@ -57,7 +77,17 @@ impl PlayerMode {
 pub enum Player {
     AppleMusic,
     Spotify,
+    Spotifast,
+    Deezer,
 }
+
+/// `auto` goes through the players in this order when several are running and several (or none) are playing.
+pub const ORDER: [Player; 4] = [Player::Spotify, Player::Spotifast, Player::AppleMusic, Player::Deezer];
+
+/// The player the link thread follows now (set_active; 0 = none yet): the capture (beat.rs) follows it in `auto`.
+static ACTIVE: AtomicU8 = AtomicU8::new(0);
+pub fn set_active(p: Player) { ACTIVE.store(p.as_u8(), Ordering::Relaxed); }
+pub fn active() -> Option<Player> { Player::from_u8(ACTIVE.load(Ordering::Relaxed)) }
 
 impl Player {
     pub const APPLE_MUSIC_AUMID: &'static str = "AppleInc.AppleMusicWin_nzyj5cx40ttqa!App";
@@ -66,6 +96,8 @@ impl Player {
         match self {
             Player::AppleMusic => "AppleMusic.exe",
             Player::Spotify => "Spotify.exe",
+            Player::Spotifast => "spotifast.exe",
+            Player::Deezer => "Deezer.exe",
         }
     }
 
@@ -73,6 +105,8 @@ impl Player {
         match self {
             Player::AppleMusic => "Apple Music",
             Player::Spotify => "Spotify",
+            Player::Spotifast => "Spotifast",
+            Player::Deezer => "Deezer",
         }
     }
 
@@ -80,6 +114,8 @@ impl Player {
         match self {
             Player::AppleMusic => "apple_music",
             Player::Spotify => "spotify",
+            Player::Spotifast => "spotifast",
+            Player::Deezer => "deezer",
         }
     }
 
@@ -87,6 +123,8 @@ impl Player {
         match s.trim().to_ascii_lowercase().as_str() {
             "apple_music" | "applemusic" | "apple-music" | "apple" => Some(Player::AppleMusic),
             "spotify" => Some(Player::Spotify),
+            "spotifast" => Some(Player::Spotifast),
+            "deezer" => Some(Player::Deezer),
             _ => None,
         }
     }
@@ -95,13 +133,20 @@ impl Player {
         match self {
             Player::AppleMusic => 1,
             Player::Spotify => 2,
+            Player::Spotifast => 3,
+            Player::Deezer => 4,
         }
     }
+
+    /// 0..4, the place in per-player arrays.
+    pub fn index(self) -> usize { self.as_u8() as usize - 1 }
 
     pub fn from_u8(v: u8) -> Option<Self> {
         match v {
             1 => Some(Player::AppleMusic),
             2 => Some(Player::Spotify),
+            3 => Some(Player::Spotifast),
+            4 => Some(Player::Deezer),
             _ => None,
         }
     }
@@ -110,8 +155,20 @@ impl Player {
         self == Player::AppleMusic
     }
 
+    /// Spotify's own extras: its page (all artists, volume slider diagnostics) and its local files. Another player
+    /// has only the media session's artist, and its songs play as it gives them (Apple Music is matched live).
+    /// Spotify's own extras: its page (all artists, volume slider diagnostics) and its local files. Another player
+    /// has only the media session's artist, and its songs play as it gives them (Apple Music is matched live).
     pub fn is_spotify(self) -> bool {
         self == Player::Spotify
+    }
+
+    /// The built-in wheel icon (an icon_rgba.bin next to the DLL still overrides it).
+    pub fn icon(self) -> &'static [u8] {
+        match self {
+            Player::Deezer => include_bytes!("../../assets/icon_deezer.png"),
+            _ => include_bytes!("../../assets/icon.png"),
+        }
     }
 
     /// Match a Windows SMTC `SourceAppUserModelId` for this player.
@@ -122,6 +179,8 @@ impl Player {
                 lower == Self::APPLE_MUSIC_AUMID.to_ascii_lowercase() || lower.contains("applemusic")
             }
             Player::Spotify => lower.contains("spotify"),
+            Player::Spotifast => lower.contains("spotifast"),
+            Player::Deezer => lower.contains("deezer"),
         }
     }
 }
@@ -144,11 +203,13 @@ pub fn configured_mode() -> PlayerMode {
 }
 
 /// Initial station identity at start-up before SMTC is polled: respects explicit mode, and in `auto` picks whichever
-/// supported player is running (preferring `AppleMusic.exe` when running, otherwise keeping `"Spotify"` as default).
+/// supported player is running (the first running one of ORDER, otherwise `"Spotify"` as default).
 pub fn initial_player(mode: PlayerMode) -> Player {
     match mode {
         PlayerMode::AppleMusic => Player::AppleMusic,
         PlayerMode::Spotify => Player::Spotify,
+        PlayerMode::Spotifast => Player::Spotifast,
+        PlayerMode::Deezer => Player::Deezer,
         PlayerMode::Auto => resolve_running(PlayerMode::Auto).unwrap_or(Player::Spotify),
     }
 }
@@ -175,7 +236,7 @@ pub fn root_pid_for(player: Player) -> Option<u32> {
     find_root(&procs)
 }
 
-/// Which configured player is currently running (`auto` prefers `AppleMusic.exe`, then falls back to `Spotify.exe`).
+/// Which configured player is currently running (`auto`: the first running one of ORDER).
 pub fn resolve_running(mode: PlayerMode) -> Option<Player> {
     resolve_root(mode).map(|(p, _)| p)
 }
@@ -238,6 +299,8 @@ pub(crate) fn session_matches_player(
                 || contains_any(&["applemusic", "appleinc.applemusicwin", "amplibraryagent", "apple music"])
         }
         Player::Spotify => exe.eq_ignore_ascii_case("Spotify.exe") || contains_any(&["spotify"]),
+        Player::Spotifast => exe.eq_ignore_ascii_case("spotifast.exe") || contains_any(&["spotifast"]),
+        Player::Deezer => exe.eq_ignore_ascii_case("Deezer.exe") || contains_any(&["deezer"]),
     }
 }
 
@@ -284,6 +347,7 @@ unsafe fn audio_sessions_with_pids(player: Player, pid_map: &HashMap<u32, String
         volume: ISimpleAudioVolume,
     }
     let zero_guid = GUID::zeroed();
+    let tree = if player == Player::Spotifast { process_tree(player.exe_name()) } else { HashSet::new() };
     for i in 0..col.GetCount().unwrap_or(0) {
         let Ok(dev) = col.Item(i) else { continue };
         let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { continue };
@@ -310,7 +374,8 @@ unsafe fn audio_sessions_with_pids(player: Player, pid_map: &HashMap<u32, String
                 .ok()
                 .and_then(|m| m.GetPeakValue().ok())
                 .unwrap_or(0.0);
-            let direct = session_matches_player(player, &exe, &session_id, &instance_id, &display_name, &icon_path);
+            let direct = session_matches_player(player, &exe, &session_id, &instance_id, &display_name, &icon_path)
+                || (pid != 0 && tree.contains(&pid));
             if direct && group != zero_guid && !matched_groups.contains(&group) {
                 matched_groups.push(group);
             }
@@ -444,9 +509,10 @@ pub unsafe fn resolve_audio_target(
     match mode {
         PlayerMode::AppleMusic => try_player(Player::AppleMusic, false),
         PlayerMode::Spotify => try_player(Player::Spotify, false),
-        PlayerMode::Auto => {
-            try_player(Player::AppleMusic, true).or_else(|| try_player(Player::Spotify, true))
-        }
+        PlayerMode::Spotifast => try_player(Player::Spotifast, false),
+        PlayerMode::Deezer => try_player(Player::Deezer, false),
+        // the player the link follows first (link.rs picked it by what plays), then the others in ORDER
+        PlayerMode::Auto => active().into_iter().chain(ORDER).find_map(|p| try_player(p, true)),
     }
 }
 
@@ -465,7 +531,30 @@ pub fn resolve_root(mode: PlayerMode) -> Option<(Player, u32)> {
     match mode {
         PlayerMode::AppleMusic => find_player(Player::AppleMusic),
         PlayerMode::Spotify => find_player(Player::Spotify),
-        PlayerMode::Auto => find_player(Player::AppleMusic).or_else(|| find_player(Player::Spotify)),
+        PlayerMode::Spotifast => find_player(Player::Spotifast),
+        PlayerMode::Deezer => find_player(Player::Deezer),
+        PlayerMode::Auto => ORDER.into_iter().find_map(find_player),
+    }
+}
+
+/// Every player of `mode` that is running, in ORDER (one process snapshot).
+pub fn running(mode: PlayerMode) -> Vec<Player> {
+    let procs = snapshot_processes();
+    ORDER.into_iter().filter(|p| {
+        let one = match mode { PlayerMode::Auto => true, PlayerMode::AppleMusic => *p == Player::AppleMusic, PlayerMode::Spotify => *p == Player::Spotify,
+                               PlayerMode::Spotifast => *p == Player::Spotifast, PlayerMode::Deezer => *p == Player::Deezer };
+        one && procs.iter().any(|(exe, _, _)| exe.eq_ignore_ascii_case(p.exe_name()))
+    }).collect()
+}
+
+/// The pids of every process named `exe` and of all processes they started (a player Spotifast runs for its audio).
+fn process_tree(exe: &str) -> HashSet<u32> {
+    let procs = snapshot_processes();
+    let mut tree: HashSet<u32> = procs.iter().filter(|(e, _, _)| e.eq_ignore_ascii_case(exe)).map(|&(_, pid, _)| pid).collect();
+    loop {
+        let before = tree.len();
+        for &(_, pid, parent) in &procs { if tree.contains(&parent) { tree.insert(pid); } }
+        if tree.len() == before { return tree; }
     }
 }
 
@@ -536,6 +625,8 @@ mod tests {
         assert_eq!(PlayerMode::parse("PLAYER = 'Apple_Music' # prefer Apple Music"), PlayerMode::AppleMusic);
         assert_eq!(PlayerMode::parse("player = applemusic"), PlayerMode::AppleMusic);
         assert_eq!(PlayerMode::parse("player = \"spotify\""), PlayerMode::Spotify);
+        assert_eq!(PlayerMode::parse("player = spotifast"), PlayerMode::Spotifast);
+        assert_eq!(PlayerMode::parse("Player = \"Deezer\"  # mine"), PlayerMode::Deezer);
         assert_eq!(PlayerMode::parse("# player = spotify\n"), PlayerMode::Auto);
         assert_eq!(PlayerMode::parse("player = spotify\nplayer = apple_music"), PlayerMode::AppleMusic);
         assert_eq!(PlayerMode::parse("player_x = spotify"), PlayerMode::Auto);
@@ -556,6 +647,28 @@ mod tests {
         assert!(Player::Spotify.matches_aumid("Spotify.exe"));
         assert!(Player::Spotify.matches_aumid("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"));
         assert!(!Player::Spotify.matches_aumid("AppleInc.AppleMusicWin_nzyj5cx40ttqa!App"));
+    }
+
+    #[test]
+    fn spotifast_and_deezer_ids_stay_apart() {
+        // Spotifast's id is not Spotify's (nor the other way round): "spotifast" does not contain "spotify"
+        assert!(Player::Spotifast.matches_aumid("spotifast.exe"));
+        assert!(Player::Spotifast.matches_aumid("Plenty.Spotifast"));
+        assert!(!Player::Spotify.matches_aumid("spotifast.exe"));
+        assert!(!Player::Spotifast.matches_aumid("Spotify.exe"));
+        // the Microsoft Store app's id, as Windows' media session gives it
+        assert!(Player::Deezer.matches_aumid("Deezer.62021768415AF_q7m17pa7q8kj0!Deezer.Music"));
+        assert!(!Player::Deezer.matches_aumid("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"));
+        assert!(!Player::Spotify.matches_aumid("Deezer.62021768415AF_q7m17pa7q8kj0!Deezer.Music"));
+        // every player has its own number, id, exe and place in the per-player arrays
+        for (i, p) in ORDER.iter().enumerate() {
+            assert_eq!(Player::from_u8(p.as_u8()), Some(*p));
+            assert_eq!(Player::from_id(p.id()), Some(*p));
+            assert!(p.index() < ORDER.len());
+            for q in &ORDER[i + 1..] { assert!(p.as_u8() != q.as_u8() && p.exe_name() != q.exe_name() && p.id() != q.id()); }
+        }
+        assert_eq!(ORDER[0], Player::Spotify); // wins when several play, or none
+        assert!(Player::Spotifast.is_spotify() == false && Player::Deezer.is_spotify() == false);
     }
 
     #[test]
