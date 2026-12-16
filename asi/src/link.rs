@@ -499,7 +499,9 @@ impl Link {
         let status = s.GetPlaybackInfo()?.PlaybackStatus()?;
         let mut playing = status == Status::Playing;
         // repeat as the player reports it (ours from the last press when it does not): shown with the song
-        if let Some(m) = s.GetPlaybackInfo().ok().and_then(|pi| pi.AutoRepeatMode().ok()).and_then(|r| r.Value().ok()) {
+        if !repeat_enabled(&s) {
+            self.last_repeat = MediaPlaybackAutoRepeatMode::None;
+        } else if let Some(m) = s.GetPlaybackInfo().ok().and_then(|pi| pi.AutoRepeatMode().ok()).and_then(|r| r.Value().ok()) {
             self.last_repeat = m;
         }
         if self.last_repeat != self.shown_repeat && !self.raw.0.is_empty() {
@@ -536,6 +538,17 @@ impl Link {
                     if self.user_paused { self.ours_playing = false; }
                 }
                 log(&format!("link: {what} (OS media key already routed to {pname})"));
+                continue;
+            }
+            // a player that does not offer repeat (Spotifast's Windows media session has play, pause, next, previous
+            // only) still says "done" to the request: do not pretend
+            let offered = match ev.action {
+                crate::pad::Action::CycleRepeat => Some(repeat_enabled(&s)),
+                crate::pad::Action::ToggleShuffle => Some(controls(&s, |c| c.IsShuffleEnabled())),
+                _ => None,
+            };
+            if offered == Some(false) {
+                log(&format!("link: {what} ({src}): {pname} does not offer it to Windows"));
                 continue;
             }
             sent = true;
@@ -724,6 +737,14 @@ fn next_repeat(cur: MediaPlaybackAutoRepeatMode) -> MediaPlaybackAutoRepeatMode 
         MediaPlaybackAutoRepeatMode::List => MediaPlaybackAutoRepeatMode::Track,
         _ => MediaPlaybackAutoRepeatMode::None,
     }
+}
+
+/// The player offers repeat to Windows (its media session says so).
+fn repeat_enabled(s: &Session) -> bool { controls(s, |c| c.IsRepeatEnabled()) }
+
+/// One of the controls the player offers to Windows (false when it cannot be read).
+fn controls(s: &Session, f: impl Fn(&windows::Media::Control::GlobalSystemMediaTransportControlsSessionPlaybackControls) -> windows::core::Result<bool>) -> bool {
+    s.GetPlaybackInfo().ok().and_then(|pi| pi.Controls().ok()).and_then(|c| f(&c).ok()).unwrap_or(false)
 }
 
 /// What the wheel says of a repeat mode (nothing for off).
