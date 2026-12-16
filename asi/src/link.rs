@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use windows::Media::MediaPlaybackAutoRepeatMode;
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession as Session, GlobalSystemMediaTransportControlsSessionManager as Manager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
@@ -126,6 +127,7 @@ struct Link {
     start_check: Option<Instant>,   // pause_on_start: the one look at Spotify at game start is still due (until then)
     was_playing: bool,              // Spotify was already playing when our station took it
     user_paused: bool,              // explicitly paused via Play/Pause shortcut while tuned to our station
+    last_repeat: MediaPlaybackAutoRepeatMode, // fallback repeat state when SMTC does not expose AutoRepeatMode
     last_shuffle: bool,             // fallback shuffle state when SMTC does not expose IsShuffleActive
     loud: crate::loud::Loud,        // local files at the loudness of streamed songs
     local: Option<bool>,            // the song is a local file (None: not known yet)
@@ -171,7 +173,7 @@ fn run() {
                        artists: crate::artists::Artists::new(), raw: (String::new(), String::new(), String::new(), -2), all: None, read_since: None,
                        next_read: Instant::now(), last_early: 0,
                        last_carrier: f32::NAN.to_bits(), last_sid: 0x10000, pause_on_start: true, start_check: None,
-                       was_playing: false, user_paused: false, last_shuffle: false, loud, local: None, local_until: None,
+                       was_playing: false, user_paused: false, last_shuffle: false, last_repeat: MediaPlaybackAutoRepeatMode::None, loud, local: None, local_until: None,
                        art: crate::art::Art::new(toml_bool(&toml, "album_art").unwrap_or(false)), diag: crate::diag::Diag::new() };
     l.pause_on_start = toml_bool(&toml, "pause_on_start").unwrap_or(true);
     if l.pause_on_start { l.start_check = Some(Instant::now() + START_CHECK); } else { log("link: pause_on_start = false: music playing outside the game is left alone"); }
@@ -523,6 +525,7 @@ impl Link {
             }
             sent = true;
             let mut next_shuffle_val: Option<bool> = None;
+            let mut next_repeat_val: Option<MediaPlaybackAutoRepeatMode> = None;
             let op = match ev.action {
                 crate::pad::Action::Next => s.TrySkipNextAsync(),
                 crate::pad::Action::Previous => s.TrySkipPreviousAsync(),
@@ -548,6 +551,17 @@ impl Link {
                     next_shuffle_val = Some(target);
                     s.TryChangeShuffleActiveAsync(target)
                 }
+                crate::pad::Action::CycleRepeat => {
+                    let cur = s
+                        .GetPlaybackInfo()
+                        .ok()
+                        .and_then(|pi| pi.AutoRepeatMode().ok())
+                        .and_then(|r| r.Value().ok())
+                        .unwrap_or(self.last_repeat);
+                    let target = next_repeat(cur);
+                    next_repeat_val = Some(target);
+                    s.TryChangeAutoRepeatModeAsync(target)
+                }
             };
             // waited for 1 s at most (an unresponsive app must not hold up the volume, the station or an unload);
             // its errors stay here (the rest of the tick goes on)
@@ -564,6 +578,9 @@ impl Link {
                     if let Some(shuf) = next_shuffle_val {
                         self.last_shuffle = shuf;
                         log(&format!("link: shuffle -> {} ({src})", if shuf { "on" } else { "off" }));
+                    } else if let Some(rep) = next_repeat_val {
+                        self.last_repeat = rep;
+                        log(&format!("link: repeat -> {} ({src})", repeat_name(rep)));
                     } else if ev.action == crate::pad::Action::PlayPause {
                         log(&format!("link: {} ({src})", if self.user_paused { "paused" } else { "resumed" }));
                     } else {
@@ -682,6 +699,23 @@ impl Link {
         self.state(format!("ours={want} radio_on={on}{via}{} {}={} {title}",
             if grace { " (grace)" } else { "" }, player.id(), status_name(status)));
         Ok(())
+    }
+}
+
+/// Repeat goes off -> album (the list) -> song (the track) -> off, as Spotify's own button does.
+fn next_repeat(cur: MediaPlaybackAutoRepeatMode) -> MediaPlaybackAutoRepeatMode {
+    match cur {
+        MediaPlaybackAutoRepeatMode::None => MediaPlaybackAutoRepeatMode::List,
+        MediaPlaybackAutoRepeatMode::List => MediaPlaybackAutoRepeatMode::Track,
+        _ => MediaPlaybackAutoRepeatMode::None,
+    }
+}
+
+fn repeat_name(m: MediaPlaybackAutoRepeatMode) -> &'static str {
+    match m {
+        MediaPlaybackAutoRepeatMode::List => "album",
+        MediaPlaybackAutoRepeatMode::Track => "song",
+        _ => "off",
     }
 }
 
@@ -835,6 +869,15 @@ fn toml_value(toml: &str, key: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn repeat_cycles_off_album_song_off() {
+        use super::{next_repeat, repeat_name, MediaPlaybackAutoRepeatMode as M};
+        assert_eq!(next_repeat(M::None), M::List);
+        assert_eq!(next_repeat(M::List), M::Track);
+        assert_eq!(next_repeat(M::Track), M::None);
+        assert_eq!((repeat_name(M::None), repeat_name(M::List), repeat_name(M::Track)), ("off", "album", "song"));
+    }
+
     use super::*;
     fn f(s: &str) -> (String, Vec<String>) { split_features(s) }
     fn v(a: &[&str]) -> Vec<String> { a.iter().map(|s| s.to_string()).collect() }
