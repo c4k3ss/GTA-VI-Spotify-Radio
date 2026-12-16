@@ -104,8 +104,11 @@ Keep their own volume sliders at 100%.
 
 **Playback controls (`[controls]`):** while the game window is focused and our station is playing:
 * **Controller:** hold d-pad left (the radio wheel) and press **B** (next), **X** (previous), **Y** (play/pause), or
-  **A** (toggle shuffle), or **R3** (press the right stick; repeat: off, album, song, off; the wheel adds "Repeat Album" / "Repeat Song" after the artist while it is on, and with `album_art = true` the cover gets a repeat arrow in its top-right corner, with a 1 in it for a song; Spotifast does not offer shuffle or repeat to Windows, so the mod runs its `spotifast repeat` / `spotifast shuffle` command line instead) — **Circle**, **Square**, **Triangle**, **Cross** and **R3** on a DualSense. `controller_skip = false`
-  turns controller shortcuts off.
+  **LT** (toggle shuffle) or **RT** (repeat: off, album, song, off), the triggers being free in the radio menu
+  (**Circle**, **Square**, **Triangle**, **L2** and **R2** on a DualSense). While repeat is on the wheel's icon wears a
+  small repeat arrow in its top-right corner, with a 1 in it for repeating the song, on the album cover or on the
+  player's icon. Spotifast does not offer shuffle or repeat to Windows, so the mod runs its `spotifast repeat` /
+  `spotifast shuffle` command line instead. `controller_skip = false` turns controller shortcuts off.
 * **Keyboard:** customizable in `vi_radio.toml` under `[controls]` (defaults: `key_next = "MediaNextTrack, ]"`,
   `key_prev = "MediaPrevTrack, ["`, `key_play_pause = "MediaPlayPause, \\"`, `key_shuffle = "Ctrl+S, F7"`, `key_repeat = "Ctrl+R, F6"`). Set
   `keyboard_controls = false` to disable all keyboard hotkeys, or `"off"` on an individual key.

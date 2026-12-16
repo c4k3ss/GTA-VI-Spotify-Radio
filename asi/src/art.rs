@@ -33,12 +33,13 @@ pub struct Art {
     decoded: Option<(u64, u64)>, // the last decoded thumbnail: hash of its bytes, hash of its pixels (badge included)
     orig: Option<Vec<u8>>,       // its pixels as decoded, without the badge
     badge: u8,                   // repeat badge on the cover's corner: 0 none, 1 album, 2 song
+    no_cover: bool,              // covers are on and the song's last read found none: the wheel shows the icon
 }
 
 impl Art {
     pub fn new(on: bool) -> Self {
         if on { log("art: album_art = true: the wheel icon shows the song's album cover"); }
-        Art { on, key: String::new(), started: None, next: 0, last_err: String::new(), decoded: None, orig: None, badge: 0 }
+        Art { on, key: String::new(), started: None, next: 0, last_err: String::new(), decoded: None, orig: None, badge: 0, no_cover: false }
     }
 
     /// A read is due now (the link loop wakes up for it). Only in the song's read window: a tick that never gets to
@@ -48,15 +49,20 @@ impl Art {
             && s.elapsed() < FETCH_AT[FETCH_AT.len() - 1] + Duration::from_secs(1))
     }
 
-    /// The repeat badge the cover wears (0 none, 1 album, 2 song): a cover already on the wheel is made again with it.
+    /// The repeat badge the wheel icon wears (0 none, 1 album, 2 song), on the cover or, with no cover or `album_art`
+    /// off, on the player's icon: what is on the wheel is made again with it.
     pub fn set_badge(&mut self, badge: u8) {
         if badge == self.badge { return; }
         self.badge = badge;
-        let (Some(orig), Some((raw, _))) = (&self.orig, self.decoded) else { return };
-        if !self.on || crate::icon::art_target().is_none() { return; }
-        let (h, px) = compose(orig, badge);
-        self.decoded = Some((raw, h));
-        crate::icon::show_art(Some((h, px)));
+        match (&self.orig, self.decoded) {
+            (Some(orig), Some((raw, _))) if self.on => {
+                let (h, px) = compose(orig, badge);
+                self.decoded = Some((raw, h));
+                if crate::icon::art_target().is_some() { crate::icon::show_art(Some((h, px))); }
+            }
+            _ if !self.on || self.no_cover => show_icon(badge),
+            _ => {} // the cover is still being read: it gets the badge when it arrives
+        }
     }
 
     /// Each link tick with the song's media properties (`key`: loud::key of the song).
@@ -65,6 +71,7 @@ impl Art {
         if key != self.key {
             self.key = key.to_string();
             self.orig = None;
+            self.no_cover = false;
             self.started = Some(Instant::now());
             self.next = 0;
         }
@@ -75,7 +82,6 @@ impl Art {
         let last = self.next + 1 == FETCH_AT.len();
         self.next += 1;
         // compared with what the wheel shows or is about to (icon.rs): a cover it could not make is asked for again
-        let none = |last: bool| if last && crate::icon::art_target().is_some() { crate::icon::show_art(None); };
         let r = thumbnail(props).and_then(|t| match t {
             None => Ok(None),
             Some((raw, stream)) => {
@@ -88,18 +94,30 @@ impl Art {
             Ok(Some(Some((raw, px)))) => {
                 let (h, shown) = compose(&px, self.badge);
                 self.orig = Some(px);
+                self.no_cover = false;
                 self.decoded = Some((raw, h));
                 if crate::icon::art_target() != Some(h) { crate::icon::show_art(Some((h, shown))); }
             }
             Ok(Some(None)) => {}
-            Ok(None) => none(last),
+            Ok(None) => if last { self.no_cover = true; show_icon(self.badge); },
             Err(e) => {
                 let s = format!("{e}");
                 if s != self.last_err { log(&format!("art: cover not read: {s}")); self.last_err = s; }
-                none(last);
+                if last { self.no_cover = true; show_icon(self.badge); }
             }
         }
     }
+}
+
+/// The player's icon on the wheel, with the repeat badge when there is one (no badge: the icon as it is).
+fn show_icon(badge: u8) {
+    if badge == 0 {
+        if crate::icon::art_target().is_some() { crate::icon::show_art(None); }
+        return;
+    }
+    let Some(icon) = crate::icon::icon_pixels() else { return };
+    let (h, px) = compose(&icon, badge);
+    if crate::icon::art_target() != Some(h) { crate::icon::show_art(Some((h, px))); }
 }
 
 /// The session's thumbnail: a hash of its bytes and the stream (None: the song has no cover).
@@ -218,9 +236,16 @@ fn draw_badge(px: &mut [u8], mode: u8) {
             } }
             if disc == 0 { continue; }
             let o = ((y as u32 * SIDE + x as u32) * 4) as usize;
-            let blend = |px: &mut [u8], to: f32, a: f32| for c in &mut px[o..o + 3] { *c = (*c as f32 + (to - *c as f32) * a).round() as u8; };
-            blend(px, 0.0, 0.7 * disc as f32 / 9.0);
-            if glyph > 0 { blend(px, 255.0, glyph as f32 / 9.0); }
+            // source-over on straight alpha (the player's icon has transparent parts; covers are opaque)
+            let over = |px: &mut [u8], to: f32, a: f32| {
+                let da = px[o + 3] as f32 / 255.0;
+                let oa = a + da * (1.0 - a);
+                if oa <= 0.0 { return; }
+                for c in &mut px[o..o + 3] { *c = ((to * a + *c as f32 * da * (1.0 - a)) / oa).round() as u8; }
+                px[o + 3] = (oa * 255.0).round() as u8;
+            };
+            over(px, 0.0, 0.7 * disc as f32 / 9.0);
+            if glyph > 0 { over(px, 255.0, glyph as f32 / 9.0); }
         }
     }
 }
@@ -270,6 +295,15 @@ mod tests {
         for (i, (a, b)) in plain.chunks_exact(4).zip(song.1.chunks_exact(4)).enumerate() {
             if a != b { assert!(i as u32 % SIDE >= SIDE - 70 && (i as u32 / SIDE) < 70, "pixel {i} changed"); }
         }
+    }
+
+    #[test]
+    fn the_badge_shows_on_transparent_icon_pixels() {
+        let clear = vec![0u8; (SIDE * SIDE * 4) as usize];
+        let (_, px) = compose(&clear, 2);
+        let o = ((36 * SIDE + SIDE - 36) * 4) as usize; // the disc's middle: dark, and no longer see-through
+        assert!(px[o + 3] > 100, "alpha {}", px[o + 3]);
+        assert_eq!(px[0..4], [0, 0, 0, 0]); // elsewhere still clear
     }
 
     #[test]

@@ -12,7 +12,7 @@
 //! pad and prints what the three buttons do), and the Bluetooth layouts have not been tried on a pad at all.
 //! DualShock 4s are not read.
 use crate::log;
-use crate::pad::{A, B, DPAD_LEFT, R3, X, Y};
+use crate::pad::{B, DPAD_LEFT, LT, RT, X, Y};
 use std::mem::ManuallyDrop;
 use windows_sys::Win32::Devices::HumanInterfaceDevice::{HidD_FreePreparsedData, HidD_GetPreparsedData, HidP_GetCaps, HIDP_CAPS};
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, GENERIC_READ, HANDLE,
@@ -38,7 +38,7 @@ fn classify(path: &str) -> Option<bool> {
     matches!(rest.get(j + 4..j + 8)?, "0ce6" | "0df2").then_some(bluetooth)
 }
 
-/// D-pad left, Circle (Next), Square (Previous), Triangle (Play/Pause) and Cross (Shuffle) of one input report, in
+/// D-pad left, Circle (Next), Square (Previous), Triangle (Play/Pause) and L2 (Shuffle) / R2 (Repeat) of one input report, in
 /// XInput's layout; None for a report of another kind.
 fn buttons(bluetooth: bool, report: &[u8]) -> Option<u16> {
     let at = match (*report.first()?, bluetooth) { (0x01, false) => 8, (0x31, true) => 9, (0x01, true) => 5, _ => return None };
@@ -49,8 +49,8 @@ fn buttons(bluetooth: bool, report: &[u8]) -> Option<u16> {
     if b0 & 0x40 != 0 { x |= B; }                     // Circle -> Next
     if b0 & 0x10 != 0 { x |= X; }                     // Square -> Previous
     if b0 & 0x80 != 0 { x |= Y; }                     // Triangle -> Play/Pause
-    if b0 & 0x20 != 0 { x |= A; }                     // Cross -> Toggle Shuffle
-    if b1 & 0x80 != 0 { x |= R3; }                    // R3 -> Cycle Repeat
+    if b1 & 0x04 != 0 { x |= LT; }                    // L2 -> Toggle Shuffle
+    if b1 & 0x08 != 0 { x |= RT; }                    // R2 -> Cycle Repeat
     Some(x)
 }
 
@@ -212,15 +212,15 @@ mod tests {
         assert_eq!(buttons(false, &usb(0x06 | 0x40)), Some(DPAD_LEFT | B));    // left + Circle
         assert_eq!(buttons(false, &usb(0x06 | 0x10)), Some(DPAD_LEFT | X));    // left + Square
         assert_eq!(buttons(false, &usb(0x06 | 0x80)), Some(DPAD_LEFT | Y));    // left + Triangle
-        assert_eq!(buttons(false, &usb(0x06 | 0x20)), Some(DPAD_LEFT | A));      // left + Cross
-        assert_eq!(buttons(false, &usb2(0x06, 0x80)), Some(DPAD_LEFT | R3));   // left + R3
-        assert_eq!(buttons(false, &usb(0x08 | 0x20)), Some(A));               // Cross alone: no D-pad left, so no action
+        assert_eq!(buttons(false, &usb2(0x06, 0x04)), Some(DPAD_LEFT | LT));   // left + L2
+        assert_eq!(buttons(false, &usb2(0x06, 0x08)), Some(DPAD_LEFT | RT));   // left + R2
+        assert_eq!(buttons(false, &usb(0x08 | 0x20)), Some(0));                // Cross alone is not used
     }
 
     #[test]
     fn reads_bluetooth_reports_and_ignores_others() {
-        let mut full = vec![0u8; 78]; full[0] = 0x31; full[9] = 0x06 | 0x40; full[10] = 0x80;
-        assert_eq!(buttons(true, &full), Some(DPAD_LEFT | B | R3));
+        let mut full = vec![0u8; 78]; full[0] = 0x31; full[9] = 0x06 | 0x40; full[10] = 0x08;
+        assert_eq!(buttons(true, &full), Some(DPAD_LEFT | B | RT));
         let mut short = vec![0u8; 10]; short[0] = 0x01; short[5] = 0x06 | 0x10 | 0x80;
         assert_eq!(buttons(true, &short), Some(DPAD_LEFT | X | Y));
         assert_eq!(buttons(true, &usb(0x06)[..4]), None);                      // too short

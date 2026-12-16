@@ -220,6 +220,13 @@ pub fn show_art(cover: Option<(u64, Vec<u8>)>) {
     if let Ok(mut a) = ART.lock() { a.want = Some(cover); }
 }
 
+/// The wheel icon's own pixels (what the station shows without a cover); None before it is installed.
+pub fn icon_pixels() -> Option<Vec<u8>> {
+    let buf = ICON_BUF.load(Ordering::SeqCst);
+    if buf == 0 { return None; }
+    Some(unsafe { std::slice::from_raw_parts(buf as *const u8, PIXELS) }.to_vec())
+}
+
 /// What the wheel shows or is about to: the hash of a cover, or None for the Spotify icon. A cover that could not be
 /// made is not shown, so art.rs asks for it again at its next read.
 pub fn art_target() -> Option<u64> {

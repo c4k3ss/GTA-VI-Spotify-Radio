@@ -1,7 +1,7 @@
 //! Playback controls from controller and keyboard while the game window is focused:
 //! - Controller (XInput, or DualSense over HID via `hidpad.rs`): hold D-pad Left (radio wheel) and press
-//!   `B`/`Circle` = Next, `X`/`Square` = Previous, `Y`/`Triangle` = Play/Pause, `A`/`Cross` = Toggle Shuffle,
-//!   `R3` (right stick click) = Cycle Repeat (off -> album -> song -> off).
+//!   `B`/`Circle` = Next, `X`/`Square` = Previous, `Y`/`Triangle` = Play/Pause, `LT`/`L2` = Toggle Shuffle,
+//!   `RT`/`R2` = Cycle Repeat (off -> album -> song -> off).
 //!   Disabled with `controller_skip = false` in `vi_radio.toml`.
 //! - Keyboard (`[controls]` in `vi_radio.toml`; disabled with `keyboard_controls = false`):
 //!   `key_next` (default `"MediaNextTrack, ]"`), `key_prev` (default `"MediaPrevTrack, ["`),
@@ -24,8 +24,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindow
 
 // XINPUT_GAMEPAD wButtons (hidpad.rs reports a DualSense in the same layout)
 pub(crate) const DPAD_LEFT: u16 = 0x0004;
-pub(crate) const R3: u16 = 0x0080;
-pub(crate) const A: u16 = 0x1000;
+// the triggers are axes in XInput; with_triggers() makes them two more buttons, in bits XInput leaves unused
+pub(crate) const LT: u16 = 0x0400;
+pub(crate) const RT: u16 = 0x0800;
 pub(crate) const B: u16 = 0x2000;
 pub(crate) const X: u16 = 0x4000;
 pub(crate) const Y: u16 = 0x8000;
@@ -293,7 +294,7 @@ fn game_in_front() -> bool {
     }
 }
 
-/// The actions a controller's new reading asks for: B/X/Y/A/R3 pressed since the last one (`last`), with D-pad Left held.
+/// The actions a controller's new reading asks for: B/X/Y/LT/RT pressed since the last one (`last`), with D-pad Left held.
 fn actions(last: u16, now: u16) -> impl Iterator<Item = Action> {
     let down = now & !last;
     let held = now & DPAD_LEFT != 0;
@@ -301,12 +302,19 @@ fn actions(last: u16, now: u16) -> impl Iterator<Item = Action> {
         (B, Action::Next),
         (X, Action::Previous),
         (Y, Action::PlayPause),
-        (A, Action::ToggleShuffle),
-        (R3, Action::CycleRepeat),
+        (LT, Action::ToggleShuffle),
+        (RT, Action::CycleRepeat),
     ]
     .into_iter()
     .filter(move |&(bit, _)| held && down & bit != 0)
     .map(|(_, a)| a)
+}
+
+/// XInput's reading with the triggers as buttons: pressed past 200 of 255, let go below 100 (`last`: the reading before,
+/// so a trigger resting near the line does not press again and again).
+fn with_triggers(last: u16, buttons: u16, lt: u8, rt: u8) -> u16 {
+    let held = |bit: u16, v: u8| if v >= 200 || (v > 100 && last & bit != 0) { bit } else { 0 };
+    (buttons & !(LT | RT)) | held(LT, lt) | held(RT, rt)
 }
 
 fn push_events(events: impl IntoIterator<Item = (Action, Source)>) {
@@ -355,10 +363,10 @@ fn run(controller_on: bool, keyboard_on: bool, keys: KeyConfig) {
     let xi = if controller_on { xinput() } else { None };
     if controller_on {
         match xi {
-            Some(_) => log("pad: hold d-pad left (radio wheel) + B = next, X = prev, Y = play/pause, A = shuffle, R3 (right stick click) = repeat"),
+            Some(_) => log("pad: hold d-pad left (radio wheel) + B = next, X = prev, Y = play/pause, LT = shuffle, RT = repeat"),
             None => log("pad: XInput not found (a DualSense is still read over HID)"),
         }
-        log("pad: DualSense: hold d-pad left + Circle = next, Square = prev, Triangle = play/pause, Cross = shuffle, R3 = repeat");
+        log("pad: DualSense: hold d-pad left + Circle = next, Square = prev, Triangle = play/pause, L2 = shuffle, R2 = repeat");
     }
     if keyboard_on && !keys.hotkeys.is_empty() {
         log(&format!("pad: keyboard controls active ({} bindings, focused game window only)", keys.hotkeys.len()));
@@ -381,7 +389,7 @@ fn run(controller_on: bool, keyboard_on: bool, keys: KeyConfig) {
                     if !connected[i] && !scan { continue; }
                     let mut s = State::default();
                     let ok = unsafe { get(i as u32, &mut s) } == 0;
-                    let now = if ok { s.buttons } else { 0 };
+                    let now = if ok { with_triggers(last[i], s.buttons, s.lt, s.rt) } else { 0 };
                     if ok != connected[i] {
                         log(&format!("pad: controller {} {}", i + 1, if ok { "connected" } else { "gone" }));
                         connected[i] = ok;
@@ -438,17 +446,28 @@ mod tests {
         let v = |last, now| actions(last, now).collect::<Vec<_>>();
         assert_eq!(v(0, X), vec![]);                                           // X alone: the game's
         assert_eq!(v(0, Y), vec![]);                                           // Y alone: enter/exit car
-        assert_eq!(v(0, A), vec![]);                                           // A alone: the game's
+        assert_eq!(v(0, LT), vec![]);                                          // LT alone: the game's
         assert_eq!(v(DPAD_LEFT, DPAD_LEFT | X), vec![Action::Previous]);
         assert_eq!(v(DPAD_LEFT, DPAD_LEFT | B), vec![Action::Next]);
         assert_eq!(v(DPAD_LEFT, DPAD_LEFT | Y), vec![Action::PlayPause]);
-        assert_eq!(v(DPAD_LEFT, DPAD_LEFT | A), vec![Action::ToggleShuffle]);
-        assert_eq!(v(0, R3), vec![]);  // R3 alone: the game's
-        assert_eq!(v(DPAD_LEFT, DPAD_LEFT | R3), vec![Action::CycleRepeat]);
+        assert_eq!(v(DPAD_LEFT, DPAD_LEFT | LT), vec![Action::ToggleShuffle]);
+        assert_eq!(v(0, RT), vec![]);                                          // RT alone: the game's
+        assert_eq!(v(DPAD_LEFT, DPAD_LEFT | RT), vec![Action::CycleRepeat]);
         assert_eq!(v(0, DPAD_LEFT | X), vec![Action::Previous]);               // both in the same poll
         assert_eq!(v(DPAD_LEFT | X, DPAD_LEFT | X), vec![]);                   // held: once, not every poll
         assert_eq!(v(X, DPAD_LEFT | X), vec![]);                               // X first, then the wheel: not a new press
         assert_eq!(v(DPAD_LEFT, DPAD_LEFT | X | B), vec![Action::Next, Action::Previous]);
+    }
+
+    #[test]
+    fn triggers_are_buttons_with_a_dead_band() {
+        assert_eq!(with_triggers(0, 0, 0, 0), 0);
+        assert_eq!(with_triggers(0, Y, 199, 0), Y);                            // not pressed far enough
+        assert_eq!(with_triggers(0, 0, 200, 255), LT | RT);
+        assert_eq!(with_triggers(LT, 0, 150, 0), LT);                          // held: stays until below 100
+        assert_eq!(with_triggers(0, 0, 150, 0), 0);                            // not pressed yet: not by 150
+        assert_eq!(with_triggers(LT, 0, 100, 0), 0);
+        assert_eq!(with_triggers(0, LT | RT, 0, 0), 0);                        // bits XInput leaves unused are not buttons
     }
 
     #[test]
