@@ -163,7 +163,18 @@ impl State {
         if let Some(v) = &self.skip { t += &format!("skip={v}\n"); }
         t
     }
-    fn load(dir: &Path) -> State { State::parse(&std::fs::read_to_string(dir.join("vi_radio_update.txt")).unwrap_or_default()) }
+    /// The state; no file is no state. A file that is there but cannot be read (a virus scanner holding it) is an
+    /// error: it may hold a pending version (whose `.old` an install would delete) or a version to skip.
+    fn read(dir: &Path) -> std::io::Result<State> {
+        match std::fs::read_to_string(dir.join("vi_radio_update.txt")) {
+            Ok(t) => Ok(State::parse(&t)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(State::default()),
+            Err(e) => Err(e),
+        }
+    }
+    /// For the probation counters: an unreadable file counts as none (that start is not counted; nothing is installed
+    /// on it, see read).
+    fn load(dir: &Path) -> State { State::read(dir).unwrap_or_default() }
     /// Written whole to a temporary file, then renamed over the old one: never half written. Tried three times (a
     /// virus scanner can hold a fresh file for a moment), since a failed write of a pending update rolls it back.
     fn save(&self, dir: &Path) -> std::io::Result<()> {
@@ -277,6 +288,11 @@ fn start_check(dir: &Path, me: &Path, current: &str) -> bool {
 pub fn launch() {
     if !installed() { return; }
     let (dir, me) = (crate::our_dir(), crate::our_path());
+    // unreadable: it may say this version is on probation, so no check now (the one after a minute reads it again)
+    if let Err(e) = State::read(&dir) {
+        log(&format!("update: vi_radio_update.txt cannot be read ({e}); checking after a minute instead"));
+        return;
+    }
     if pending(&dir, &me, VERSION).is_some() {
         log(&format!("update: {VERSION} was just installed; it checks for updates once it has run a minute"));
         return;
@@ -346,7 +362,10 @@ fn check_now(dir: &Path, me: &Path, interactive: bool) {
         log("update: auto_update = off in vi_radio.toml; not checking");
         return;
     }
-    let st = State::load(dir);
+    let st = match State::read(dir) {
+        Ok(st) => st,
+        Err(e) => { log(&format!("update: vi_radio_update.txt cannot be read ({e}); not checking")); return; }
+    };
     match check(dir, me, VERSION, st.skip.as_deref(), m, interactive) {
         Ok(msg) => log(&format!("update: {msg}")),
         Err(e) => log(&format!("update: check failed ({e}); this version keeps running")),
@@ -640,8 +659,12 @@ fn apply(dir: &Path, me: &Path, current: &str, rel: &Release) -> Result<String, 
 fn install(dir: &Path, me: &Path, tag: &str, data: &[u8]) -> Result<(), String> {
     let fresh = aside(me, "new");
     let old = aside(me, "old");
+    // read first: an unreadable state may be a pending version, whose .old (the last good copy) this would delete
+    let before = State::read(dir).map_err(|e| format!("cannot read vi_radio_update.txt ({e}); not applied"))?;
+    if before.installed.is_some() {
+        return Err("an update is still pending confirmation; not applied".into());
+    }
     std::fs::write(&fresh, data).map_err(|e| format!("cannot write {}: {e}", fresh.display()))?;
-    let before = State::load(dir);
     let mut st = before.clone();
     st.installed = Some(tag.to_string());
     st.starts = 0;
@@ -1006,6 +1029,36 @@ mod tests {
         assert!(install(&dir, &me, "v0.4.0", b"later").is_err());
         assert_eq!(std::fs::read(&me).unwrap(), b"next");
         assert!(!dir.join("vi_radio.dll.new").exists());
+        // the state cannot be read (a folder in its place): nothing is swapped, the old copy stays
+        std::fs::remove_dir(dir.join("vi_radio_update.txt.tmp")).unwrap();
+        std::fs::write(dir.join("vi_radio.dll.old"), b"cur").unwrap();
+        std::fs::create_dir(dir.join("vi_radio_update.txt")).unwrap();
+        assert!(State::read(&dir).is_err());
+        assert!(install(&dir, &me, "v0.4.0", b"later").unwrap_err().contains("cannot read"));
+        assert_eq!((std::fs::read(&me).unwrap(), std::fs::read(dir.join("vi_radio.dll.old")).unwrap()), (b"next".to_vec(), b"cur".to_vec()));
+        assert!(!dir.join("vi_radio.dll.new").exists());
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn failed_confirmation_keeps_backup_on_next_install() {
+        let dir = temp_mods("confirm_install");
+        let me = dir.join("vi_radio.asi");
+        std::fs::write(&me, b"new").unwrap();
+        std::fs::write(aside(&me, "old"), b"old").unwrap();
+        // a skip entry too, so confirming must write the state file rather than remove it
+        let pending = State { installed: Some("v0.3.3".into()), skip: Some("v0.3.2".into()), ..State::default() };
+        pending.save(&dir).unwrap();
+        std::fs::create_dir(dir.join("vi_radio_update.txt.tmp")).unwrap();
+        confirm(&dir, &me, "0.3.3");
+        assert_eq!(State::read(&dir).unwrap(), pending);
+        std::fs::remove_dir(dir.join("vi_radio_update.txt.tmp")).unwrap();
+        // the write error has cleared before the check right after tries another update
+        assert!(install(&dir, &me, "v0.3.4", b"next").unwrap_err().contains("pending confirmation"));
+        assert_eq!(std::fs::read(&me).unwrap(), b"new");
+        assert_eq!(std::fs::read(aside(&me, "old")).unwrap(), b"old");
+        assert!(!aside(&me, "new").exists());
+        assert_eq!(State::read(&dir).unwrap(), pending);
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 
