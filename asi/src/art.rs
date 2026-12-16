@@ -32,7 +32,7 @@ pub struct Art {
     last_err: String,
     decoded: Option<(u64, u64)>, // the last decoded thumbnail: hash of its bytes, hash of its pixels (badge included)
     orig: Option<Vec<u8>>,       // its pixels as decoded, without the badge
-    badge: u8,                   // repeat badge on the cover's corner: 0 none, 1 album, 2 song
+    badge: u8,                   // the badges on the corner (draw_badge)
     no_cover: bool,              // covers are on and the song's last read found none: the wheel shows the icon
 }
 
@@ -49,7 +49,7 @@ impl Art {
             && s.elapsed() < FETCH_AT[FETCH_AT.len() - 1] + Duration::from_secs(1))
     }
 
-    /// The repeat badge the wheel icon wears (0 none, 1 album, 2 song), on the cover or, with no cover or `album_art`
+    /// The badges the wheel icon wears (draw_badge: repeat 0..=2, shuffle +4), on the cover or, with no cover or `album_art`
     /// off, on the player's icon: what is on the wheel is made again with it.
     pub fn set_badge(&mut self, badge: u8) {
         if badge == self.badge { return; }
@@ -200,41 +200,35 @@ fn compose(px: &[u8], badge: u8) -> (u64, Vec<u8>) {
     (hash(&out) ^ (badge as u64).wrapping_mul(0x9e3779b97f4a7c15), out)
 }
 
-/// The repeat badge in the top-right corner: a dark disc with a circular arrow, and a 1 in it for repeating the song
-/// (`mode` 2; 1 = the album, the arrow alone; 0 = nothing). Drawn with 3x3 samples a pixel, so its edges are smooth.
-fn draw_badge(px: &mut [u8], mode: u8) {
-    if mode == 0 || px.len() != (SIDE * SIDE * 4) as usize { return; }
-    const R: f32 = 30.0;
-    let (cx, cy) = (SIDE as f32 - 6.0 - R, 6.0 + R);
-    // the ring has a gap from g0 to g1; its arrowhead sits at g0 and points on, into the gap
-    let (g0, g1) = (-50f32.to_radians(), -15f32.to_radians());
-    let (n, t) = ((g0.cos(), g0.sin()), (-g0.sin(), g0.cos()));
-    let p = (15.0 * n.0, 15.0 * n.1);
-    let tri = [(p.0 + 9.0 * n.0 - 2.0 * t.0, p.1 + 9.0 * n.1 - 2.0 * t.1), (p.0 - 9.0 * n.0 - 2.0 * t.0, p.1 - 9.0 * n.1 - 2.0 * t.1),
-               (p.0 + 11.0 * t.0, p.1 + 11.0 * t.1)];
-    let inside = |q: (f32, f32), v: &[(f32, f32); 3]| {
-        let s = |a: (f32, f32), b: (f32, f32)| (b.0 - a.0) * (q.1 - a.1) - (b.1 - a.1) * (q.0 - a.0);
-        let (d1, d2, d3) = (s(v[0], v[1]), s(v[1], v[2]), s(v[2], v[0]));
-        !((d1 < 0.0 || d2 < 0.0 || d3 < 0.0) && (d1 > 0.0 || d2 > 0.0 || d3 > 0.0))
-    };
-    let flag = [(-1.5, -8.5), (-1.5, -2.5), (-6.5, -2.5)];
-    let (x0, y0) = ((cx - R) as i32 - 1, (cy - R) as i32 - 1);
-    for y in y0..y0 + 2 * R as i32 + 3 {
-        for x in x0..x0 + 2 * R as i32 + 3 {
+/// The badges in the top-right corner, each a dark disc with a white symbol: repeat (a circular arrow, with a 1 in it for
+/// the song) on top, shuffle (two crossing arrows) under it, or at the top when repeat is off. `badge`: 0..=2 the repeat
+/// (0 off, 1 album, 2 song) plus 4 for shuffle. Drawn with 3x3 samples a pixel, so the edges are smooth.
+fn draw_badge(px: &mut [u8], badge: u8) {
+    if px.len() != (SIDE * SIDE * 4) as usize { return; }
+    let mut slot = 0;
+    if badge & 3 != 0 { disc(px, slot, |q| repeat_glyph(q, badge & 3 == 2)); slot += 1; }
+    if badge & 4 != 0 { disc(px, slot, shuffle_glyph); }
+}
+
+const BADGE_R: f32 = 26.0; // the disc's radius in pixels; the symbols are drawn for a radius of 30 and scaled
+
+/// One disc, `slot` places down from the corner, with the symbol `glyph` says yes to (points in the 30-radius space).
+fn disc(px: &mut [u8], slot: u32, glyph: impl Fn((f32, f32)) -> bool) {
+    let k = BADGE_R / 30.0;
+    let (cx, cy) = (SIDE as f32 - 6.0 - BADGE_R, 6.0 + BADGE_R + slot as f32 * (2.0 * BADGE_R + 4.0));
+    let (x0, y0) = ((cx - BADGE_R) as i32 - 1, (cy - BADGE_R) as i32 - 1);
+    let span = 2 * BADGE_R as i32 + 3;
+    for y in y0..y0 + span {
+        for x in x0..x0 + span {
             if x < 0 || y < 0 || x >= SIDE as i32 || y >= SIDE as i32 { continue; }
-            let (mut disc, mut glyph) = (0u32, 0u32);
+            let (mut inside_disc, mut inside_glyph) = (0u32, 0u32);
             for sy in 0..3 { for sx in 0..3 {
-                let q = (x as f32 + (sx as f32 + 0.5) / 3.0 - cx, y as f32 + (sy as f32 + 0.5) / 3.0 - cy);
-                let d = q.0.hypot(q.1);
-                if d > R { continue; }
-                disc += 1;
-                let a = q.1.atan2(q.0);
-                let ring = (12.5..=17.5).contains(&d) && !(g0..=g1).contains(&a);
-                let one = mode == 2 && ((-1.5..=2.0).contains(&q.0) && (-8.0..=8.0).contains(&q.1)
-                    || (-5.0..=5.5).contains(&q.0) && (6.5..=8.5).contains(&q.1) || inside(q, &flag));
-                if ring || inside(q, &tri) || one { glyph += 1; }
+                let q = ((x as f32 + (sx as f32 + 0.5) / 3.0 - cx) / k, (y as f32 + (sy as f32 + 0.5) / 3.0 - cy) / k);
+                if q.0.hypot(q.1) > 30.0 { continue; }
+                inside_disc += 1;
+                if glyph(q) { inside_glyph += 1; }
             } }
-            if disc == 0 { continue; }
+            if inside_disc == 0 { continue; }
             let o = ((y as u32 * SIDE + x as u32) * 4) as usize;
             // source-over on straight alpha (the player's icon has transparent parts; covers are opaque)
             let over = |px: &mut [u8], to: f32, a: f32| {
@@ -244,10 +238,47 @@ fn draw_badge(px: &mut [u8], mode: u8) {
                 for c in &mut px[o..o + 3] { *c = ((to * a + *c as f32 * da * (1.0 - a)) / oa).round() as u8; }
                 px[o + 3] = (oa * 255.0).round() as u8;
             };
-            over(px, 0.0, 0.7 * disc as f32 / 9.0);
-            if glyph > 0 { over(px, 255.0, glyph as f32 / 9.0); }
+            over(px, 0.0, 0.7 * inside_disc as f32 / 9.0);
+            if inside_glyph > 0 { over(px, 255.0, inside_glyph as f32 / 9.0); }
         }
     }
+}
+
+/// `q` is inside the triangle `v` (either winding).
+fn in_tri(q: (f32, f32), v: &[(f32, f32); 3]) -> bool {
+    let s = |a: (f32, f32), b: (f32, f32)| (b.0 - a.0) * (q.1 - a.1) - (b.1 - a.1) * (q.0 - a.0);
+    let (d1, d2, d3) = (s(v[0], v[1]), s(v[1], v[2]), s(v[2], v[0]));
+    !((d1 < 0.0 || d2 < 0.0 || d3 < 0.0) && (d1 > 0.0 || d2 > 0.0 || d3 > 0.0))
+}
+
+/// A circular arrow (a ring with a gap from g0 to g1; its arrowhead sits at g0 and points on, into the gap), with a 1
+/// in it for repeating the song.
+fn repeat_glyph(q: (f32, f32), one: bool) -> bool {
+    let (g0, g1) = (-50f32.to_radians(), -15f32.to_radians());
+    let (n, t) = ((g0.cos(), g0.sin()), (-g0.sin(), g0.cos()));
+    let p = (15.0 * n.0, 15.0 * n.1);
+    let head = [(p.0 + 9.0 * n.0 - 2.0 * t.0, p.1 + 9.0 * n.1 - 2.0 * t.1), (p.0 - 9.0 * n.0 - 2.0 * t.0, p.1 - 9.0 * n.1 - 2.0 * t.1),
+                (p.0 + 11.0 * t.0, p.1 + 11.0 * t.1)];
+    let d = q.0.hypot(q.1);
+    let a = q.1.atan2(q.0);
+    if (12.5..=17.5).contains(&d) && !(g0..=g1).contains(&a) || in_tri(q, &head) { return true; }
+    one && ((-1.5..=2.0).contains(&q.0) && (-8.0..=8.0).contains(&q.1) || (-5.0..=5.5).contains(&q.0) && (6.5..=8.5).contains(&q.1)
+        || in_tri(q, &[(-1.5, -8.5), (-1.5, -2.5), (-6.5, -2.5)]))
+}
+
+/// Two arrows crossing, from the left to the right, one going up and one going down.
+fn shuffle_glyph(q: (f32, f32)) -> bool {
+    let arrow = |from: (f32, f32), to: (f32, f32)| {
+        let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+        let len = dx.hypot(dy);
+        let (u, n) = ((dx / len, dy / len), (-dy / len, dx / len));
+        let along = (((q.0 - from.0) * dx + (q.1 - from.1) * dy) / (len * len)).clamp(0.0, 1.0);
+        let line = (q.0 - (from.0 + along * dx)).hypot(q.1 - (from.1 + along * dy)) <= 2.8;
+        let head = [(to.0 + 6.5 * n.0 - 2.0 * u.0, to.1 + 6.5 * n.1 - 2.0 * u.1), (to.0 - 6.5 * n.0 - 2.0 * u.0, to.1 - 6.5 * n.1 - 2.0 * u.1),
+                    (to.0 + 8.0 * u.0, to.1 + 8.0 * u.1)];
+        line || in_tri(q, &head)
+    };
+    arrow((-15.0, 9.0), (8.0, -9.0)) || arrow((-15.0, -9.0), (8.0, 9.0))
 }
 
 fn hash(px: &[u8]) -> u64 {
@@ -286,22 +317,28 @@ mod tests {
     }
 
     #[test]
-    fn the_repeat_badge_stays_in_the_top_right_corner() {
+    fn the_badges_stay_in_the_top_right_corner() {
         let plain = vec![128u8; (SIDE * SIDE * 4) as usize];
-        let (none, album, song) = (compose(&plain, 0), compose(&plain, 1), compose(&plain, 2));
-        assert_eq!(none.1, plain);
-        assert!(album.1 != plain && song.1 != album.1);
-        assert!(none.0 != album.0 && album.0 != song.0 && none.0 != song.0);
-        for (i, (a, b)) in plain.chunks_exact(4).zip(song.1.chunks_exact(4)).enumerate() {
-            if a != b { assert!(i as u32 % SIDE >= SIDE - 70 && (i as u32 / SIDE) < 70, "pixel {i} changed"); }
+        // none, album, song, shuffle, album + shuffle, song + shuffle
+        let all: Vec<_> = [0u8, 1, 2, 4, 5, 6].iter().map(|&b| compose(&plain, b)).collect();
+        assert_eq!(all[0].1, plain);
+        for (i, a) in all.iter().enumerate() {
+            for b in &all[i + 1..] { assert!(a.0 != b.0 && a.1 != b.1); }
         }
+        for (i, (a, b)) in plain.chunks_exact(4).zip(all[5].1.chunks_exact(4)).enumerate() {
+            if a != b { assert!(i as u32 % SIDE >= SIDE - 70 && (i as u32 / SIDE) < 125, "pixel {i} changed"); }
+        }
+        // shuffle alone sits where repeat does; with repeat it goes under it
+        let at = |p: &[u8], x: u32, y: u32| p[((y * SIDE + x) * 4) as usize];
+        assert!(at(&all[3].1, SIDE - 32, 10) < 100 && at(&all[4].1, SIDE - 32, 10) < 100); // the top disc: dark
+        assert!(at(&all[4].1, SIDE - 32, 10 + 56) < 100 && at(&all[1].1, SIDE - 32, 10 + 56) == 128); // the second: only with both
     }
 
     #[test]
     fn the_badge_shows_on_transparent_icon_pixels() {
         let clear = vec![0u8; (SIDE * SIDE * 4) as usize];
         let (_, px) = compose(&clear, 2);
-        let o = ((36 * SIDE + SIDE - 36) * 4) as usize; // the disc's middle: dark, and no longer see-through
+        let o = ((32 * SIDE + SIDE - 32) * 4) as usize; // the disc's middle: dark, and no longer see-through
         assert!(px[o + 3] > 100, "alpha {}", px[o + 3]);
         assert_eq!(px[0..4], [0, 0, 0, 0]); // elsewhere still clear
     }

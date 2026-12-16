@@ -105,9 +105,9 @@ Keep their own volume sliders at 100%.
 **Playback controls (`[controls]`):** while the game window is focused and our station is playing:
 * **Controller:** hold d-pad left (the radio wheel) and press **B** (next), **X** (previous), **Y** (play/pause), or
   **LT** (toggle shuffle) or **RT** (repeat: off, album, song, off), the triggers being free in the radio menu
-  (**Circle**, **Square**, **Triangle**, **L2** and **R2** on a DualSense). While repeat is on the wheel's icon wears a
-  small repeat arrow in its top-right corner, with a 1 in it for repeating the song, on the album cover or on the
-  player's icon. Spotifast does not offer shuffle or repeat to Windows, so the mod runs its `spotifast repeat` /
+  (**Circle**, **Square**, **Triangle**, **L2** and **R2** on a DualSense). While they are on the wheel's icon wears small badges in its top-right corner (on the album cover or on the
+  player's icon): a circular arrow for repeat, with a 1 in it for repeating the song, and two crossing arrows for
+  shuffle, under the repeat one when both are on. Spotifast does not offer shuffle or repeat to Windows, so the mod runs its `spotifast repeat` /
   `spotifast shuffle` command line instead. `controller_skip = false` turns controller shortcuts off.
 * **Keyboard:** customizable in `vi_radio.toml` under `[controls]` (defaults: `key_next = "MediaNextTrack, ]"`,
   `key_prev = "MediaPrevTrack, ["`, `key_play_pause = "MediaPlayPause, \\"`, `key_shuffle = "Ctrl+S, F7"`, `key_repeat = "Ctrl+R, F6"`). Set

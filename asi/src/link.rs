@@ -357,6 +357,7 @@ impl Link {
                 self.local = None;
                 self.local_until = None;
                 self.last_repeat = MediaPlaybackAutoRepeatMode::None;
+                self.last_shuffle = false;
             }
             self.active_player = Some(player);
         }
@@ -493,17 +494,20 @@ impl Link {
         let pname = player.display_name();
         let status = s.GetPlaybackInfo()?.PlaybackStatus()?;
         let mut playing = status == Status::Playing;
-        // repeat as the player reports it (ours from the last press when it does not): shown with the song
-        if !repeat_enabled(&s) {
-            if player != Player::Spotifast {
-                self.last_repeat = MediaPlaybackAutoRepeatMode::None;
-            } else if want && Instant::now() >= self.next_cli_poll {
-                // Spotifast keeps it from Windows: asked of its command line, now and then, while the station plays
+        // shuffle and repeat as the player reports them: shown as badges on the wheel icon
+        let (repeat_on, shuffle_on) = (repeat_enabled(&s), controls(&s, |c| c.IsShuffleEnabled()));
+        if player == Player::Spotifast && !(repeat_on && shuffle_on) {
+            // Spotifast keeps them from Windows: asked of its command line, now and then, while the station plays
+            if want && Instant::now() >= self.next_cli_poll {
                 self.next_cli_poll = Instant::now() + Duration::from_secs(3);
-                self.last_repeat = spotifast_modes().map_or(MediaPlaybackAutoRepeatMode::None, |m| m.1);
+                let (shuffle, repeat) = spotifast_modes().unwrap_or((false, MediaPlaybackAutoRepeatMode::None));
+                (self.last_shuffle, self.last_repeat) = (shuffle, repeat);
             }
-        } else if let Some(m) = s.GetPlaybackInfo().ok().and_then(|pi| pi.AutoRepeatMode().ok()).and_then(|r| r.Value().ok()) {
-            self.last_repeat = m;
+        } else {
+            let info = s.GetPlaybackInfo().ok();
+            self.last_repeat = if !repeat_on { MediaPlaybackAutoRepeatMode::None }
+                else { info.as_ref().and_then(|pi| pi.AutoRepeatMode().ok()).and_then(|r| r.Value().ok()).unwrap_or(self.last_repeat) };
+            self.last_shuffle = shuffle_on && info.as_ref().and_then(|pi| pi.IsShuffleActive().ok()).and_then(|r| r.Value().ok()).unwrap_or(self.last_shuffle);
         }
         // game start (pause_on_start): player already playing on the PC is paused once. The first look at its play state
         // decides (before anything else here can fail); a failed or refused pause is tried again until the deadline.
@@ -685,7 +689,8 @@ impl Link {
                 self.publish_song(&title, &artist);
             }
             let key = crate::loud::key(&title, &artist, &album);
-            self.art.set_badge(match self.last_repeat { MediaPlaybackAutoRepeatMode::List => 1, MediaPlaybackAutoRepeatMode::Track => 2, _ => 0 });
+            self.art.set_badge(match self.last_repeat { MediaPlaybackAutoRepeatMode::List => 1, MediaPlaybackAutoRepeatMode::Track => 2, _ => 0 }
+                | if self.last_shuffle { 4 } else { 0 });
             self.art.tick(&props, &key);
             if player.is_apple_music() {
                 self.loud.tick_player(Player::AppleMusic, &key, &title, Some(true));
