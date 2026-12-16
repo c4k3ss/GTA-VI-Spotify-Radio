@@ -8,6 +8,7 @@
 //! treble_boost_db = 1.0   # 8 kHz high-shelf (-12.0 .. +12.0 dB)
 //! stereo_width = 1.05     # Mid/Side width (0.0 = mono, 1.0 = neutral, up to 2.0)
 //! limiter = true          # soft-knee stereo-linked limiter so boosted bass never clips
+//! gain_db = 0.0           # louder (+) or quieter (-) station, before the limiter (-12.0 .. +12.0 dB); 3.0 cancels the headroom
 //! ```
 use std::f64::consts::PI;
 
@@ -30,6 +31,7 @@ pub struct AudioConfig {
     pub treble_boost_db: f64,
     pub stereo_width: f32,
     pub limiter: bool,
+    pub gain_db: f64,
 }
 
 impl Default for AudioConfig {
@@ -39,6 +41,7 @@ impl Default for AudioConfig {
             treble_boost_db: DEFAULT_TREBLE_BOOST_DB,
             stereo_width: DEFAULT_STEREO_WIDTH,
             limiter: true,
+            gain_db: 0.0,
         }
     }
 }
@@ -65,6 +68,7 @@ impl AudioConfig {
                 .clamp(-12.0, 12.0),
             stereo_width: (num("stereo_width").unwrap_or(DEFAULT_STEREO_WIDTH as f64) as f32).clamp(0.0, 2.0),
             limiter: flag("limiter").unwrap_or(true),
+            gain_db: num("gain_db").unwrap_or(0.0).clamp(-12.0, 12.0),
         }
     }
 }
@@ -208,7 +212,7 @@ impl CarDsp {
             treble: [treble, treble],
             width: cfg.stereo_width,
             limiter: cfg.limiter,
-            pre_gain: 10f32.powf((PRE_EQ_HEADROOM_DB / 20.0) as f32),
+            pre_gain: 10f32.powf(((PRE_EQ_HEADROOM_DB + cfg.gain_db) / 20.0) as f32),
             ramp_len: (sr * RAMP_MS / 1000.0).round() as usize,
             ramp_pos: 0,
         }
@@ -326,6 +330,16 @@ mod tests {
     }
 
     #[test]
+    fn gain_db_moves_the_level_before_the_limiter() {
+        let flat = |gain_db| AudioConfig { bass_boost_db: 0.0, treble_boost_db: 0.0, stereo_width: 1.0, limiter: false, gain_db };
+        let level = |cfg| { let mut d = CarDsp::from_config(cfg, 48000.0); let mut o = 0.0; for _ in 0..2000 { o = d.process(0.1, 0.1).0; } o };
+        assert!((level(flat(3.0)) - 0.1).abs() < 1e-3, "3 dB cancels the -3 dB headroom");
+        assert!((level(flat(9.0)) / level(flat(3.0)) - 10f32.powf(6.0 / 20.0)).abs() < 1e-3);
+        assert_eq!(AudioConfig::parse("gain_db = 40").gain_db, 12.0);
+        assert_eq!(AudioConfig::parse("").gain_db, 0.0);
+    }
+
+    #[test]
     fn parses_audio_config_with_defaults_and_clamping() {
         let def = AudioConfig::parse("");
         assert_eq!(def.bass_boost_db, 2.5);
@@ -349,7 +363,7 @@ mod tests {
 
     #[test]
     fn low_shelf_and_high_shelf_response_match_targets() {
-        let cfg = AudioConfig { bass_boost_db: 2.5, treble_boost_db: 1.0, stereo_width: 1.0, limiter: false };
+        let cfg = AudioConfig { bass_boost_db: 2.5, treble_boost_db: 1.0, stereo_width: 1.0, limiter: false, gain_db: 0.0 };
         let bass_db = measure_rms_db(CarDsp::from_config(cfg, 48000.0), 40.0, 0.2);
         let mid_db = measure_rms_db(CarDsp::from_config(cfg, 48000.0), 1000.0, 0.2);
         let high_db = measure_rms_db(CarDsp::from_config(cfg, 48000.0), 15000.0, 0.2);
@@ -375,7 +389,7 @@ mod tests {
     #[test]
     fn stereo_width_and_soft_limiter_behave_cleanly() {
         let mut mono = CarDsp::from_config(
-            AudioConfig { bass_boost_db: 0.0, treble_boost_db: 0.0, stereo_width: 0.0, limiter: false },
+            AudioConfig { bass_boost_db: 0.0, treble_boost_db: 0.0, stereo_width: 0.0, limiter: false, gain_db: 0.0 },
             48000.0,
         );
         for _ in 0..960 {

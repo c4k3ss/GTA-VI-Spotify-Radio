@@ -123,6 +123,7 @@ bass_boost_db = 2.5     # 95 Hz low-shelf (-12.0 .. +12.0 dB, -3 dB pre-EQ headr
 treble_boost_db = 1.0   # 8 kHz high-shelf (-12.0 .. +12.0 dB)
 stereo_width = 1.05     # Mid/Side stereo width (0.0 = mono, 1.0 = neutral, up to 2.0)
 limiter = true          # soft-knee stereo-linked limiter so boosted bass never clips
+gain_db = 0.0           # louder (+) or quieter (-) station (-12.0 .. +12.0 dB); 3.0 cancels the -3 dB headroom
 ```
 
 **Spotify already playing when the game starts:** it is paused once the game world has loaded, so your music only
