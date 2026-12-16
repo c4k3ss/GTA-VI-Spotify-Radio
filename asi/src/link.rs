@@ -128,6 +128,7 @@ struct Link {
     was_playing: bool,              // Spotify was already playing when our station took it
     user_paused: bool,              // explicitly paused via Play/Pause shortcut while tuned to our station
     last_repeat: MediaPlaybackAutoRepeatMode, // fallback repeat state when SMTC does not expose AutoRepeatMode
+    shown_repeat: MediaPlaybackAutoRepeatMode, // the repeat mode the song text on the wheel was last made for
     last_shuffle: bool,             // fallback shuffle state when SMTC does not expose IsShuffleActive
     loud: crate::loud::Loud,        // local files at the loudness of streamed songs
     local: Option<bool>,            // the song is a local file (None: not known yet)
@@ -173,7 +174,7 @@ fn run() {
                        artists: crate::artists::Artists::new(), raw: (String::new(), String::new(), String::new(), -2), all: None, read_since: None,
                        next_read: Instant::now(), last_early: 0,
                        last_carrier: f32::NAN.to_bits(), last_sid: 0x10000, pause_on_start: true, start_check: None,
-                       was_playing: false, user_paused: false, last_shuffle: false, last_repeat: MediaPlaybackAutoRepeatMode::None, loud, local: None, local_until: None,
+                       was_playing: false, user_paused: false, last_shuffle: false, last_repeat: MediaPlaybackAutoRepeatMode::None, shown_repeat: MediaPlaybackAutoRepeatMode::None, loud, local: None, local_until: None,
                        art: crate::art::Art::new(toml_bool(&toml, "album_art").unwrap_or(false)), diag: crate::diag::Diag::new() };
     l.pause_on_start = toml_bool(&toml, "pause_on_start").unwrap_or(true);
     if l.pause_on_start { l.start_check = Some(Instant::now() + START_CHECK); } else { log("link: pause_on_start = false: music playing outside the game is left alone"); }
@@ -310,7 +311,12 @@ fn want_now() -> bool {
 impl Link {
     /// Publish metadata before artwork or accessibility lookups can stall this tick; enrich artists later.
     fn publish_song(&mut self, title: &str, artist: &str) {
-        let song = song_text(title, artist, self.all.as_deref());
+        let mut song = song_text(title, artist, self.all.as_deref());
+        // on repeat: said on the artist line, so the player sees it on the wheel
+        if let Some(tag) = repeat_tag(self.last_repeat) {
+            song.1 = if song.1.is_empty() { tag.to_string() } else { format!("{} | {tag}", song.1) };
+        }
+        self.shown_repeat = self.last_repeat;
         if song != self.last_song {
             unsafe { songs::set_song(&song.0, &song.1); }
             log(&format!("link: song text -> {} / {}{}", song.0, song.1, if self.all.is_some() { " (all artists)" } else { "" }));
@@ -355,6 +361,7 @@ impl Link {
                 self.read_since = None;
                 self.local = None;
                 self.local_until = None;
+                self.last_repeat = MediaPlaybackAutoRepeatMode::None;
             }
             self.active_player = Some(player);
         }
@@ -491,6 +498,14 @@ impl Link {
         let pname = player.display_name();
         let status = s.GetPlaybackInfo()?.PlaybackStatus()?;
         let mut playing = status == Status::Playing;
+        // repeat as the player reports it (ours from the last press when it does not): shown with the song
+        if let Some(m) = s.GetPlaybackInfo().ok().and_then(|pi| pi.AutoRepeatMode().ok()).and_then(|r| r.Value().ok()) {
+            self.last_repeat = m;
+        }
+        if self.last_repeat != self.shown_repeat && !self.raw.0.is_empty() {
+            let (t, a) = (self.raw.0.clone(), self.raw.1.clone());
+            self.publish_song(&t, &a);
+        }
         // game start (pause_on_start): player already playing on the PC is paused once. The first look at its play state
         // decides (before anything else here can fail); a failed or refused pause is tried again until the deadline.
         if let Some(until) = self.start_check {
@@ -711,6 +726,15 @@ fn next_repeat(cur: MediaPlaybackAutoRepeatMode) -> MediaPlaybackAutoRepeatMode 
     }
 }
 
+/// What the wheel says of a repeat mode (nothing for off).
+fn repeat_tag(m: MediaPlaybackAutoRepeatMode) -> Option<&'static str> {
+    match m {
+        MediaPlaybackAutoRepeatMode::List => Some("Repeat Album"),
+        MediaPlaybackAutoRepeatMode::Track => Some("Repeat Song"),
+        _ => None,
+    }
+}
+
 fn repeat_name(m: MediaPlaybackAutoRepeatMode) -> &'static str {
     match m {
         MediaPlaybackAutoRepeatMode::List => "album",
@@ -876,6 +900,7 @@ mod tests {
         assert_eq!(next_repeat(M::List), M::Track);
         assert_eq!(next_repeat(M::Track), M::None);
         assert_eq!((repeat_name(M::None), repeat_name(M::List), repeat_name(M::Track)), ("off", "album", "song"));
+        assert_eq!((super::repeat_tag(M::None), super::repeat_tag(M::List), super::repeat_tag(M::Track)), (None, Some("Repeat Album"), Some("Repeat Song")));
     }
 
     use super::*;
