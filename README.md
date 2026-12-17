@@ -20,6 +20,16 @@
   <a href="#license">License</a>
 </p>
 
+> **Linux / Proton fork:** the `linux-proton` build embeds and starts its native
+> Spotify bridge from the ASI. It does **not** need `tools/linux/vi_radio.py` or
+> a separate Spotify launcher script; keep your normal game launcher and any
+> save-mount/session-lock rules. Build the opt-in feature from this branch, not
+> the Windows release linked below. See [Linux setup and limitations](tools/linux/README.md).
+> The station and in-car audio work on the tested LarpCity setup, but the
+> built-in wheel icon currently fails to decode under Proton (`0x80040154`);
+> dynamic album covers are not ported. The Windows-specific features described
+> below do not all apply to this build.
+
 ## Features
 
 * **A station on the wheel** - "Spotify", with its own icon, next to the game's stations
@@ -165,9 +175,12 @@ VODKA have been tried.
 with your `vi_radio.log`. A working run helps as much as a broken one. The first report for each runtime or runtime
 version gets a row here, with your GitHub name and a link to your report.
 
-**Linux / Proton (experimental fork):** [Build and launch with the optional MPRIS and PipeWire bridge](tools/linux/README.md).
-In-car audio was tested on CachyOS with LarpCity v1.3.1-linux, Proton Experimental and the native Spotify desktop client.
-The default build still uses Windows media controls.
+**Linux / Proton (experimental fork):** [Build and install the self-starting MPRIS/PipeWire bridge](tools/linux/README.md).
+In-car audio and station controls were confirmed on CachyOS with LarpCity v1.3.1-linux,
+ViceHook, Proton Experimental and the native Spotify desktop client. No separate Python
+helper or wrapper is needed; a game launcher may still be needed for LarpCity and shared
+saves. The default build still uses Windows media controls. The icon and album covers
+remain limitations on Proton; see the Linux instructions.
 
 ## What It Touches
 

@@ -154,8 +154,18 @@ fn run() {
     let _dead = DeadOnPanic;
     #[cfg(feature = "linux-proton")]
     if let Some(dir) = std::env::var_os("LARP_SPOTIFY_BRIDGE") {
-        if let Err(e) = pipewire(std::path::Path::new(&dir)) {
-            log(&format!("PipeWire: audio unavailable: {e}"));
+        let mut last_err = String::new();
+        while !STOP.load(Ordering::SeqCst) {
+            if let Err(e) = pipewire(std::path::Path::new(&dir)) {
+                let error = e.to_string();
+                if last_err != error {
+                    log(&format!("PipeWire: waiting for host audio: {error}"));
+                    last_err = error;
+                }
+                if !nap(1000) { break; }
+            } else {
+                break;
+            }
         }
         return;
     }
@@ -208,8 +218,17 @@ fn pipewire(dir: &std::path::Path) -> std::io::Result<()> {
     let mut mono = [0f32;960];
     let mut report = now_s();
     let mut peak = 0f32;
+    let mut check = Instant::now();
     log("PipeWire: ready, 48 kHz stereo");
     while !STOP.load(Ordering::SeqCst) {
+        if check.elapsed() >= Duration::from_secs(2) {
+            let live = std::fs::metadata(dir.join("ready"))
+                .and_then(|m| m.modified())
+                .and_then(|t| t.elapsed().map_err(std::io::Error::other))
+                .is_ok_and(|age| age < Duration::from_secs(5));
+            if !live { return Err(std::io::Error::other("host heartbeat stopped")); }
+            check = Instant::now();
+        }
         let mut head = [0;4];
         if audio.seek_read(&mut head, 0)? != 4 { break; }
         let end = u32::from_le_bytes(head);

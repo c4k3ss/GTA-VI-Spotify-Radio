@@ -356,6 +356,7 @@ fn pipewire(dir: &std::path::Path) {
         std::thread::sleep(Duration::from_millis(150));
     }
     crate::inject::pipewire_feed(false);
+    let _ = std::fs::write(dir.join("stop"), b"1");
     let _=std::fs::remove_file(request);
     crate::pad::stop();
 }
