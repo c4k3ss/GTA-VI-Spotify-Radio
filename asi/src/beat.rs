@@ -8,13 +8,14 @@
 //! Both are smoothed (a new tempo must hold for 1 s, an octave jump for 3 s; the beat grid follows measured beats
 //! with a 0.3 gain) and published as BPM + the time of one beat on the QPC clock (seconds). dance.rs turns them into
 //! the fake stream's tempo (+0x360) and beat offset (+0x364).
+//! The capture is 7.1 and only its front pair goes on (issues #11/#19, see CH).
 //! Unload: stop() waits for the thread; called from vi_link_stop before FreeLibrary.
 use crate::log;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use windows::core::{implement, Interface, Ref, HRESULT, IUnknown};
+use windows::core::{implement, Interface, Ref, GUID, HRESULT, IUnknown};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
@@ -36,6 +37,17 @@ const BPM_LO: f64 = 60.0;
 const BPM_HI: f64 = 190.0;
 const PRIOR_BPM: f64 = 130.0;
 const PRIOR_OCT: f64 = 1.0;      // prior width in octaves
+/// The capture's layout: 7.1 (FL FR FC LFE BL BR SL SR), of which the front pair is used. Issues #11/#19: the station
+/// was 11-15 dB quiet for players whose device is 8-channel (every log posted: mask 0x63f). Asked for stereo, Windows
+/// folds such a device's 8 channels down to 2 and scales them down; asked for 7.1, the front pair comes as it is. A
+/// stereo device's audio lands in the front pair unchanged (on a stereo device the 7.1 front pair equals a stereo
+/// capture to 0.1 dB, the other six channels silent: layout_probe).
+const CH: usize = 8;
+const MASK_7_1: u32 = 0x63f;
+/// Channel names in CH order (for the log).
+const NAMES: [&str; CH] = ["FL", "FR", "FC", "LFE", "BL", "BR", "SL", "SR"];
+/// Each channel's level over the first this many seconds of sound of a capture is logged once (issues #11/#19).
+const LEVELS_S: usize = 10;
 
 /// Published: tempo (f32 bits, 0 = none yet), the time of one beat (f64 bits, QPC seconds), the last update (QPC s).
 pub static BPM: AtomicU32 = AtomicU32::new(0);
@@ -272,8 +284,8 @@ impl Drop for Handles {
     fn drop(&mut self) { for &h in &self.0 { if !h.is_null() { unsafe { CloseHandle(h); } } } }
 }
 
-unsafe fn capture_with(pid: u32, proc_h: usize, ev: usize, dsp: &mut Dsp) -> Result<(), String> {
-    if ev == 0 { return Err("CreateEvent failed".into()); }
+/// An audio client on the process loopback of `pid`'s tree (not initialized yet).
+unsafe fn loopback_client(pid: u32) -> Result<IAudioClient, String> {
     let activation = Activation::new()?;
     let done = activation.event;
     let params = AUDIOCLIENT_ACTIVATION_PARAMS {
@@ -298,12 +310,37 @@ unsafe fn capture_with(pid: u32, proc_h: usize, ev: usize, dsp: &mut Dsp) -> Res
     hr.ok().map_err(|e| format!("process loopback activation: {e}"))?;
     let client: IAudioClient = unk.ok_or("no audio client")?.cast().map_err(|e| format!("IAudioClient: {e}"))?;
     wait.completed = true;
-    // 32-bit float: while Spotify is lowered to -80 dB for item 3 (inject.rs) the signal is 10000x smaller, which 16 bits
-    // would not hold; float keeps it exact
-    let fmt = WAVEFORMATEX { wFormatTag: 3 /* WAVE_FORMAT_IEEE_FLOAT */, nChannels: 2, nSamplesPerSec: SR, nAvgBytesPerSec: SR * 8,
-                             nBlockAlign: 8, wBitsPerSample: 32, cbSize: 0 };
+    Ok(client)
+}
+
+/// 32-bit float at SR in `channels` channels laid out as `mask`. Float: while Spotify is lowered to -80 dB for item 3
+/// (inject.rs) the signal is 10000x smaller, which 16 bits would not hold; float keeps it exact.
+fn float_format(channels: u16, mask: u32) -> WAVEFORMATEXTENSIBLE {
+    WAVEFORMATEXTENSIBLE {
+        Format: WAVEFORMATEX { wFormatTag: 0xfffe /* WAVE_FORMAT_EXTENSIBLE */, nChannels: channels, nSamplesPerSec: SR,
+            nAvgBytesPerSec: SR * 4 * channels as u32, nBlockAlign: 4 * channels, wBitsPerSample: 32, cbSize: 22 },
+        Samples: WAVEFORMATEXTENSIBLE_0 { wValidBitsPerSample: 32 },
+        dwChannelMask: mask,
+        SubFormat: GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71), // KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
+    }
+}
+
+unsafe fn init_capture(client: &IAudioClient, f: &WAVEFORMATEXTENSIBLE) -> windows::core::Result<()> {
     client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-        2_000_000, 0, &fmt, None).map_err(|e| format!("Initialize: {e}"))?;
+        2_000_000, 0, &f.Format, None)
+}
+
+unsafe fn capture_with(pid: u32, proc_h: usize, ev: usize, dsp: &mut Dsp) -> Result<(), String> {
+    if ev == 0 { return Err("CreateEvent failed".into()); }
+    let mut ch = CH;
+    let mut client = loopback_client(pid)?;
+    if let Err(e) = init_capture(&client, &float_format(CH as u16, MASK_7_1)) {
+        // never seen; stereo is what every version before v0.3.3-rc.2 asked for. A failed client is not reused.
+        log(&format!("beat: a 7.1 capture was refused ({e}); capturing in stereo"));
+        ch = 2;
+        client = loopback_client(pid)?;
+        init_capture(&client, &float_format(2, 0x3)).map_err(|e| format!("Initialize: {e}"))?;
+    }
     client.SetEventHandle(HANDLE(ev as *mut _)).map_err(|e| format!("SetEventHandle: {e}"))?;
     let cap: IAudioCaptureClient = client.GetService().map_err(|e| format!("GetService: {e}"))?;
     client.Start().map_err(|e| format!("Start: {e}"))?;
@@ -312,6 +349,8 @@ unsafe fn capture_with(pid: u32, proc_h: usize, ev: usize, dsp: &mut Dsp) -> Res
     let mut mono: Vec<f32> = Vec::with_capacity(4096);
     let mut stereo: Vec<f32> = Vec::with_capacity(8192);
     let mut around = Around::new(crate::inject::capture_gain(), crate::inject::volume_gen());
+    let mut levels = ChannelLevels::new(ch);
+    let mut center_said = false;
     while !STOP.load(Ordering::SeqCst) {
         if WaitForSingleObject(proc_h as _, 0) == WAIT_OBJECT_0 { log("beat: Spotify exited"); break; }
         if player_switched() { log("beat: switching the capture to the other player app"); break; }
@@ -324,20 +363,27 @@ unsafe fn capture_with(pid: u32, proc_h: usize, ev: usize, dsp: &mut Dsp) -> Res
             mono.clear();
             let comp = crate::inject::capture_gain(); // 1, or 1/V_LOW while Spotify is lowered
             let now = now_s();
-            let around_line; // logged after the buffer is released (the log writes a file)
+            let around_line; // these logged after the buffer is released (the log writes a file)
+            let (mut level_line, mut center) = (None, false);
             if flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data.is_null() {
                 mono.resize(frames as usize, 0.0);
                 around_line = around.push(None, frames as usize, comp, crate::inject::volume_gen());
                 crate::inject::push(None, frames as usize, now);
             } else {
-                let s = std::slice::from_raw_parts(data as *const f32, frames as usize * 2);
-                clean_samples(s, &mut stereo);
+                let s = std::slice::from_raw_parts(data as *const f32, frames as usize * ch);
+                center = front_pair(s, ch, &mut stereo);
+                level_line = levels.push(s, comp);
                 mono.extend(stereo.chunks_exact(2).map(|c| (c[0] * 0.5 + c[1] * 0.5) * comp));
                 around_line = around.push(Some(&stereo), frames as usize, comp, crate::inject::volume_gen());
                 crate::inject::push(Some(&stereo), frames as usize, now);
             }
             let _ = cap.ReleaseBuffer(frames);
             if let Some(l) = around_line { log(&l); }
+            if let Some(l) = level_line { log(&l); }
+            if center && !center_said {
+                center_said = true;
+                log("beat: Spotify's audio has nothing in front left/right but has a center channel (a mono device?): the center goes to both sides");
+            }
             dsp.push(&mono, qpc as f64 * 1e-7, flags & (AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32) != 0);
         }
         if res.is_err() { break; }
@@ -429,10 +475,50 @@ impl Around {
     }
 }
 
-/// Sanitize before BOTH injection/loudness and mono beat analysis, preserving finite samples unchanged.
-fn clean_samples(input: &[f32], output: &mut Vec<f32>) {
-    output.clear();
-    output.extend(input.iter().map(|&x| if x.is_finite() { x } else { 0.0 }));
+/// The front pair of `ch`-channel frames into `out` (L R L R ...), non-finite samples as 0, finite ones unchanged:
+/// sanitized before BOTH injection/loudness and mono beat analysis. A packet with nothing at all in front left/right
+/// but something in the center (a mono source, which Windows may put in the center of a 7.1 capture) gives the center
+/// to both sides; returns true when it did.
+fn front_pair(input: &[f32], ch: usize, out: &mut Vec<f32>) -> bool {
+    let fin = |x: f32| if x.is_finite() { x } else { 0.0 };
+    out.clear();
+    let center = ch >= 3
+        && input.chunks_exact(ch).all(|f| fin(f[0]) == 0.0 && fin(f[1]) == 0.0)
+        && input.chunks_exact(ch).any(|f| fin(f[2]) != 0.0);
+    let (l, r) = if center { (2, 2) } else { (0, 1) };
+    out.extend(input.chunks_exact(ch).flat_map(|f| [fin(f[l]), fin(f[r])]));
+    center
+}
+
+/// Issues #11/#19: each channel's level as heard (raw x capture gain) over the first LEVELS_S seconds of sound of a
+/// capture, logged once: shows where Spotify's audio lands on the reporters' devices.
+struct ChannelLevels { ch: usize, sum: [f64; CH], frames: usize, done: bool }
+
+impl ChannelLevels {
+    fn new(ch: usize) -> Self { Self { ch: ch.min(CH), sum: [0.0; CH], frames: 0, done: false } }
+
+    /// One packet (`ch`-channel frames) and the capture gain it was read with; a line to log once LEVELS_S seconds of
+    /// packets with sound are in. Packets of only zeros don't count: Spotify paused still sends them, unflagged.
+    fn push(&mut self, input: &[f32], gain: f32) -> Option<String> {
+        if self.done || self.ch == 0 { return None; }
+        if !input.iter().any(|x| x.is_finite() && *x != 0.0) { return None; }
+        let g = gain as f64;
+        for f in input.chunks_exact(self.ch) {
+            for (k, &x) in f.iter().enumerate() {
+                if x.is_finite() { let v = x as f64 * g; self.sum[k] += v * v; }
+            }
+        }
+        self.frames += input.len() / self.ch;
+        if self.frames < LEVELS_S * SR as usize { return None; }
+        self.done = true;
+        let names: &[&str] = if self.ch == CH { &NAMES } else { &NAMES[..2] };
+        let list: Vec<String> = names.iter().enumerate().map(|(k, n)| {
+            let ms = self.sum[k] / self.frames as f64;
+            let db = if ms > 0.0 { 10.0 * ms.log10() } else { f64::NEG_INFINITY };
+            if db <= SILENT_DB as f64 { format!("{n} silent") } else { format!("{n} {db:.1} dBFS") }
+        }).collect();
+        Some(format!("beat: Spotify's audio per channel over its first {LEVELS_S} s of sound (as heard): {}", list.join(", ")))
+    }
 }
 
 #[cfg(test)]
@@ -523,9 +609,47 @@ mod recovery_tests {
     #[test]
     fn stereo_is_finite_before_injection_and_measurement() {
         let mut output = vec![99.0];
-        clean_samples(&[0.5, f32::NAN, f32::INFINITY, -0.5, f32::NEG_INFINITY, 0.0], &mut output);
+        assert!(!front_pair(&[0.5, f32::NAN, f32::INFINITY, -0.5, f32::NEG_INFINITY, 0.0], 2, &mut output));
         assert_eq!(output, [0.5, 0.0, 0.0, -0.5, 0.0, 0.0]);
         assert!(output.iter().all(|x| x.is_finite()));
+    }
+
+    #[test]
+    fn front_pair_of_7_1() {
+        let frame = |fl: f32, fr: f32, fc: f32, rest: f32| [fl, fr, fc, rest, rest, rest, rest, rest];
+        let mut out = Vec::new();
+        // the front pair as it is; the other channels (silent or not) never mixed in
+        let s: Vec<f32> = [frame(0.5, -0.25, 0.0, 0.0), frame(f32::NAN, 0.1, 0.0, 0.3)].concat();
+        assert!(!front_pair(&s, CH, &mut out));
+        assert_eq!(out, [0.5, -0.25, 0.0, 0.1]);
+        // nothing in front left/right, something in the center: the center to both sides
+        let s: Vec<f32> = [frame(0.0, 0.0, 0.2, 0.0), frame(0.0, f32::NAN, -0.4, 0.0)].concat();
+        assert!(front_pair(&s, CH, &mut out));
+        assert_eq!(out, [0.2, 0.2, -0.4, -0.4]);
+        // one sample in front left/right anywhere in the packet keeps the front pair
+        let s: Vec<f32> = [frame(0.0, 0.0, 0.2, 0.0), frame(0.0, 0.01, 0.2, 0.0)].concat();
+        assert!(!front_pair(&s, CH, &mut out));
+        assert_eq!(out, [0.0, 0.0, 0.0, 0.01]);
+        // all silent: silence, not the center path
+        assert!(!front_pair(&[0.0; 16], CH, &mut out));
+        assert_eq!(out, [0.0; 4]);
+    }
+
+    #[test]
+    fn channel_levels_logged_once_after_ten_seconds() {
+        let mut lv = ChannelLevels::new(CH);
+        // packets of only zeros (Spotify paused) don't count toward the ten seconds
+        assert!((0..2000).all(|_| lv.push(&[0.0; 480 * CH], 10.0).is_none()));
+        // 0.1 in FL, 0.05 in FR (raw, x10 gain: -0 dB and -6 dB as heard), rest silent; 10 ms packets
+        let pkt: Vec<f32> = (0..480).flat_map(|_| [0.1f32, 0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]).collect();
+        let lines: Vec<String> = (0..1001).filter_map(|_| lv.push(&pkt, 10.0)).collect();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("FL 0.0 dBFS, FR -6.0 dBFS, FC silent, LFE silent, BL silent, BR silent, SL silent, SR silent"), "{}", lines[0]);
+        let mut lv = ChannelLevels::new(2);
+        let pkt: Vec<f32> = (0..480).flat_map(|_| [0.1f32, 0.1]).collect();
+        let lines: Vec<String> = (0..1000).filter_map(|_| lv.push(&pkt, 1.0)).collect();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].ends_with("FL -20.0 dBFS, FR -20.0 dBFS"), "{}", lines[0]);
     }
 }
 
@@ -766,6 +890,187 @@ impl Dsp {
         if (self.bpm - self.logged_bpm).abs() > 1.0 || now - self.last_log > 15.0 {
             log(&format!("beat: {:.1} BPM (measured {:.1}, pulse {:.2}, level {:.3})", self.bpm, bpm_m, conf, self.loud));
             self.logged_bpm = self.bpm; self.last_log = now;
+        }
+    }
+}
+
+/// Issues #11 / #19 (the station quiet on some PCs, all of them on 8-channel devices): captures Spotify for 4 s as
+/// stereo (what the mod asks for) and as 7.1 at the same time, and prints each channel's level. Run with Spotify
+/// playing: `cargo test --release capture_layouts -- --ignored --nocapture`.
+#[cfg(test)]
+mod layout_probe {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn capture_layouts() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            for l in crate::diag::sessions() { println!("{l}"); }
+            let pid = spotify_root().expect("Spotify is not running");
+            let layouts = [("stereo", float_format(2, 0x3)), ("7.1", float_format(CH as u16, MASK_7_1))];
+            let mut open = Vec::new();
+            for (name, f) in &layouts {
+                let ev = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
+                let client = loopback_client(pid).unwrap();
+                init_capture(&client, f).unwrap();
+                client.SetEventHandle(HANDLE(ev as *mut _)).unwrap();
+                let cap: IAudioCaptureClient = client.GetService().unwrap();
+                client.Start().unwrap();
+                open.push((*name, f.Format.nChannels as usize, client, cap, vec![0f64; f.Format.nChannels as usize], 0usize));
+            }
+            let t0 = Instant::now();
+            while t0.elapsed() < Duration::from_secs(4) {
+                std::thread::sleep(Duration::from_millis(10));
+                for (_, ch, _, cap, sum, frames_all) in open.iter_mut() {
+                    while cap.GetNextPacketSize().unwrap_or(0) > 0 {
+                        let (mut data, mut frames, mut flags) = (std::ptr::null_mut::<u8>(), 0u32, 0u32);
+                        cap.GetBuffer(&mut data, &mut frames, &mut flags, None, None).unwrap();
+                        if flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) == 0 && !data.is_null() {
+                            let s = std::slice::from_raw_parts(data as *const f32, frames as usize * *ch);
+                            for fr in s.chunks_exact(*ch) { for (k, x) in fr.iter().enumerate() { sum[k] += (*x as f64) * (*x as f64); } }
+                        }
+                        *frames_all += frames as usize;
+                        let _ = cap.ReleaseBuffer(frames);
+                    }
+                }
+            }
+            for (name, ch, client, _, sum, n) in &open {
+                let _ = client.Stop();
+                let levels: Vec<String> = (0..*ch).map(|k| {
+                    let rms = (sum[k] / (*n).max(1) as f64).sqrt();
+                    format!("{} {}", NAMES[k], if rms > 0.0 { format!("{:.1} dBFS", 20.0 * rms.log10()) } else { "silent".into() })
+                }).collect();
+                println!("{name}: {n} frames, {}", levels.join(", "));
+            }
+        }
+    }
+
+    /// How much Spotify's audio really drops at each session volume the mod could set (V_LOW = 0.0001 is assumed to be
+    /// exactly -80 dB): alternates 1.0 and each level in 1 s windows, 3 times each, and compares the capture's level.
+    /// Spotify's session volume is back at 1.0 at the end. `cargo test --release session_volume_steps -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn session_volume_steps() {
+        struct Back(Vec<windows::Win32::Media::Audio::ISimpleAudioVolume>);
+        impl Drop for Back {
+            fn drop(&mut self) { for v in &self.0 { unsafe { let _ = v.SetMasterVolume(1.0, std::ptr::null()); } } }
+        }
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let pid = spotify_root().expect("Spotify is not running");
+            let back = Back(crate::inject::spotify_sessions());
+            assert!(!back.0.is_empty(), "no Spotify session");
+            let ev = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
+            let client = loopback_client(pid).unwrap();
+            init_capture(&client, &float_format(2, 0x3)).unwrap();
+            client.SetEventHandle(HANDLE(ev as *mut _)).unwrap();
+            let cap: IAudioCaptureClient = client.GetService().unwrap();
+            client.Start().unwrap();
+            // mean square of the capture over `ms`, after skipping `skip` ms (the volume ramp)
+            let window = |skip: u64, ms: u64| -> f64 {
+                let t0 = Instant::now();
+                let (mut ss, mut n) = (0f64, 0u64);
+                while t0.elapsed() < Duration::from_millis(skip + ms) {
+                    WaitForSingleObject(ev as _, 50);
+                    while cap.GetNextPacketSize().unwrap_or(0) > 0 {
+                        let (mut data, mut frames, mut flags) = (std::ptr::null_mut::<u8>(), 0u32, 0u32);
+                        cap.GetBuffer(&mut data, &mut frames, &mut flags, None, None).unwrap();
+                        if t0.elapsed() >= Duration::from_millis(skip) {
+                            n += frames as u64 * 2;
+                            if flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) == 0 && !data.is_null() {
+                                let s = std::slice::from_raw_parts(data as *const f32, frames as usize * 2);
+                                ss += s.iter().map(|x| (*x as f64) * (*x as f64)).sum::<f64>();
+                            }
+                        }
+                        let _ = cap.ReleaseBuffer(frames);
+                    }
+                }
+                if n == 0 { 0.0 } else { ss / n as f64 }
+            };
+            let set = |v: f32| for s in &back.0 { let _ = s.SetMasterVolume(v, std::ptr::null()); };
+            let db = |x: f64| if x > 0.0 { 10.0 * x.log10() } else { f64::NEG_INFINITY };
+            set(1.0);
+            let _ = window(0, 500);
+            for level in [0.1f32, 0.01, 0.001, 0.0001] {
+                let mut drops = Vec::new();
+                for _ in 0..3 {
+                    set(1.0);
+                    let a = window(200, 800);
+                    set(level);
+                    let l = window(200, 800);
+                    set(1.0);
+                    let b = window(200, 800);
+                    drops.push(db(l) - db((a + b) / 2.0));
+                }
+                let expect = 20.0 * (level as f64).log10();
+                let mean = drops.iter().sum::<f64>() / drops.len() as f64;
+                println!("session volume {level}: expected {expect:.1} dB, measured {} (mean {mean:.1} dB, off by {:+.1} dB)",
+                         drops.iter().map(|d| format!("{d:.1}")).collect::<Vec<_>>().join(" / "), mean - expect);
+            }
+            let _ = client.Stop();
+            drop(back);
+            for l in crate::diag::sessions() { println!("{l}"); }
+        }
+    }
+
+    /// Spotify's loudness right now, as the mod measures songs (BS.1770, stereo capture of its process tree): one line
+    /// every 3 s (that window, and everything so far). METER_S = seconds (default 120); METER_GAIN_DB = added gain
+    /// (80 while the game has Spotify lowered). `cargo test --release spotify_meter -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn spotify_meter() {
+        let secs: u64 = std::env::var("METER_S").ok().and_then(|v| v.parse().ok()).unwrap_or(120);
+        let mut gain = 10f32.powf(std::env::var("METER_GAIN_DB").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0) / 20.0);
+        struct Back(Vec<windows::Win32::Media::Audio::ISimpleAudioVolume>);
+        impl Drop for Back {
+            fn drop(&mut self) { for v in &self.0 { unsafe { let _ = v.SetMasterVolume(1.0, std::ptr::null()); } } }
+        }
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            // METER_LOWER=1: Spotify held at V_LOW for the run (as in the game) and the capture made up by 1/V_LOW
+            let _back = if std::env::var("METER_LOWER").is_ok() {
+                let b = Back(crate::inject::spotify_sessions());
+                for v in &b.0 { let _ = v.SetMasterVolume(crate::inject::V_LOW, std::ptr::null()); }
+                gain /= crate::inject::V_LOW;
+                Some(b)
+            } else { None };
+            for l in crate::diag::sessions() { println!("{l}"); }
+            let pid = spotify_root().expect("Spotify is not running");
+            let ev = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
+            let client = loopback_client(pid).unwrap();
+            init_capture(&client, &float_format(2, 0x3)).unwrap();
+            client.SetEventHandle(HANDLE(ev as *mut _)).unwrap();
+            let cap: IAudioCaptureClient = client.GetService().unwrap();
+            client.Start().unwrap();
+            let (t0, mut tw) = (Instant::now(), Instant::now());
+            let (mut all, mut win) = (crate::loud::Meter::for_rate(SR), crate::loud::Meter::for_rate(SR));
+            let show = |m: &crate::loud::Meter| m.integrated().map_or("silent".to_string(), |(l, s)| format!("{l:.1} LUFS ({s:.0} s)"));
+            let (mut pk, mut sil, mut fr, mut ss) = (0u64, 0u64, 0u64, 0f64);
+            while t0.elapsed() < Duration::from_secs(secs) {
+                WaitForSingleObject(ev as _, 100);
+                while cap.GetNextPacketSize().unwrap_or(0) > 0 {
+                    let (mut data, mut frames, mut flags) = (std::ptr::null_mut::<u8>(), 0u32, 0u32);
+                    cap.GetBuffer(&mut data, &mut frames, &mut flags, None, None).unwrap();
+                    pk += 1; fr += frames as u64;
+                    if flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 { sil += 1; }
+                    if flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) == 0 && !data.is_null() {
+                        let s = std::slice::from_raw_parts(data as *const f32, frames as usize * 2);
+                        ss += s.iter().map(|x| (*x as f64) * (*x as f64)).sum::<f64>();
+                        all.push(s, gain);
+                        win.push(s, gain);
+                    }
+                    let _ = cap.ReleaseBuffer(frames);
+                }
+                if tw.elapsed() >= Duration::from_secs(3) {
+                    let raw = if fr > 0 && ss > 0.0 { format!("{:.1} dBFS", 10.0 * (ss / (fr * 2) as f64).log10()) } else { "zero".into() };
+                    println!("{:>4} s  last 3 s: {:<18} so far: {:<18} ({pk} packets, {sil} flagged silent, {fr} frames, raw {raw})", t0.elapsed().as_secs(), show(&win), show(&all));
+                    (pk, sil, fr, ss) = (0, 0, 0, 0.0);
+                    win = crate::loud::Meter::for_rate(SR);
+                    tw = Instant::now();
+                }
+            }
+            let _ = client.Stop();
         }
     }
 }

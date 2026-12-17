@@ -487,6 +487,10 @@ pub unsafe fn teardown() {
         HITS.load(Ordering::Relaxed), BLOCKS.load(Ordering::Relaxed), UNDERRUNS.load(Ordering::Relaxed), SKIPS.load(Ordering::Relaxed)));
 }
 
+/// vi_radio.toml volume_db (link.rs): the output gain, in dB. Only what the game plays (build) changes; the capture, its
+/// loudness measurements and the peak gate stay before it.
+pub fn set_volume_db(db: f32) { GAIN.store(10f32.powf(db / 20.0).to_bits(), Ordering::SeqCst); }
+
 /// inject.py call vi_inject_gain <hex>: output gain in 1/1000 (0x3e8 = 1.0).
 #[no_mangle]
 pub unsafe extern "system" fn vi_inject_gain(p: *const u64) -> u32 {
@@ -509,22 +513,23 @@ pub fn stats() -> String {
 
 fn vol_file() -> std::path::PathBuf { crate::our_dir().join("vi_radio_spotify_volume.txt") }
 
-/// Processes of the player app the station follows (player.rs: Spotify.exe or spotifast.exe; either before one is picked).
+/// Processes of the player app the station follows (player.rs: Spotify.exe or spotifast.exe; either before one is
+/// picked), with their child processes.
 pub(crate) fn spotify_pids() -> Vec<u32> { pids_where(crate::player::wanted_exe) }
 
-/// Processes of one player app (`Some(index)` into player::PLAYERS), or of every player app (`None`).
+/// Processes of one player app (`Some(index)` into player::PLAYERS), or of every player app (`None`), with their
+/// child processes.
 fn player_pids(who: Option<usize>) -> Vec<u32> {
     pids_where(|exe| match (crate::player::exe_index(exe), who) { (Some(i), Some(w)) => i == w, (Some(_), None) => true, _ => false })
 }
 
-/// Processes whose name passes `want`, plus every process below them: the same process tree beat.rs captures.
-/// Spotifast plays through a child process of its own (soloist.exe), so its audio session is not spotifast.exe's:
-/// lowering only the named processes left it at full volume (heard from the desktop, and x10000 in the game).
-/// Spotify's children are all Spotify.exe, so for it this is the same set as before.
+/// Processes whose name passes `want`, plus the processes they started (and those started, and so on): the tree
+/// beat.rs captures. Spotifast plays through a child process of its own (soloist.exe), whose audio session is not
+/// spotifast.exe's. Spotify's children are Spotify.exe themselves, so for it the set is the same as by name.
 fn pids_where(want: impl Fn(&str) -> bool) -> Vec<u32> {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
-    let mut all: Vec<(u32, u32, bool)> = Vec::new(); // (pid, parent, name wanted)
+    let mut all: Vec<(u32, u32, bool)> = Vec::new(); // (pid, parent pid, name wanted)
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snap as isize == -1 { return Vec::new(); }
@@ -538,25 +543,45 @@ fn pids_where(want: impl Fn(&str) -> bool) -> Vec<u32> {
         }
         CloseHandle(snap);
     }
-    with_descendants(&all)
+    with_descendants(&all, created_at)
 }
 
-/// The wanted pids and, level by level, every process whose parent is already in the set.
-fn with_descendants(all: &[(u32, u32, bool)]) -> Vec<u32> {
-    let mut out: Vec<u32> = all.iter().filter(|p| p.2).map(|p| p.0).collect();
+/// A process's creation time (FILETIME as u64), 0 = unknown (gone, or not ours to query).
+fn created_at(pid: u32) -> u64 {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() { return 0; }
+        let (mut c, mut e, mut k, mut u): (FILETIME, FILETIME, FILETIME, FILETIME) = std::mem::zeroed();
+        let ok = GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u) != 0;
+        CloseHandle(h);
+        if ok { ((c.dwHighDateTime as u64) << 32) | c.dwLowDateTime as u64 } else { 0 }
+    }
+}
+
+/// The wanted pids and, level by level, every process whose parent is in the set AND that was created after that
+/// parent. Windows reuses process IDs, and a process keeps the parent ID it was started with: an unrelated app whose
+/// own parent exited, and whose parent's PID now belongs to a player app, names that player as its parent; it was
+/// created before the player, so it is left out. A child whose creation time cannot be read is left out too.
+fn with_descendants(all: &[(u32, u32, bool)], created: impl Fn(u32) -> u64) -> Vec<u32> {
+    let mut out: Vec<(u32, u64)> = all.iter().filter(|p| p.2).map(|p| (p.0, created(p.0))).collect();
     let mut i = 0;
     while i < out.len() {
-        let parent = out[i];
-        for &(pid, ppid, _) in all {
-            if ppid == parent && pid != 0 && !out.contains(&pid) { out.push(pid); }
-        }
+        let (parent, born) = out[i];
         i += 1;
+        if born == 0 { continue; } // when the parent started is unknown: none of its children can be told apart
+        for &(pid, ppid, _) in all {
+            if ppid != parent || pid == 0 || out.iter().any(|o| o.0 == pid) { continue; }
+            let t = created(pid);
+            if t != 0 && t >= born { out.push((pid, t)); }
+        }
     }
-    out
+    out.into_iter().map(|o| o.0).collect()
 }
 
 /// Every audio session of the followed player app's processes on every active output device.
-unsafe fn spotify_sessions() -> Vec<ISimpleAudioVolume> { sessions_of(spotify_pids()) }
+pub(crate) unsafe fn spotify_sessions() -> Vec<ISimpleAudioVolume> { sessions_of(spotify_pids()) }
 
 /// Every audio session of these processes on every active output device.
 unsafe fn sessions_of(pids: Vec<u32>) -> Vec<ISimpleAudioVolume> {
@@ -584,24 +609,30 @@ pub struct SpotifyVolume {
     saved: Option<(f32, bool)>,
     restore_due: Option<Instant>,
     last_check: Option<Instant>,
-    /// the player app (player.rs index) that was lowered; None = every player app (none picked yet, or a crash's file)
+    /// Spotify goes on playing on the PC when the game exits (link.rs: it was playing before the station took it and
+    /// pause_on_start = false), else the exit guard pauses it first; `written`: what the volume file says now.
+    hand_back: bool,
+    written: bool,
+    /// the player app (player.rs index) that was lowered; None = every player app (none picked yet, or a volume file
+    /// from a build before Spotifast support)
     who: Option<usize>,
 }
 
 impl SpotifyVolume {
     /// Start of the link thread: a volume left low by a crash is put back.
     pub fn new() -> Self {
-        let mut s = SpotifyVolume { saved: None, restore_due: None, last_check: None, who: None };
+        let mut s = SpotifyVolume { saved: None, restore_due: None, last_check: None, hand_back: false, written: false, who: None };
         let lock = FileLock::take();
         // no lock: an older guard is restoring right now; the file stays its job
         if let (Some(_), Ok(t)) = (&lock, std::fs::read_to_string(vol_file())) {
             let (v, m) = parse_saved(&t);
             s.saved = Some((v, m));
+            s.who = saved_player(&t);
             log(&format!("inject: Spotify volume was left lowered (crash?); putting back {v:.2}"));
             // take the file over: an older guard still waiting for Spotify then leaves it alone. Our guard first, so
             // a crash in between still has one (the old guard until the write, ours after it)
             spawn_guard();
-            let _ = std::fs::write(vol_file(), saved_line(v, m));
+            let _ = std::fs::write(vol_file(), saved_line(v, m, false, s.who));
         }
         drop(lock);
         if s.saved.is_some() { s.restore_now(); }
@@ -610,21 +641,37 @@ impl SpotifyVolume {
 
     /// Called every link tick: `on` = our station plays and the hook is in; `grace` = the player just left it and
     /// Spotify keeps playing (link.rs GRACE): stay lowered and keep the ring filled, so coming back is instant;
-    /// `playing` = Spotify was playing at the last look (decides how long the volume ramp is waited out).
-    pub fn tick(&mut self, on: bool, grace: bool, playing: bool) {
-        if on {
-            // the followed app changed (player.rs) while the other one is lowered: put that one back first
-            if self.saved.is_some() && crate::player::active().is_some() && self.who != crate::player::active() {
-                self.restore_now();
-                if self.saved.is_some() { return; } // not put back yet: tried again next tick
+    /// `playing` = Spotify was playing at the last look (decides how long the volume ramp is waited out);
+    /// `hand_back` = if the game exits now, Spotify goes on playing on the PC (else the exit guard pauses it first).
+    pub fn tick(&mut self, on: bool, grace: bool, playing: bool, hand_back: bool) {
+        self.hand_back = hand_back;
+        if let Some((v, m)) = self.saved {
+            if self.written != hand_back {
+                if let Some(_lock) = FileLock::take() {
+                    if std::fs::write(vol_file(), saved_line(v, m, hand_back, self.who)).is_ok() { self.written = hand_back; }
+                }
             }
+        }
+        // the followed app changed (player.rs) while the other one is lowered: that one gets its volume back first
+        if (on || grace) && self.saved.is_some() && crate::player::active().is_some() && self.who != crate::player::active() {
+            log("inject: the station now follows another player app; the one it left gets its volume back");
+            self.restore_now();
+            if self.saved.is_some() { return; } // not put back yet: tried again at the next tick
+        }
+        if on {
             self.restore_due = None;
             // (re)lower every 2 s at most: Spotify makes its session when it starts playing, and a user may raise it
             if self.last_check.map(|t| t.elapsed() < Duration::from_secs(2)).unwrap_or(false) && FEED.load(Ordering::Relaxed) { return; }
             self.last_check = Some(Instant::now());
             unsafe { self.lower(playing); }
         } else if grace && self.saved.is_some() {
-            self.restore_due = None; // nothing to do: no wave player of ours runs, the ring just keeps the latest audio
+            self.restore_due = None; // no wave player of ours runs, the ring just keeps the latest audio
+            // still lowered every 2 s at most, as while ours plays: with continuous_playback this lasts as long as the
+            // player is away, and a new Spotify session (another device) or a raised mixer slider would be heard
+            if self.last_check.map_or(true, |t| t.elapsed() >= Duration::from_secs(2)) {
+                self.last_check = Some(Instant::now());
+                unsafe { self.lower(playing); }
+            }
         } else {
             if FEED.swap(false, Ordering::SeqCst) { log("inject: feeding off"); }
             if self.saved.is_some() {
@@ -648,13 +695,15 @@ impl SpotifyVolume {
                     // never lower without the recovery file: no lock now, try again at the next tick
                     let Some(_lock) = FileLock::take() else { return };
                     let keep = cur;
+                    let who = crate::player::active();
                     // no file = nothing could put the volume back after the game exits: then do not lower at all
-                    if let Err(e) = std::fs::write(vol_file(), saved_line(keep, muted)) {
+                    if let Err(e) = std::fs::write(vol_file(), saved_line(keep, muted, self.hand_back, who)) {
                         if !WRITE_WARNED.swap(true, Ordering::Relaxed) { log(&format!("inject: cannot write the volume file ({e}); Spotify is not lowered")); }
                         return;
                     }
+                    self.written = self.hand_back;
                     self.saved = Some((keep, muted));
-                    self.who = crate::player::active();
+                    self.who = who;
                     spawn_guard();
                 }
             }
@@ -679,7 +728,7 @@ impl SpotifyVolume {
         FEED.store(false, Ordering::SeqCst);
         COMP.store(1f32.to_bits(), Ordering::SeqCst);
         let (v, muted) = self.saved.unwrap_or((1.0, false));
-        // the app that was lowered (not the followed one: after a switch that is the other app)
+        // the app that was lowered (after a switch that is not the followed one)
         let sess = unsafe { sessions_of(player_pids(self.who)) };
         let lock = FileLock::take();
         // Spotify closed (or no session yet): Windows keeps the low volume for it. Or a call failed, or no lock. Either
@@ -747,12 +796,21 @@ impl Drop for FileLock {
     }
 }
 
-/// The volume file: "<volume>[ muted] pid=<game pid>" ("muted": Spotify was muted in the volume mixer before we
-/// unmuted it; pid: the game that owns the file, so the guard of an older game leaves a newer game's file alone).
-/// Files without a pid (older builds) are read too.
-fn saved_line(v: f32, muted: bool) -> String {
-    format!("{v}{} pid={}", if muted { " muted" } else { "" }, std::process::id())
+/// The volume file: "<volume>[ muted] pid=<game pid>[ handback]" ("muted": Spotify was muted in the volume mixer
+/// before we unmuted it; pid: the game that owns the file, so the guard of an older game leaves a newer game's file
+/// alone; "handback": Spotify goes on playing when the game exits, else the guard pauses it before the volume comes
+/// back). Files without a pid (older builds) are read too.
+fn saved_line(v: f32, muted: bool, hand_back: bool, who: Option<usize>) -> String {
+    format!("{v}{} pid={}{}{}", if muted { " muted" } else { "" }, std::process::id(), if hand_back { " handback" } else { "" },
+            who.and_then(|i| crate::player::PLAYERS.get(i)).map(|p| format!(" player={}", p.1)).unwrap_or_default())
 }
+/// The player app the file is about ("player=spotify" / "player=spotifast"); None = every player app (no such word:
+/// a file from a build before Spotifast support).
+fn saved_player(t: &str) -> Option<usize> {
+    let tag = t.split_whitespace().find_map(|x| x.strip_prefix("player="))?;
+    crate::player::PLAYERS.iter().position(|p| p.1 == tag)
+}
+fn saved_hand_back(t: &str) -> bool { t.split_whitespace().any(|x| x == "handback") }
 fn saved_owner(t: &str) -> Option<u32> {
     t.split_whitespace().find_map(|x| x.strip_prefix("pid=")).and_then(|x| x.parse().ok())
 }
@@ -764,16 +822,43 @@ fn parse_saved(t: &str) -> (f32, bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_saved, saved_owner, with_descendants};
+    use super::{parse_saved, saved_hand_back, saved_line, saved_owner, saved_player, with_descendants};
 
     #[test]
     fn player_process_tree() {
-        // spotifast.exe 8704 -> soloist.exe 24648 -> (conhost 18744, soloist 23672); an unrelated app 500 -> 501
+        // (pid, parent pid, name wanted) and creation times
+        let t = |pid: u32| -> u64 { match pid {
+            8704 => 1000,                       // spotifast.exe
+            24648 => 1010, 18744 => 1011, 23672 => 1012, // soloist.exe -> conhost.exe, soloist.exe
+            600 => 500,                         // older app whose parent pid 8704 was reused by spotifast.exe
+            601 => 2000,                        // its own child, started later (still not ours: its parent is not)
+            700 => 0,                           // child of spotifast whose time cannot be read
+            _ => 1,
+        } };
         let all = [(8704, 10944, true), (24648, 8704, false), (18744, 24648, false), (23672, 24648, false),
-                   (500, 4, false), (501, 500, false), (10944, 4, false)];
-        let mut got = with_descendants(&all); got.sort();
-        assert_eq!(got, vec![8704, 18744, 23672, 24648]);
-        assert!(with_descendants(&[(1, 0, false), (2, 1, false)]).is_empty(), "no wanted process: nothing");
+                   (600, 8704, false), (601, 600, false), (700, 8704, false), (10944, 4, false)];
+        let mut got = with_descendants(&all, t); got.sort();
+        assert_eq!(got, vec![8704, 18744, 23672, 24648], "children started after their parent only");
+        assert!(with_descendants(&[(1, 0, false), (2, 1, false)], t).is_empty(), "no wanted process: nothing");
+        // a wanted process whose time cannot be read: itself, none of its children
+        assert_eq!(with_descendants(&[(5, 0, true), (6, 5, false)], |p| if p == 5 { 0 } else { 9 }), vec![5]);
+        // Spotify: every process is wanted by name, times do not matter
+        let mut s = with_descendants(&[(10, 1, true), (11, 10, true), (12, 10, true)], |_| 0); s.sort();
+        assert_eq!(s, vec![10, 11, 12]);
+    }
+
+    #[test]
+    fn volume_file_names_the_player() {
+        let l = saved_line(0.42, true, true, Some(1));
+        assert!(l.ends_with(" handback player=spotifast"), "{l}");
+        assert_eq!(parse_saved(&l), (0.42, true));
+        assert!(saved_hand_back(&l));
+        assert_eq!(saved_owner(&l), Some(std::process::id()));
+        assert_eq!(saved_player(&l), Some(1));
+        assert_eq!(saved_player(&saved_line(1.0, false, false, Some(0))), Some(0));
+        assert_eq!(saved_player(&saved_line(1.0, false, false, None)), None);
+        assert_eq!(saved_player("0.42 muted pid=77 handback"), None, "a file from before: every player app");
+        assert_eq!(saved_player("0.42 pid=77 player=other"), None);
     }
 
     #[test]
@@ -846,6 +931,11 @@ mod tests {
         assert_eq!(saved_owner("0.42 pid=77"), Some(77));
         assert_eq!(saved_owner("0.42 muted"), None);
         assert_eq!(saved_owner("0.42 pid=x"), None);
+        assert_eq!(parse_saved("0.42 muted pid=77 handback"), (0.42, true));
+        assert_eq!(saved_owner("0.42 muted pid=77 handback"), Some(77));
+        assert!(saved_hand_back("0.42 pid=77 handback\r\n"));
+        assert!(!saved_hand_back("0.42 muted pid=77"));
+        assert!(!saved_hand_back("0.42"));
     }
 }
 
@@ -910,24 +1000,35 @@ pub unsafe extern "system" fn vi_guard(_hwnd: usize, _hinst: usize, cmd: *const 
         CloseHandle(h);
     }
     let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+    let mut paused = false;
     // Spotify may be closed right now: keep trying for a while (it gets its session back when it plays again)
     for _ in 0..2400 {
         let done = match FileLock::take() {
             None => false, // busy: try again after the sleep
-            Some(_lock) => match std::fs::read_to_string(vol_file()) {
+            Some(lock) => match std::fs::read_to_string(vol_file()) {
                 Err(_) => true,
                 // a newer game took the file over (it lowered Spotify itself, or adopted this one): its guard handles it
                 Ok(t) if saved_owner(&t).is_some_and(|o| o != pid) => {
                     log(&format!("guard: game {pid} exited; the volume file belongs to another game now"));
                     true
                 }
+                // still playing for the station (lowered) when the game ended: paused first, or it would come back
+                // at full volume on the PC (out of the lock: Spotify can take a moment to answer)
+                Ok(t) if !paused && !saved_hand_back(&t) => {
+                    drop(lock);
+                    paused = true;
+                    if pause_playing_spotify(saved_player(&t)) { std::thread::sleep(Duration::from_millis(700)); } // its tail, lowered
+                    continue;
+                }
                 Ok(t) => {
                     let (v, muted) = parse_saved(&t);
-                    let sess = spotify_sessions();
+                    // the app that was lowered (no app is followed in the guard process)
+                    let sess = sessions_of(player_pids(saved_player(&t)));
                     let ok = !sess.is_empty() && put_back(&sess, v, muted);
                     if ok {
                         let _ = std::fs::remove_file(vol_file());
-                        log(&format!("guard: game {pid} exited with Spotify lowered; volume back to {v:.2}"));
+                        log(&format!("guard: game {pid} exited with Spotify lowered; volume back to {v:.2}{}",
+                            if saved_hand_back(&t) { " (left playing: it was playing before the station took it)" } else { "" }));
                     }
                     ok
                 }
@@ -937,4 +1038,42 @@ pub unsafe extern "system" fn vi_guard(_hwnd: usize, _hinst: usize, cmd: *const 
         std::thread::sleep(Duration::from_secs(3));
     }
     CloseHandle(m);
+}
+
+/// The exit guard: pause Spotify if it is playing (the media session, as link.rs does). Each step waits 2 s at most: a
+/// Spotify that never answers must not keep its volume down. True = paused. `who`: the player app that was lowered
+/// (player.rs index; None = the first player app's session found, for a file without "player=").
+fn pause_playing_spotify(who: Option<usize>) -> bool {
+    use windows::Media::Control::{GlobalSystemMediaTransportControlsSessionManager as Manager,
+                                  GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status};
+    // the operation's status: 0 = still running (Started)
+    fn done(status: impl Fn() -> windows::core::Result<i32>) -> bool {
+        let t0 = Instant::now();
+        while status().map_or(false, |s| s == 0) {
+            if t0.elapsed() > Duration::from_secs(2) { return false; }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        true
+    }
+    let r = (|| -> windows::core::Result<Option<bool>> {
+        let op = Manager::RequestAsync()?;
+        if !done(|| op.Status().map(|s| s.0)) { return Ok(None); }
+        let sessions = op.GetResults()?.GetSessions()?;
+        for i in 0..sessions.Size()? {
+            let s = sessions.GetAt(i)?;
+            let p = s.SourceAppUserModelId().ok().and_then(|id| crate::player::session_index(&id.to_string()));
+            if p.is_none() || (who.is_some() && p != who) { continue; }
+            if s.GetPlaybackInfo()?.PlaybackStatus()? != Status::Playing { return Ok(Some(false)); }
+            let op = s.TryPauseAsync()?;
+            if !done(|| op.Status().map(|s| s.0)) { return Ok(None); }
+            return op.GetResults().map(Some);
+        }
+        Ok(Some(false))
+    })();
+    match r {
+        Ok(Some(true)) => { log("guard: Spotify was still playing for the station; paused before its volume comes back"); true }
+        Ok(Some(false)) => false,
+        Ok(None) => { log("guard: Spotify did not answer within 2 s; not paused"); false }
+        Err(e) => { log(&format!("guard: pausing Spotify failed: {e}")); false }
+    }
 }

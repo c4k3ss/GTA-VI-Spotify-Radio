@@ -90,7 +90,11 @@ pub unsafe fn record(key: u32, result: usize) {
         if f >= image && f < image + size { chain.push_str(&format!(" image+{:#x}", f - image)); }
     }
     let text = if result == 0 { "<none>".to_string() } else { text_of(result) };
-    let line = format!("textlog #{}: key {key:#010x} \"{text}\" from{chain}", n + 1);
+    // the text object's vtable (as an image offset when it is one): one class for every text, or several?
+    let mut v = [0u8; 8];
+    let vt = if result != 0 && copy_in(result, &mut v) == 8 { usize::from_le_bytes(v) } else { 0 };
+    let vt = if vt >= image && vt < image + size { format!("image+{:#x}", vt - image) } else { format!("{vt:#x}") };
+    let line = format!("textlog #{}: key {key:#010x} \"{text}\" vt {vt} from{chain}", n + 1);
     // never wait for the queue on the game's thread: a few tries, else the line is dropped (and counted)
     for _ in 0..64 {
         if let Ok(mut q) = QUEUE.try_lock() { q.push(line); return; }
@@ -99,6 +103,10 @@ pub unsafe fn record(key: u32, result: usize) {
     DROPPED.fetch_add(1, Ordering::Relaxed);
 }
 
+/// A free-form line for the log, from a game thread (dropped if the queue is busy).
+pub fn note(line: String) {
+    if let Ok(mut q) = QUEUE.try_lock() { q.push(line); } else { DROPPED.fetch_add(1, Ordering::Relaxed); }
+}
 /// Write the queued lines to the log. Called by the start-up thread's loop (lib.rs), 10 times a second (`wait` false:
 /// a busy queue is left for the next call), and once more when that loop ends (`wait` true). A lookup already past
 /// record()'s QUIT check may still queue a line after that; at an unload of a dev build it is lost.

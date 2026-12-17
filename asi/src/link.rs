@@ -11,6 +11,9 @@
 //!   -80 dB and its captured audio goes through the game. Leaving the station, Spotify keeps playing (lowered) for
 //!   GRACE, so a short gap (the game briefly not playing it, scrolling away and back on the wheel) is bridged and
 //!   coming back is instant; then it is paused and its volume put back. The game state is checked every 50 ms.
+//! - `continuous_playback = true` in vi_radio.toml (issue #20): once the station has played, Spotify never pauses for
+//!   leaving it; it plays on lowered (heard nowhere) like a live station, until the game exits. The exit guard
+//!   (inject.rs) pauses it then, before its volume comes back, unless it is to be handed back playing (below).
 //! - Spotify already playing on the PC when the game world loads: paused once (`pause_on_start`, the default), so it
 //!   only plays through the station. With `pause_on_start = false` in vi_radio.toml it is left alone, and a Spotify
 //!   that was playing before the station took it is handed back playing (after HANDBACK_GRACE) when the player leaves.
@@ -116,6 +119,7 @@ struct Link {
     last_carrier: u32,
     last_sid: u32,
     pause_on_start: bool,           // vi_radio.toml, default true
+    continuous: bool,               // vi_radio.toml continuous_playback, default false
     start_check: Option<Instant>,   // pause_on_start: the one look at Spotify at game start is still due (until then)
     was_playing: bool,              // Spotify was already playing when our station took it
     loud: crate::loud::Loud,        // local files at the loudness of streamed songs
@@ -152,17 +156,24 @@ fn run() {
     let toml = std::fs::read_to_string(crate::our_dir().join("vi_radio.toml")).unwrap_or_default();
     let lufs = toml_num(&toml, "local_files_lufs").filter(|v| (-30.0..=-5.0).contains(v)).unwrap_or(-14.0);
     let loud = crate::loud::Loud::new(toml_bool(&toml, "normalize_local_files").unwrap_or(true), lufs);
+    if let Some(db) = volume_db(&toml) {
+        crate::inject::set_volume_db(db);
+        log(&format!("link: volume_db = {db:+.1}: the station plays {:.1} dB {} than the game's own stations", db.abs(),
+            if db > 0.0 { "louder" } else { "quieter" }));
+    }
     let mut l = Link { vol: crate::inject::SpotifyVolume::new(), last_stats: Instant::now(), left_at: None, last_want: false,
                        last_playing: false, mgr: None, next_mgr_try: Instant::now(), ours_playing: false, last_state: String::new(),
                        last_song: (String::new(), String::new()), last_err: String::new(),
                        artists: crate::artists::Artists::new(), raw: (String::new(), String::new(), String::new(), -2), all: None, read_since: None,
                        next_read: Instant::now(), last_early: 0,
-                       last_carrier: f32::NAN.to_bits(), last_sid: 0x10000, pause_on_start: true, start_check: None,
+                       last_carrier: f32::NAN.to_bits(), last_sid: 0x10000, pause_on_start: true, continuous: false, start_check: None,
                        was_playing: false, loud, local: None, local_until: None,
                        art: crate::art::Art::new(toml_bool(&toml, "album_art").unwrap_or(false)), diag: crate::diag::Diag::new() };
     if l.loud.is_on() { crate::files::start(l.loud.file_keys()); } // local files measured before they play
     l.pause_on_start = toml_bool(&toml, "pause_on_start").unwrap_or(true);
     if l.pause_on_start { l.start_check = Some(Instant::now() + START_CHECK); } else { log("link: pause_on_start = false: Spotify playing outside the game is left alone"); }
+    l.continuous = toml_bool(&toml, "continuous_playback").unwrap_or(false);
+    if l.continuous { log("link: continuous_playback = true: once the station has played, Spotify plays on (unheard) while you are away from it"); }
     if toml_bool(&toml, "controller_skip").unwrap_or(true) { crate::pad::start(); } else { log("link: controller_skip = false: no skipping from the controller"); }
     let world = toml_bool(&toml, "world_radios").unwrap_or(false);
     WORLD_RADIOS.store(world, Ordering::Relaxed);
@@ -335,10 +346,14 @@ impl Link {
         if want { self.left_at = None; } else if self.ours_playing && self.left_at.is_none() { self.left_at = Some(Instant::now()); }
         // just left our station: Spotify plays on, lowered (only through the game; without the hook it would be heard)
         let grace_len = if self.was_playing && !self.pause_on_start { HANDBACK_GRACE } else { GRACE };
-        let grace = inj && !want && self.ours_playing && self.left_at.map(|t| t.elapsed() < grace_len).unwrap_or(false);
+        // continuous_playback: the grace never ends (only a capture that can no longer feed the game, !inj, ends it)
+        let grace = inj && !want && self.ours_playing
+            && (self.continuous || self.left_at.map(|t| t.elapsed() < grace_len).unwrap_or(false));
         self.last_want = want;
         // item 3: Spotify through the game while our station plays (lowers / restores Spotify's own output)
-        self.vol.tick(want && inj, grace, self.last_playing);
+        // hand_back as it will be once this tick has looked at Spotify (below): a new take decides it from the last look
+        let hand_back = !self.pause_on_start && if want && !self.ours_playing { self.last_playing } else { self.was_playing };
+        self.vol.tick(want && inj, grace, self.last_playing, hand_back);
         self.loud.file_measured(crate::files::take_done()); // local files measured from their files (files.rs)
         let early = songs::EARLY.load(Ordering::Relaxed);
         if early != self.last_early {
@@ -644,6 +659,15 @@ fn toml_bool(toml: &str, key: &str) -> Option<bool> {
     match toml_value(toml, key)?.as_str() { "true" => Some(true), "false" => Some(false), _ => None }
 }
 
+/// `volume_db = 4`: the station that many dB louder than the game's own stations (negative: quieter), held to
+/// VOLUME_DB; None = not set (or 0, or not a number).
+fn volume_db(toml: &str) -> Option<f32> {
+    toml_num(toml, "volume_db").map(|v| v.clamp(VOLUME_DB.0, VOLUME_DB.1) as f32).filter(|v| *v != 0.0)
+}
+/// volume_db's range. The game's stations reach its output at about -23 LUFS (measured 2026-12-10), and loud songs
+/// peak up to about 13 dB above their loudness: from about +10 dB the loudest would reach full scale there.
+const VOLUME_DB: (f64, f64) = (-20.0, 10.0);
+
 /// A number setting (`local_files_lufs = -14`); last line wins.
 fn toml_num(toml: &str, key: &str) -> Option<f64> {
     toml_value(toml, key)?.parse::<f64>().ok().filter(|v| v.is_finite())
@@ -684,6 +708,13 @@ mod tests {
 
     #[test]
     fn settings() {
+        assert_eq!(volume_db(""), None);
+        assert_eq!(volume_db("volume_db = 4"), Some(4.0));
+        assert_eq!(volume_db("volume_db=-6.5 # quieter"), Some(-6.5));
+        assert_eq!(volume_db("volume_db = 30"), Some(10.0));
+        assert_eq!(volume_db("volume_db = -99"), Some(-20.0));
+        assert_eq!(volume_db("volume_db = 0"), None);
+        assert_eq!(volume_db("volume_db = loud"), None);
         assert_eq!(toml_bool("", "pause_on_start"), None);
         assert_eq!(toml_bool("pause_on_start = false\n", "pause_on_start"), Some(false));
         assert_eq!(toml_bool("# radio\n  Pause_On_Start=TRUE  # yes\nauto_update = false", "pause_on_start"), Some(true));
