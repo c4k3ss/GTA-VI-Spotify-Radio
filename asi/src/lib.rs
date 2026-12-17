@@ -27,6 +27,8 @@ pub mod icon;
 pub mod songs;
 pub mod silence;
 pub mod link;
+#[cfg(feature = "linux-proton")]
+mod linux_host;
 pub mod artists;
 pub mod dance;
 pub mod beat;
@@ -331,6 +333,8 @@ fn start_up() -> u32 { unsafe {
     // item 3: Spotify's audio through the game's wave players (inject.rs; the link lowers Spotify's own output)
     if let Err(e) = inject::install(base, clone) { log(&format!("inject: {e}")); }
     // item 5: the dance follows the Spotify song's tempo (beat.rs captures Spotify's audio, and feeds inject's ring)
+    #[cfg(feature = "linux-proton")]
+    linux_host::start();
     beat::start();
     // step 3: the wheel icon (embedded PNG, optionally overridden by icon_rgba.bin next to the DLL); 1/2/8 = not there yet.
     // The slot swap follows in the loop at the end (icon::keep).

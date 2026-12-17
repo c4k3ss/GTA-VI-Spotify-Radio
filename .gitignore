@@ -15,6 +15,7 @@
 !/asi/
 /asi/*
 !/asi/Cargo.toml
+!/asi/build.rs
 !/asi/Cargo.lock
 !/asi/rust-toolchain.toml
 !/asi/src/
@@ -26,3 +27,8 @@
 /tools/linux/*
 !/tools/linux/vi_radio.py
 !/tools/linux/README.md
+!/tools/linux/host/
+/tools/linux/host/*
+!/tools/linux/host/Cargo.toml
+!/tools/linux/host/Cargo.lock
+!/tools/linux/host/src/

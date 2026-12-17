@@ -228,6 +228,7 @@ fn roll_back(dir: &Path, me: &Path, mut st: State, why: &str) -> bool {
 
 /// Start of the start-up thread, before the game-build check. False = do not patch this session (rolled back).
 pub fn on_boot() -> bool {
+    if cfg!(feature = "linux-proton") { log("update: disabled for Linux/Proton build"); return true; }
     if !installed() { return true; }
     boot_check(&crate::our_dir(), &crate::our_path(), VERSION)
 }
@@ -247,6 +248,7 @@ fn boot_check(dir: &Path, me: &Path, current: &str) -> bool {
 
 /// The game-build check failed: a just-installed version rejecting the build the previous one ran on goes back.
 pub fn on_unsupported() {
+    if cfg!(feature = "linux-proton") { return; }
     if !installed() || LAUNCH_CHECKED.load(Ordering::SeqCst) { return; }
     let (dir, me) = (crate::our_dir(), crate::our_path());
     if let Some(st) = pending(&dir, &me, VERSION) {
@@ -256,6 +258,7 @@ pub fn on_unsupported() {
 
 /// Start-up, after the game is ready and before anything is patched. False = do not patch this session.
 pub fn on_start() -> bool {
+    if cfg!(feature = "linux-proton") { return true; }
     if !installed() || LAUNCH_CHECKED.load(Ordering::SeqCst) { return true; }
     start_check(&crate::our_dir(), &crate::our_path(), VERSION)
 }
@@ -275,6 +278,7 @@ fn start_check(dir: &Path, me: &Path, current: &str) -> bool {
 /// still on probation (then run checks after its minute). The decision is made here, before the start-up thread goes
 /// on, so on_start / on_unsupported always see LAUNCH_CHECKED as it will stay.
 pub fn launch() {
+    if cfg!(feature = "linux-proton") { return; }
     if !installed() { return; }
     let (dir, me) = (crate::our_dir(), crate::our_path());
     if pending(&dir, &me, VERSION).is_some() {
@@ -290,6 +294,7 @@ pub fn launch() {
 
 /// After the station is in: the update thread (confirm a new version, then the check launch did not make).
 pub fn start() {
+    if cfg!(feature = "linux-proton") { return; }
     if !installed() { return; }
     spawn(&THREAD, "vi_radio update", run);
 }
