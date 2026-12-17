@@ -73,7 +73,8 @@ static SLOT: AtomicUsize = AtomicUsize::new(0);
 static CLONE: AtomicUsize = AtomicUsize::new(0);
 /// The capture thread writes into the ring (our station is on, Spotify is lowered).
 static FEED: AtomicBool = AtomicBool::new(false);
-/// Capture gain: 1/V_LOW while Spotify is lowered, else 1 (f32 bits). beat.rs multiplies every sample by it.
+/// Capture gain: 1/V_LOW while Spotify is lowered, else 1 (f32 bits). Every sample is multiplied by it, times
+/// beat::session_gain (capture_gain).
 static COMP: AtomicU32 = AtomicU32::new(0x3f80_0000);
 /// No feeding before this QPC time (f64 bits): the volume ramp after lowering.
 static HOLD_UNTIL: AtomicU64 = AtomicU64::new(0);
@@ -259,8 +260,9 @@ pub fn take_volume_event() -> Option<bool> {
 /// Counts Spotify's volume changes (lowered, put back); for beat.rs.
 pub fn volume_gen() -> u32 { VOL_GEN.load(Ordering::Relaxed) }
 
-/// Multiply captured samples by this (1/V_LOW while Spotify is lowered).
-pub fn capture_gain() -> f32 { f(&COMP) }
+/// Multiply captured samples by this: 1/V_LOW while Spotify is lowered, times what the capture's own audio session
+/// volume takes off (the game's volume in Windows' mixer, beat::session_gain).
+pub fn capture_gain() -> f32 { f(&COMP) * crate::beat::session_gain() }
 
 /// Our station's sound id as the game has it now (0xffff = none yet; 0x10000 = hook not in).
 pub fn sound_id() -> u32 {
@@ -281,7 +283,7 @@ pub fn delay_s() -> f64 {
 pub fn push(data: Option<&[f32]>, frames: usize, now: f64) {
     if !FEED.load(Ordering::Relaxed) || frames == 0 { return; }
     if now < f64::from_bits(HOLD_UNTIL.load(Ordering::Relaxed)) { return; }
-    let comp = f(&COMP);
+    let comp = capture_gain();
     if let Some(d) = data {
         let peak = d.iter().fold(0f32, |m, x| m.max(x.abs())) * comp;
         if peak > PEAK_MAX {

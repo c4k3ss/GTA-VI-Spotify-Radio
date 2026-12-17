@@ -19,7 +19,8 @@ use windows::core::{implement, Interface, Ref, GUID, HRESULT, IUnknown};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, IAgileObject, IAgileObject_Impl, COINIT_MULTITHREADED};
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IAgileObject, IAgileObject_Impl,
+    CLSCTX_ALL, COINIT_MULTITHREADED};
 use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
 use windows_sys::Win32::System::Threading::{CreateEventW, GetCurrentThreadId, OpenProcess, SetEvent, WaitForSingleObject, PROCESS_SYNCHRONIZE};
@@ -304,22 +305,158 @@ fn float_format(channels: u16, mask: u32) -> WAVEFORMATEXTENSIBLE {
     }
 }
 
-unsafe fn init_capture(client: &IAudioClient, f: &WAVEFORMATEXTENSIBLE) -> windows::core::Result<()> {
-    client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-        2_000_000, 0, &f.Format, None)
+/// The audio session our capture runs in (rc.3, the game's volume in Windows' mixer). Windows scales a capture by the
+/// volume of the session it runs in. In the game's own session that was the game's volume in Windows' mixer (vodka.exe
+/// at 70%: -3.1 dB), and the game applied it again as it played our audio: the station came out quieter than the game's
+/// own stations by that much. Measured 2026-12-17 (layout_probe::capture_session_volume / capture_session_mixer): a
+/// capture in a session of its own escapes the game session's volume, but its own session's volume scales it the same
+/// way, and Windows 11's volume mixer moves every session of an app together. So the capture runs in this session and
+/// SessionVolume undoes whatever volume it has.
+const CAPTURE_SESSION: GUID = GUID::from_u128(0x6a3c1f52_8d47_4e0b_9b1e_5f2a7c93d41e);
+
+/// 1 / the capture session's volume (f32 bits), set by SessionVolume; inject::capture_gain multiplies it in.
+static SESSION_GAIN: AtomicU32 = AtomicU32::new(0x3f80_0000);
+
+/// What the capture's session volume takes off, given back (inject::capture_gain): 1 while no capture runs.
+pub fn session_gain() -> f32 { f32::from_bits(SESSION_GAIN.load(Ordering::Relaxed)) }
+
+/// The gain that undoes a session volume `v`. Muted or (nearly) 0: the capture is silent, nothing to give back.
+fn undo_volume(v: f32, muted: bool) -> f32 {
+    if muted || !v.is_finite() || v < 0.001 { 1.0 } else { 1.0 / v.min(1.0) }
 }
+
+/// Does a session instance id (`...|...%b{GUID}|1%b<pid>`) name the session `guid`?
+fn names_session(id: &str, guid: &GUID) -> bool {
+    id.to_ascii_uppercase().contains(&format!("%B{{{guid:?}}}").to_ascii_uppercase())
+}
+
+/// The volume control of this process's audio session `guid`: on the default output device first, then on the others.
+unsafe fn find_session(guid: &GUID) -> Option<ISimpleAudioVolume> {
+    let me = std::process::id();
+    let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+    let mut devs = Vec::new();
+    if let Ok(d) = en.GetDefaultAudioEndpoint(eRender, eConsole) { devs.push(d); }
+    if let Ok(col) = en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) {
+        for i in 0..col.GetCount().unwrap_or(0) { if let Ok(d) = col.Item(i) { devs.push(d); } }
+    }
+    for dev in devs {
+        let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { continue };
+        let Ok(se) = mgr.GetSessionEnumerator() else { continue };
+        for j in 0..se.GetCount().unwrap_or(0) {
+            let Ok(c) = se.GetSession(j) else { continue };
+            let Ok(c2) = c.cast::<IAudioSessionControl2>() else { continue };
+            if c2.GetProcessId().unwrap_or(0) != me { continue; }
+            let Ok(p) = c2.GetSessionInstanceIdentifier() else { continue };
+            let id = p.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(p.0 as *const _));
+            if names_session(&id, guid) { return c.cast().ok(); }
+        }
+    }
+    None
+}
+
+/// Follows the capture session's volume into SESSION_GAIN (capture thread; see CAPTURE_SESSION). The lookup runs on the
+/// capture thread and walks every output device, so it runs when the capture starts and again only after a failed
+/// read, a second apart and SESSION_TRIES times per capture at most: never on a timer while audio flows.
+struct SessionVolume {
+    guid: GUID,
+    vol: Option<ISimpleAudioVolume>,
+    tries: u32,                  // lookups left for this capture
+    find_at: Option<Instant>,    // the next lookup (None: none due)
+    read_at: Instant,
+    last: (f32, bool),           // volume and mute as last read
+    settled_at: Option<Instant>, // when it last changed (a drag in the mixer moves it in many steps): logged 1 s later
+    logged: Option<(f32, bool)>,
+}
+
+const SESSION_READ: Duration = Duration::from_millis(50);
+const SESSION_TRIES: u32 = 5;
+
+impl SessionVolume {
+    fn new(guid: GUID) -> Self {
+        let now = Instant::now();
+        Self { guid, vol: None, tries: SESSION_TRIES, find_at: Some(now), read_at: now, last: (-1.0, false), settled_at: None,
+               logged: None }
+    }
+
+    unsafe fn tick(&mut self) {
+        let now = Instant::now();
+        if now < self.read_at { return; }
+        self.read_at = now + SESSION_READ;
+        if self.vol.is_none() {
+            match self.find_at { Some(at) if now >= at => {}, _ => return }
+            let t0 = Instant::now();
+            self.vol = find_session(&self.guid);
+            self.tries = self.tries.saturating_sub(1);
+            if self.vol.is_some() {
+                self.find_at = None;
+                log(&format!("beat: the capture's audio session found ({} ms)", t0.elapsed().as_millis()));
+            } else if self.tries > 0 {
+                self.find_at = Some(now + Duration::from_secs(1));
+                return;
+            } else {
+                self.find_at = None;
+                SESSION_GAIN.store(1f32.to_bits(), Ordering::Relaxed);
+                log(&format!("beat: the capture's audio session is not listed on any output device ({SESSION_TRIES} lookups); \
+                              if the game is below 100% in Windows' volume mixer, the station comes out quieter by that much"));
+                return;
+            }
+        }
+        let read = self.vol.as_ref().and_then(|v| Some((v.GetMasterVolume().ok()?, v.GetMute().ok()?.as_bool())));
+        let Some((v, muted)) = read else {
+            // the session went away (its device?): looked up again in a second, while lookups are left
+            self.vol = None;
+            if self.tries > 0 { self.find_at = Some(now + Duration::from_secs(1)); }
+            SESSION_GAIN.store(1f32.to_bits(), Ordering::Relaxed);
+            return;
+        };
+        SESSION_GAIN.store(undo_volume(v, muted).to_bits(), Ordering::Relaxed);
+        if (v - self.last.0).abs() > 0.001 || muted != self.last.1 { self.last = (v, muted); self.settled_at = Some(now); }
+        if self.settled_at.is_some_and(|t| now.duration_since(t) >= Duration::from_secs(1)) {
+            self.settled_at = None;
+            if self.logged.map_or(true, |(l, m)| (l - v).abs() > 0.005 || m != muted) {
+                self.logged = Some((v, muted));
+                log(&format!("beat: the capture's session is at {:.0}%{} in Windows' volume mixer (the game's volume there); \
+                              the captured audio x{:.2} to give it back", v * 100.0, if muted { ", muted" } else { "" },
+                             undo_volume(v, muted)));
+            }
+        }
+    }
+}
+
+impl Drop for SessionVolume {
+    fn drop(&mut self) { SESSION_GAIN.store(1f32.to_bits(), Ordering::Relaxed); }
+}
+
+/// `session`: our own audio session (CAPTURE_SESSION), or None for the process's default one.
+unsafe fn init_capture(client: &IAudioClient, f: &WAVEFORMATEXTENSIBLE, session: Option<&GUID>) -> windows::core::Result<()> {
+    client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+        2_000_000, 0, &f.Format, session.map(|g| g as *const GUID))
+}
+
+/// A refused own session or 7.1 layout was logged (once per game).
+static INIT_SAID: AtomicBool = AtomicBool::new(false);
 
 unsafe fn capture_with(pid: u32, proc_h: usize, ev: usize, dsp: &mut Dsp) -> Result<(), String> {
     if ev == 0 { return Err("CreateEvent failed".into()); }
-    let mut ch = CH;
+    // 7.1 in our own session, then 7.1 in the game's, then stereo the same way (stereo is what every version before
+    // v0.3.3-rc.2 asked for; neither refusal has been seen). A client whose Initialize failed is not reused.
     let mut client = loopback_client(pid)?;
-    if let Err(e) = init_capture(&client, &float_format(CH as u16, MASK_7_1)) {
-        // never seen; stereo is what every version before v0.3.3-rc.2 asked for. A failed client is not reused.
-        log(&format!("beat: a 7.1 capture was refused ({e}); capturing in stereo"));
-        ch = 2;
-        client = loopback_client(pid)?;
-        init_capture(&client, &float_format(2, 0x3)).map_err(|e| format!("Initialize: {e}"))?;
+    let mut picked = None;
+    let mut refused = Vec::new();
+    for (k, (c, mask, own)) in [(CH, MASK_7_1, true), (CH, MASK_7_1, false), (2, 0x3, true), (2, 0x3, false)].into_iter().enumerate() {
+        if k > 0 { client = loopback_client(pid)?; }
+        match init_capture(&client, &float_format(c as u16, mask), own.then_some(&CAPTURE_SESSION)) {
+            Ok(()) => { picked = Some((c, own)); break; }
+            Err(e) => refused.push(format!("{} in {}: {e}", if c == 2 { "stereo" } else { "7.1" }, if own { "its own session" } else { "the game's" })),
+        }
     }
+    let Some((ch, own)) = picked else { return Err(format!("Initialize: {}", refused.join("; "))); };
+    if !refused.is_empty() && !INIT_SAID.swap(true, Ordering::Relaxed) {
+        log(&format!("beat: capture refused ({}); capturing {} in {}", refused.join("; "), if ch == 2 { "stereo" } else { "7.1" },
+                     if own { "its own audio session" } else { "the game's audio session" }));
+    }
+    let mut session = SessionVolume::new(if own { CAPTURE_SESSION } else { GUID::zeroed() });
     client.SetEventHandle(HANDLE(ev as *mut _)).map_err(|e| format!("SetEventHandle: {e}"))?;
     let cap: IAudioCaptureClient = client.GetService().map_err(|e| format!("GetService: {e}"))?;
     client.Start().map_err(|e| format!("Start: {e}"))?;
@@ -333,13 +470,14 @@ unsafe fn capture_with(pid: u32, proc_h: usize, ev: usize, dsp: &mut Dsp) -> Res
     while !STOP.load(Ordering::SeqCst) {
         if WaitForSingleObject(proc_h as _, 0) == WAIT_OBJECT_0 { log("beat: Spotify exited"); break; }
         WaitForSingleObject(ev as _, 100);
+        session.tick(); // the capture session's volume, undone in capture_gain (see CAPTURE_SESSION)
         loop {
             let n = match cap.GetNextPacketSize() { Ok(n) => n, Err(e) => { res = Err(format!("GetNextPacketSize: {e}")); break; } };
             if n == 0 { break; }
             let (mut data, mut frames, mut flags, mut qpc) = (std::ptr::null_mut::<u8>(), 0u32, 0u32, 0u64);
             if let Err(e) = cap.GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut qpc)) { res = Err(format!("GetBuffer: {e}")); break; }
             mono.clear();
-            let comp = crate::inject::capture_gain(); // 1, or 1/V_LOW while Spotify is lowered
+            let comp = crate::inject::capture_gain(); // 1, or 1/V_LOW while Spotify is lowered; x 1/session volume
             let now = now_s();
             let around_line; // these logged after the buffer is released (the log writes a file)
             let (mut level_line, mut center) = (None, false);
@@ -447,7 +585,7 @@ impl Around {
         let heard = |v: &[f32], gain: f32| if v.is_empty() { "not measured".to_string() } else {
             mean(v).map_or("silent".to_string(), |m| format!("{:.1} dBFS", m + 20.0 * (gain as f64).log10()))
         };
-        format!("capture: Spotify's volume changed (capture gain x{from} -> x{to}): raw dBFS per second before [{}] after [{}] \
+        format!("capture: Spotify's volume or the capture session's changed (capture gain x{from} -> x{to}): raw dBFS per second before [{}] after [{}] \
             (the first after = the ramp); as heard: before {}, after {}; {change}", list(before), list(after),
             heard(before, *from), heard(tail, *to))
     }
@@ -891,7 +1029,7 @@ mod layout_probe {
             for (name, f) in &layouts {
                 let ev = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
                 let client = loopback_client(pid).unwrap();
-                init_capture(&client, f).unwrap();
+                init_capture(&client, f, Some(&CAPTURE_SESSION)).unwrap();
                 client.SetEventHandle(HANDLE(ev as *mut _)).unwrap();
                 let cap: IAudioCaptureClient = client.GetService().unwrap();
                 client.Start().unwrap();
@@ -941,7 +1079,7 @@ mod layout_probe {
             assert!(!back.0.is_empty(), "no Spotify session");
             let ev = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
             let client = loopback_client(pid).unwrap();
-            init_capture(&client, &float_format(2, 0x3)).unwrap();
+            init_capture(&client, &float_format(2, 0x3), Some(&CAPTURE_SESSION)).unwrap();
             client.SetEventHandle(HANDLE(ev as *mut _)).unwrap();
             let cap: IAudioCaptureClient = client.GetService().unwrap();
             client.Start().unwrap();
@@ -1017,7 +1155,7 @@ mod layout_probe {
             let pid = spotify_root().expect("Spotify is not running");
             let ev = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
             let client = loopback_client(pid).unwrap();
-            init_capture(&client, &float_format(2, 0x3)).unwrap();
+            init_capture(&client, &float_format(2, 0x3), Some(&CAPTURE_SESSION)).unwrap();
             client.SetEventHandle(HANDLE(ev as *mut _)).unwrap();
             let cap: IAudioCaptureClient = client.GetService().unwrap();
             client.Start().unwrap();
@@ -1050,5 +1188,384 @@ mod layout_probe {
             }
             let _ = client.Stop();
         }
+    }
+
+    /// Mixer bug probe (rc.3). In the game, Windows applied the game's volume in its mixer (vodka.exe at 70%: -3.1 dB)
+    /// to our process-loopback capture of Spotify, and then again to our audio as the game played it. Does the
+    /// capturing process's output volume scale its capture live, or only when a capture starts, and does a capture in a
+    /// session of its own (own session GUID) escape it? This process keeps an output stream running (silence), as the
+    /// game does: that session's volume is what the mixer's slider for this process sets. Needs a song playing in
+    /// Spotify. `cargo test --release capture_session_volume -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn capture_session_volume() {
+        use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
+        const OWN: GUID = CAPTURE_SESSION;
+        const QUIET: f64 = 1e-8; // mean square of -80 dBFS: below that the capture heard nothing
+        type Cap = (IAudioClient, IAudioCaptureClient);
+        struct Back(ISimpleAudioVolume);
+        impl Drop for Back {
+            fn drop(&mut self) { unsafe { let _ = self.0.SetMasterVolume(1.0, std::ptr::null()); } }
+        }
+        let db = |x: f64| 10.0 * x.max(1e-30).log10();
+        let mean = |v: &[f64]| if v.is_empty() { f64::NAN } else { v.iter().sum::<f64>() / v.len() as f64 };
+        let list = |v: &[f64]| v.iter().map(|d| format!("{d:+.1}")).collect::<Vec<_>>().join(" / ");
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let pid = spotify_root().expect("Spotify is not running");
+            let me = std::process::id();
+            let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap();
+            // this process's audio sessions on every device: state, volume, id (it holds the session GUID)
+            let sessions = |when: &str| {
+                println!("sessions of this process ({when}):");
+                for flow in [eRender, eCapture] {
+                    let Ok(col) = en.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE) else { continue };
+                    for i in 0..col.GetCount().unwrap_or(0) {
+                        let Ok(dev) = col.Item(i) else { continue };
+                        let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { continue };
+                        let Ok(se) = mgr.GetSessionEnumerator() else { continue };
+                        for j in 0..se.GetCount().unwrap_or(0) {
+                            let Ok(c) = se.GetSession(j) else { continue };
+                            let Ok(c2) = c.cast::<IAudioSessionControl2>() else { continue };
+                            if c2.GetProcessId().unwrap_or(0) != me { continue; }
+                            let id = c2.GetSessionInstanceIdentifier().map(|p| {
+                                let s = p.to_string().unwrap_or_default();
+                                CoTaskMemFree(Some(p.0 as *const _));
+                                s
+                            }).unwrap_or_default();
+                            let vol = c.cast::<ISimpleAudioVolume>().ok().and_then(|v| v.GetMasterVolume().ok());
+                            println!("  {} state {} volume {vol:?}: {id}", if flow == eRender { "output" } else { "input" },
+                                     c.GetState().map_or(-1, |s| s.0));
+                        }
+                    }
+                }
+            };
+            let dev = en.GetDefaultAudioEndpoint(eRender, eConsole).unwrap();
+            let out: IAudioClient = dev.Activate(CLSCTX_ALL, None).unwrap();
+            let mix = out.GetMixFormat().unwrap();
+            out.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 2_000_000, 0, mix, None).unwrap();
+            let size = out.GetBufferSize().unwrap();
+            let rc: IAudioRenderClient = out.GetService().unwrap();
+            let rv: ISimpleAudioVolume = out.GetService().unwrap();
+            let _back = Back(rv.clone());
+            let set = |v: f32| rv.SetMasterVolume(v, std::ptr::null()).unwrap();
+            set(1.0);
+            // the output stream stays fed (silence): a game's never idles
+            let feed = || {
+                let pad = out.GetCurrentPadding().unwrap_or(size).min(size);
+                let n = size - pad;
+                if n > 0 && rc.GetBuffer(n).is_ok() { let _ = rc.ReleaseBuffer(n, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32); }
+            };
+            feed();
+            out.Start().unwrap();
+            // as the mod opens it (init_capture): 7.1 float, event driven (a polled capture can stay empty)
+            let f = float_format(CH as u16, MASK_7_1);
+            let nch = CH;
+            let open = |own: bool| -> Result<Cap, String> {
+                let client = loopback_client(pid)?;
+                let guid: Option<*const GUID> = if own { Some(&OWN as *const GUID) } else { None };
+                client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+                    | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, 2_000_000, 0, &f.Format, guid).map_err(|e| format!("Initialize: {e}"))?;
+                let ev = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
+                client.SetEventHandle(HANDLE(ev as *mut _)).map_err(|e| format!("SetEventHandle: {e}"))?;
+                let cap: IAudioCaptureClient = client.GetService().map_err(|e| format!("capture client: {e}"))?;
+                client.Start().map_err(|e| format!("Start: {e}"))?;
+                Ok((client, cap))
+            };
+            // mean square of each capture over `ms`, after 300 ms that are thrown away (the volume ramp, and audio
+            // captured before a change)
+            let window = |caps: &[&Cap], ms: u64| -> Vec<f64> {
+                let t0 = Instant::now();
+                let mut acc = vec![(0f64, 0u64); caps.len()];
+                while t0.elapsed() < Duration::from_millis(300 + ms) {
+                    feed();
+                    std::thread::sleep(Duration::from_millis(10));
+                    let take = t0.elapsed() >= Duration::from_millis(300);
+                    for (k, (_, cap)) in caps.iter().enumerate() {
+                        while cap.GetNextPacketSize().unwrap_or(0) > 0 {
+                            let (mut data, mut frames, mut flags) = (std::ptr::null_mut::<u8>(), 0u32, 0u32);
+                            if cap.GetBuffer(&mut data, &mut frames, &mut flags, None, None).is_err() { break; }
+                            if take {
+                                acc[k].1 += frames as u64 * nch as u64;
+                                if flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) == 0 && !data.is_null() {
+                                    let s = std::slice::from_raw_parts(data as *const f32, frames as usize * nch);
+                                    acc[k].0 += s.iter().map(|x| (*x as f64) * (*x as f64)).sum::<f64>();
+                                }
+                            }
+                            let _ = cap.ReleaseBuffer(frames);
+                        }
+                    }
+                }
+                acc.iter().map(|(s, n)| if *n == 0 { 0.0 } else { s / *n as f64 }).collect()
+            };
+            let heard = |m: &[f64]| if m[0] < QUIET { panic!("the capture heard nothing ({:.1} dBFS): play a song in Spotify and run again", db(m[0])); };
+
+            sessions("before the captures");
+            let def = open(false).expect("capture in the default session");
+            let own = open(true);
+            match &own { Ok(_) => println!("capture in its own session: opened"), Err(e) => println!("capture in its own session: REFUSED ({e})") }
+            sessions("with the captures open");
+            let caps: Vec<&Cap> = match &own { Ok(o) => vec![&def, o], Err(_) => vec![&def] };
+            // a capture can take a moment before its first audio: wait for it (5 s at most)
+            let mut first = window(&caps[..], 1000);
+            for _ in 0..4 { if first[0] >= QUIET { break; } first = window(&caps[..], 1000); }
+            heard(&first);
+            println!("level at 1.0: default session {:.1} dBFS{}", db(first[0]),
+                     if caps.len() > 1 { format!(", own session {:.1} dBFS", db(first[1])) } else { String::new() });
+
+            println!("\nLIVE: this process's output volume changes while the captures run (4 times 1.0 / v / 1.0)");
+            for v in [0.7f32, 0.5] {
+                let exp = 20.0 * (v as f64).log10();
+                let (mut d_abs, mut o_abs, mut pair) = (Vec::new(), Vec::new(), Vec::new());
+                for _ in 0..4 {
+                    set(1.0); let a = window(&caps[..], 1000);
+                    set(v); let l = window(&caps[..], 1000);
+                    if v == 0.7 && d_abs.is_empty() { sessions("output at 0.7"); }
+                    set(1.0); let b = window(&caps[..], 1000);
+                    heard(&a); heard(&b);
+                    d_abs.push(db(l[0]) - db((a[0] + b[0]) / 2.0));
+                    if caps.len() > 1 {
+                        o_abs.push(db(l[1]) - db((a[1] + b[1]) / 2.0));
+                        // own minus default in the same windows: the music cancels out
+                        let full = (db(a[1]) - db(a[0]) + db(b[1]) - db(b[0])) / 2.0;
+                        pair.push(db(l[1]) - db(l[0]) - full);
+                    }
+                }
+                println!("at {v} ({exp:+.2} dB if it applies):");
+                println!("  default session: {:+.2} dB ({})", mean(&d_abs), list(&d_abs));
+                if caps.len() > 1 {
+                    println!("  own session:     {:+.2} dB ({})", mean(&o_abs), list(&o_abs));
+                    println!("  own minus default, same windows: {:+.2} dB ({}); {:+.2} = own escapes it, 0 = both get it",
+                             mean(&pair), list(&pair), -exp);
+                }
+            }
+            set(1.0);
+            for c in &caps { let _ = c.0.Stop(); }
+            drop(caps);
+            drop(def);
+            drop(own);
+
+            println!("\nAT START: captures opened while the output is already at 1.0 or 0.7 (3 times each)");
+            let (mut lvl, mut pairs) = ([Vec::new(), Vec::new()], [Vec::new(), Vec::new()]);
+            for _ in 0..3 {
+                for (k, v) in [1.0f32, 0.7].into_iter().enumerate() {
+                    set(v);
+                    window(&[], 300);
+                    let d = open(false).expect("capture in the default session");
+                    let o = open(true).ok();
+                    let caps: Vec<&Cap> = match &o { Some(o) => vec![&d, o], None => vec![&d] };
+                    let m = window(&caps[..], 1500);
+                    heard(&m);
+                    lvl[k].push(db(m[0]));
+                    if m.len() > 1 { pairs[k].push(db(m[1]) - db(m[0])); }
+                    for c in &caps { let _ = c.0.Stop(); }
+                }
+            }
+            set(1.0);
+            println!("  default session level: at 1.0 {:.1} dBFS ({}), at 0.7 {:.1} dBFS ({}) (music varies between runs)",
+                     mean(&lvl[0]), list(&lvl[0]), mean(&lvl[1]), list(&lvl[1]));
+            if !pairs[0].is_empty() {
+                println!("  own minus default: at 1.0 {:+.2} dB ({}), at 0.7 {:+.2} dB ({}); +3.10 more at 0.7 = own escapes it",
+                         mean(&pairs[0]), list(&pairs[0]), mean(&pairs[1]), list(&pairs[1]));
+            }
+
+            // the own session has a volume of its own: does it scale the capture too?
+            println!("\nOWN SESSION'S VOLUME: the own session's volume set to 0.7 (3 times 1.0 / 0.7 / 1.0)");
+            let d = open(false).expect("capture in the default session");
+            let o = open(true).expect("capture in its own session");
+            let caps: Vec<&Cap> = vec![&d, &o];
+            let ov = find_session(&OWN).expect("the own session is not listed on any output device");
+            let _back2 = Back(ov.clone());
+            let mut pair = Vec::new();
+            for _ in 0..3 {
+                ov.SetMasterVolume(1.0, std::ptr::null()).unwrap(); let a = window(&caps[..], 1000);
+                ov.SetMasterVolume(0.7, std::ptr::null()).unwrap(); let l = window(&caps[..], 1000);
+                ov.SetMasterVolume(1.0, std::ptr::null()).unwrap(); let b = window(&caps[..], 1000);
+                heard(&a); heard(&b);
+                let full = (db(a[1]) - db(a[0]) + db(b[1]) - db(b[0])) / 2.0;
+                pair.push(db(l[1]) - db(l[0]) - full);
+            }
+            println!("  own minus default: {:+.2} dB ({}); -3.10 = its volume scales the capture, 0 = it does not", mean(&pair), list(&pair));
+            for c in &caps { let _ = c.0.Stop(); }
+            sessions("at the end");
+            let _ = out.Stop();
+        }
+    }
+
+    /// How long SessionVolume's read (GetMasterVolume + GetMute on the capture's own session) takes: it runs on the
+    /// capture thread every 50 ms. `cargo test --release session_read_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn session_read_cost() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let pid = spotify_root().expect("Spotify is not running");
+            let client = loopback_client(pid).unwrap();
+            init_capture(&client, &float_format(CH as u16, MASK_7_1), Some(&CAPTURE_SESSION)).unwrap();
+            let ev = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
+            client.SetEventHandle(HANDLE(ev as *mut _)).unwrap();
+            client.Start().unwrap();
+            let t0 = Instant::now();
+            let v = find_session(&CAPTURE_SESSION).expect("own session not found");
+            println!("lookup: {:.2} ms", t0.elapsed().as_secs_f64() * 1e3);
+            let mut us: Vec<f64> = (0..400).map(|_| {
+                let t = Instant::now();
+                let _ = v.GetMasterVolume();
+                let _ = v.GetMute();
+                let d = t.elapsed().as_secs_f64() * 1e6;
+                std::thread::sleep(Duration::from_millis(5));
+                d
+            }).collect();
+            us.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            println!("read (volume + mute), 400 times: min {:.0} us, median {:.0} us, 99% {:.0} us, max {:.0} us",
+                     us[0], us[200], us[396], us[399]);
+            let _ = client.Stop();
+        }
+    }
+
+    /// Packet timing of a capture in the default session, in its own session, and in its own session with
+    /// SessionVolume's 50 ms reads: gaps between packets (a long one starves the game's queue). 12 s each, event driven
+    /// as capture_with. `cargo test --release capture_packet_timing -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn capture_packet_timing() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let pid = spotify_root().expect("Spotify is not running");
+            for (name, own, reads) in [("default session", false, false), ("own session", true, false),
+                                       ("own session + 50 ms reads", true, true), ("default session again", false, false)] {
+                let client = loopback_client(pid).unwrap();
+                init_capture(&client, &float_format(CH as u16, MASK_7_1), own.then_some(&CAPTURE_SESSION)).unwrap();
+                let ev = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
+                client.SetEventHandle(HANDLE(ev as *mut _)).unwrap();
+                let cap: IAudioCaptureClient = client.GetService().unwrap();
+                client.Start().unwrap();
+                let mut sv = SessionVolume::new(CAPTURE_SESSION);
+                let t0 = Instant::now();
+                let mut last: Option<Instant> = None;
+                let (mut n, mut frames_all, mut gaps) = (0u64, 0u64, Vec::new());
+                let mut wakes = 0u64;
+                while t0.elapsed() < Duration::from_secs(12) {
+                    WaitForSingleObject(ev, 100);
+                    wakes += 1;
+                    if reads { sv.tick(); }
+                    while cap.GetNextPacketSize().unwrap_or(0) > 0 {
+                        let (mut data, mut frames, mut flags) = (std::ptr::null_mut::<u8>(), 0u32, 0u32);
+                        if cap.GetBuffer(&mut data, &mut frames, &mut flags, None, None).is_err() { break; }
+                        let now = Instant::now();
+                        if t0.elapsed() > Duration::from_secs(1) {
+                            if let Some(l) = last { gaps.push(now.duration_since(l).as_secs_f64() * 1e3); }
+                            n += 1;
+                            frames_all += frames as u64;
+                        }
+                        last = Some(now);
+                        let _ = cap.ReleaseBuffer(frames);
+                    }
+                }
+                let _ = client.Stop();
+                drop(sv);
+                gaps.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                let pct = |q: f64| gaps.get(((gaps.len() as f64 - 1.0) * q) as usize).copied().unwrap_or(f64::NAN);
+                println!("{name:<28} {n} packets ({:.1} ms of audio each), {wakes} wakes; gap median {:.1} ms, 99% {:.1}, max {:.1}; over 30 ms: {}, over 60 ms: {}",
+                         frames_all as f64 / n.max(1) as f64 / SR as f64 * 1e3, pct(0.5), pct(0.99), pct(1.0),
+                         gaps.iter().filter(|g| **g > 30.0).count(), gaps.iter().filter(|g| **g > 60.0).count());
+            }
+        }
+    }
+
+    /// Mixer bug probe 2 (rc.3), with the user's hands: which of this process's two sessions does the volume mixer's
+    /// slider move? Keeps an output stream (silence) and a capture of Spotify in its own session running for MIXER_S
+    /// seconds (default 90) and prints both sessions' volumes whenever one changes. Move this test's entry
+    /// (vi_radio-....exe) in the Windows volume mixer meanwhile; both go back to 1.0 at the end.
+    /// `cargo test --release capture_session_mixer -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn capture_session_mixer() {
+        use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+        const OWN: GUID = CAPTURE_SESSION;
+        struct Back(Option<ISimpleAudioVolume>);
+        impl Drop for Back {
+            fn drop(&mut self) { if let Some(v) = &self.0 { unsafe { let _ = v.SetMasterVolume(1.0, std::ptr::null()); } } }
+        }
+        let secs: u64 = std::env::var("MIXER_S").ok().and_then(|v| v.parse().ok()).unwrap_or(90);
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let pid = spotify_root().expect("Spotify is not running");
+            let me = std::process::id();
+            let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap();
+            let dev = en.GetDefaultAudioEndpoint(eRender, eConsole).unwrap();
+            let out: IAudioClient = dev.Activate(CLSCTX_ALL, None).unwrap();
+            let mix = out.GetMixFormat().unwrap();
+            out.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 2_000_000, 0, mix, None).unwrap();
+            let size = out.GetBufferSize().unwrap();
+            let rc: IAudioRenderClient = out.GetService().unwrap();
+            let feed = || {
+                let pad = out.GetCurrentPadding().unwrap_or(size).min(size);
+                let n = size - pad;
+                if n > 0 && rc.GetBuffer(n).is_ok() { let _ = rc.ReleaseBuffer(n, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32); }
+            };
+            feed();
+            out.Start().unwrap();
+            let f = float_format(CH as u16, MASK_7_1);
+            let client = loopback_client(pid).unwrap();
+            client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+                | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, 2_000_000, 0, &f.Format, Some(&OWN as *const GUID)).unwrap();
+            let ev = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
+            client.SetEventHandle(HANDLE(ev as *mut _)).unwrap();
+            let cap: IAudioCaptureClient = client.GetService().unwrap();
+            client.Start().unwrap();
+            let dv = find_session(&GUID::zeroed());
+            let ov = find_session(&OWN);
+            let (_b1, _b2) = (Back(dv.clone()), Back(ov.clone()));
+            println!("this test is pid {me}: {}", std::env::current_exe().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).unwrap_or_default());
+            println!("found: output session {}, capture's own session {}", dv.is_some(), ov.is_some());
+            println!("move this test's entry in the volume mixer now ({secs} s)");
+            let vol = |v: &Option<ISimpleAudioVolume>| v.as_ref().and_then(|v| v.GetMasterVolume().ok()).map_or("?".into(), |x| format!("{x:.2}"));
+            let t0 = Instant::now();
+            let mut last = String::new();
+            while t0.elapsed() < Duration::from_secs(secs) {
+                feed();
+                while cap.GetNextPacketSize().unwrap_or(0) > 0 {
+                    let (mut data, mut frames, mut flags) = (std::ptr::null_mut::<u8>(), 0u32, 0u32);
+                    if cap.GetBuffer(&mut data, &mut frames, &mut flags, None, None).is_err() { break; }
+                    let _ = cap.ReleaseBuffer(frames);
+                }
+                let now = format!("output session {}, capture's own session {}", vol(&dv), vol(&ov));
+                if now != last { println!("{:>4} s  {now}", t0.elapsed().as_secs()); last = now; }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let _ = client.Stop();
+            let _ = out.Stop();
+        }
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+
+    #[test]
+    fn undo_volume_gives_back_what_the_session_takes() {
+        assert_eq!(undo_volume(1.0, false), 1.0);
+        assert!((undo_volume(0.7, false) - 1.0 / 0.7).abs() < 1e-6);
+        assert!((20.0 * undo_volume(0.5, false).log10() - 6.02).abs() < 0.01);
+        // silent capture: nothing to give back, and never an infinite gain
+        assert_eq!(undo_volume(0.0, false), 1.0);
+        assert_eq!(undo_volume(0.0005, false), 1.0);
+        assert_eq!(undo_volume(0.7, true), 1.0);
+        assert_eq!(undo_volume(f32::NAN, false), 1.0);
+        assert!(undo_volume(0.001, false) <= 1000.0);
+    }
+
+    #[test]
+    fn session_ids_are_matched_by_their_guid() {
+        // as Windows listed them on 2026-12-17 (capture_session_volume)
+        let ours = r"{0.0.0.00000000}.{16838659-4493-4f9b-a25e-1c4ca32359b6}|\Device\HarddiskVolume2\Games\vodka.exe%b{6A3C1F52-8D47-4E0B-9B1E-5F2A7C93D41E}|1%b22980";
+        let default = r"{0.0.0.00000000}.{16838659-4493-4f9b-a25e-1c4ca32359b6}|\Device\HarddiskVolume2\Games\vodka.exe%b{00000000-0000-0000-0000-000000000000}|1%b22980";
+        assert!(names_session(ours, &CAPTURE_SESSION));
+        assert!(!names_session(default, &CAPTURE_SESSION));
+        assert!(names_session(default, &GUID::zeroed()));
+        assert!(!names_session(ours, &GUID::zeroed()));
+        assert!(names_session(&ours.to_lowercase(), &CAPTURE_SESSION));
     }
 }
