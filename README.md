@@ -26,8 +26,9 @@
 > save-mount/session-lock rules. Build the opt-in feature from this branch, not
 > the Windows release linked below. See [Linux setup and limitations](tools/linux/README.md).
 > The station and in-car audio work on the tested LarpCity setup, but the
-> built-in wheel icon currently fails to decode under Proton (`0x80040154`);
-> dynamic album covers are not ported. The Windows-specific features described
+> Linux build embeds the icon as RGBA to bypass Proton's WinRT decoder, and
+> supports covers when `album_art = true`. The wheel icon and changing covers
+> were confirmed in-game on LarpCity. The Windows-specific features described
 > below do not all apply to this build.
 
 ## Features
@@ -179,8 +180,8 @@ version gets a row here, with your GitHub name and a link to your report.
 In-car audio and station controls were confirmed on CachyOS with LarpCity v1.3.1-linux,
 ViceHook, Proton Experimental and the native Spotify desktop client. No separate Python
 helper or wrapper is needed; a game launcher may still be needed for LarpCity and shared
-saves. The default build still uses Windows media controls. The icon and album covers
-remain limitations on Proton; see the Linux instructions.
+saves. The default build still uses Windows media controls. The wheel icon and
+changing album covers were confirmed on this LarpCity setup; see the Linux instructions.
 
 ## What It Touches
 

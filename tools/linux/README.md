@@ -62,13 +62,15 @@ back to your speakers. The helper needs no Spotify API key.
 
 The self-starting native helper and in-car audio were confirmed on CachyOS with
 LarpCity v1.3.1-linux, ViceHook, Proton Experimental and Spotify via
-spotify-launcher. The built-in wheel icon does **not** currently install on this
-setup: `vi_radio.log` reports `icon: built-in icon: 0x80040154` followed by
-`icon install failed: 3`. Proton's WinRT image decoder path needs a separate
-fix; the game may show the borrowed station icon meanwhile. A correctly sized
-`icon_rgba.bin` (256×256 RGBA8, 262144 bytes) bypasses that decode on the next
-game start, but is not part of this ASI-only install. Dynamic album art,
-Windows local-file normalization and Windows accessibility lookups are not
-ported. Other runners, controllers, Flatpak clients and Steam Deck are
-unverified. The native helper is built for x86-64 Linux with the build host's
-GNU libc; older distributions may need a build on that system.
+spotify-launcher. The Linux feature build embeds the built-in icon as RGBA
+pixels at compile time instead of using Proton's unavailable WinRT decoder
+(`0x80040154`). Set `album_art = true` in `Larp/mods/vi_radio.toml` to show the
+current song's cover in the wheel; the default remains `false`. The helper
+obtains `mpris:artUrl` from Spotify, downloads HTTPS PNG/JPEG artwork, and
+publishes a 256×256 image to the ASI. Covers may take a few seconds to appear.
+The icon and changing covers were confirmed in-game on the tested LarpCity
+setup. Windows local-file normalization and Windows accessibility lookups are
+not ported. Other runners,
+controllers, Flatpak clients and Steam Deck are unverified. The native helper
+is built for x86-64 Linux with the build host's GNU libc; older distributions
+may need a build on that system.

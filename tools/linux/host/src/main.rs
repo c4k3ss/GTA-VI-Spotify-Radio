@@ -6,17 +6,19 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc,
+        Arc, Condvar, Mutex,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime},
 };
 
+use image::{imageops::FilterType, DynamicImage, ImageFormat, ImageReader};
 use memmap2::MmapMut;
 use serde_json::Value;
+use url::Url;
 use zbus::{
     blocking::{Connection, Proxy},
-    zvariant::OwnedValue,
+    zvariant::{OwnedObjectPath, OwnedValue},
 };
 
 const PLAYER: &str = "org.mpris.MediaPlayer2.Player";
@@ -29,6 +31,198 @@ const HEARTBEAT: Duration = Duration::from_secs(3);
 const EXIT_AFTER_SILENCE: Duration = Duration::from_secs(30);
 // The ASI can spend time waiting for the wheel icon before it starts writing requests.
 const FIRST_REQUEST_WAIT: Duration = Duration::from_secs(180);
+const ART_BYTES: usize = 256 * 256 * 4;
+const MAX_DOWNLOAD: u64 = 4 * 1024 * 1024;
+const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ArtIdentity {
+    track: String,
+    title: String,
+    artists: String,
+    url: Option<String>,
+}
+
+fn https_art_url(value: &str) -> Option<String> {
+    let url = Url::parse(value).ok()?;
+    (url.scheme() == "https"
+        && url.host().is_some()
+        && url.username().is_empty()
+        && url.password().is_none())
+    .then(|| url.into())
+}
+
+fn cover_pixels(image: &DynamicImage) -> Vec<u8> {
+    let square = image.width().min(image.height());
+    let x = (image.width() - square) / 2;
+    let y = (image.height() - square) / 2;
+    let rgb = image.crop_imm(x, y, square, square).to_rgb8();
+    let resized = image::imageops::resize(&rgb, 256, 256, FilterType::Lanczos3);
+    let mut rgba = Vec::with_capacity(ART_BYTES);
+    for pixel in resized.pixels() {
+        rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
+    }
+    rgba
+}
+
+fn fetch_art(url: &str) -> io::Result<Vec<u8>> {
+    // No automatic redirects: every hop must independently pass the HTTPS check.
+    let agent = ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout(FETCH_TIMEOUT)
+        .build();
+    let mut url = url.to_owned();
+    let mut response = None;
+    for _ in 0..=3 {
+        let parsed = https_art_url(&url).ok_or_else(|| io::Error::other("non-HTTPS cover URL"))?;
+        match agent.get(&parsed).call() {
+            Ok(reply) => {
+                response = Some(reply);
+                break;
+            }
+            Err(ureq::Error::Status(code, reply)) if (300..400).contains(&code) => {
+                let location = reply
+                    .header("Location")
+                    .ok_or_else(|| io::Error::other("cover redirect without Location"))?;
+                url = Url::parse(&parsed)
+                    .and_then(|base| base.join(location))
+                    .map_err(io::Error::other)?
+                    .to_string();
+            }
+            Err(error) => return Err(io::Error::other(error)),
+        }
+    }
+    let reply = response.ok_or_else(|| io::Error::other("too many cover redirects"))?;
+    let mut bytes = Vec::new();
+    reply
+        .into_reader()
+        .take(MAX_DOWNLOAD + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_DOWNLOAD {
+        return Err(io::Error::other("cover exceeds download limit"));
+    }
+    let format = image::guess_format(&bytes).map_err(io::Error::other)?;
+    if !matches!(format, ImageFormat::Png | ImageFormat::Jpeg) {
+        return Err(io::Error::other("cover is not PNG or JPEG"));
+    }
+    let mut reader = ImageReader::with_format(io::Cursor::new(bytes), format);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    reader.limits(limits);
+    let image = reader.decode().map_err(io::Error::other)?;
+    Ok(cover_pixels(&image))
+}
+
+struct ArtJob {
+    identity: ArtIdentity,
+    url: String,
+}
+
+struct ArtResult {
+    identity: ArtIdentity,
+    pixels: io::Result<Vec<u8>>,
+}
+
+#[derive(Default)]
+struct ArtShared {
+    pending: Option<ArtJob>,
+    completed: Option<ArtResult>,
+    closed: bool,
+}
+
+struct Art {
+    shared: Arc<(Mutex<ArtShared>, Condvar)>,
+    worker: Option<JoinHandle<()>>,
+    current: Option<ArtIdentity>,
+    token: u64,
+    next_token: u64,
+}
+
+impl Art {
+    fn new() -> Self {
+        let shared = Arc::new((Mutex::new(ArtShared::default()), Condvar::new()));
+        let worker_shared = Arc::clone(&shared);
+        let worker = thread::spawn(move || loop {
+            let job = {
+                let (lock, wake) = &*worker_shared;
+                let mut shared = lock.lock().unwrap();
+                while shared.pending.is_none() && !shared.closed {
+                    shared = wake.wait(shared).unwrap();
+                }
+                if shared.closed {
+                    return;
+                }
+                shared.pending.take().unwrap()
+            };
+            let pixels = fetch_art(&job.url);
+            let (lock, _) = &*worker_shared;
+            let mut shared = lock.lock().unwrap();
+            if shared.closed {
+                return;
+            }
+            shared.completed = Some(ArtResult {
+                identity: job.identity,
+                pixels,
+            });
+        });
+        Self {
+            shared,
+            worker: Some(worker),
+            current: None,
+            token: 0,
+            next_token: 0,
+        }
+    }
+
+    fn update(&mut self, identity: Option<ArtIdentity>, folder: &Path) -> io::Result<u64> {
+        if self.current != identity {
+            self.token = 0;
+            self.current = identity.clone();
+            let (lock, wake) = &*self.shared;
+            let mut shared = lock.lock().unwrap();
+            shared.completed = None;
+            shared.pending = identity
+                .and_then(|identity| identity.url.clone().map(|url| ArtJob { identity, url }));
+            wake.notify_one();
+        }
+        let result = self.shared.0.lock().unwrap().completed.take();
+        if let Some(result) = result {
+            if Some(&result.identity) == self.current.as_ref() {
+                match result.pixels {
+                    Ok(pixels) => {
+                        let token = self
+                            .next_token
+                            .checked_add(1)
+                            .ok_or_else(|| io::Error::other("cover token exhausted"))?;
+                        let tmp = folder.join("art.tmp");
+                        let mut file = fs::File::create(&tmp)?;
+                        file.write_all(&token.to_le_bytes())?;
+                        file.write_all(&pixels)?;
+                        drop(file);
+                        fs::rename(tmp, folder.join("art"))?;
+                        self.next_token = token;
+                        self.token = token;
+                    }
+                    Err(error) => eprintln!("Spotify: cover unavailable: {error}"),
+                }
+            }
+        }
+        Ok(self.token)
+    }
+}
+
+impl Drop for Art {
+    fn drop(&mut self) {
+        let (lock, wake) = &*self.shared;
+        lock.lock().unwrap().closed = true;
+        wake.notify_one();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
 
 fn pactl(args: &[&str]) -> io::Result<String> {
     let output = Command::new("pactl").args(args).output()?;
@@ -275,6 +469,7 @@ struct Request {
     feed: bool,
     next: i64,
     previous: i64,
+    art: bool,
 }
 
 fn request(path: &Path) -> io::Result<Option<Request>> {
@@ -292,7 +487,7 @@ fn request(path: &Path) -> io::Result<Option<Request>> {
     }
     let text = fs::read_to_string(path)?;
     let fields: Vec<_> = text.split_whitespace().collect();
-    if fields.len() != 4 {
+    if fields.len() != 4 && fields.len() != 5 {
         return Err(io::Error::other("invalid request"));
     }
     let values: Vec<i64> = fields
@@ -304,6 +499,7 @@ fn request(path: &Path) -> io::Result<Option<Request>> {
         feed: values[1] != 0,
         next: values[2],
         previous: values[3],
+        art: values.get(4).is_some_and(|v| *v != 0),
     }))
 }
 
@@ -311,6 +507,7 @@ struct Radio {
     folder: PathBuf,
     bus: Connection,
     audio: Audio,
+    art: Art,
     requested: Option<bool>,
     commands: (i64, i64),
     retry_at: Instant,
@@ -321,6 +518,7 @@ impl Radio {
         let bus = Connection::session()?;
         Ok(Self {
             audio: Audio::new(&folder)?,
+            art: Art::new(),
             bus,
             folder,
             requested: None,
@@ -334,6 +532,15 @@ impl Radio {
     }
 
     fn stop(&mut self) {
+        if self.art.current.is_some() {
+            let tmp = self.folder.join("state.tmp");
+            if let Err(error) = fs::write(&tmp, b"0\n\n\n0\n")
+                .and_then(|()| fs::rename(tmp, self.folder.join("state")))
+            {
+                eprintln!("Spotify: clearing state: {error}");
+            }
+        }
+        let _ = self.art.update(None, &self.folder);
         if self.requested == Some(true) {
             if let Ok(player) = self.player() {
                 if let Err(error) = player.call_method("Pause", &()) {
@@ -400,11 +607,26 @@ impl Radio {
             .and_then(|v| Vec::<String>::try_from(v.clone()).ok())
             .unwrap_or_default()
             .join(", ");
+        let identity = ArtIdentity {
+            track: metadata
+                .get("mpris:trackid")
+                .and_then(|v| OwnedObjectPath::try_from(v.clone()).ok())
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+            title: title.to_owned(),
+            artists: artists.clone(),
+            url: metadata
+                .get("mpris:artUrl")
+                .and_then(|v| <&str>::try_from(v).ok())
+                .and_then(https_art_url),
+        };
+        let token = self.art.update(req.art.then_some(identity), &self.folder)?;
         let state = format!(
-            "{}\n{}\n{}\n",
+            "{}\n{}\n{}\n{}\n",
             u8::from(playing),
             clean(title),
-            clean(&artists)
+            clean(&artists),
+            token
         );
         let tmp = self.folder.join("state.tmp");
         fs::File::create(&tmp)?.write_all(state.as_bytes())?;
@@ -461,7 +683,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 radio.stop();
             }
         }
-        let live = request(&radio.folder.join("request")).ok().flatten().is_some();
+        let live = request(&radio.folder.join("request"))
+            .ok()
+            .flatten()
+            .is_some();
         seen_request |= live;
         if live {
             last_live = Instant::now();
@@ -471,15 +696,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             last_heartbeat = Instant::now();
         }
         if folder.join("stop").exists()
-            || (!live && ((seen_request && last_live.elapsed() > EXIT_AFTER_SILENCE)
-                || (!seen_request && started.elapsed() > FIRST_REQUEST_WAIT)))
+            || (!live
+                && ((seen_request && last_live.elapsed() > EXIT_AFTER_SILENCE)
+                    || (!seen_request && started.elapsed() > FIRST_REQUEST_WAIT)))
         {
             break;
         }
         thread::sleep(TICK);
     }
     drop(radio); // restore the Spotify stream before removing the shared files
-    for file in ["request", "request.tmp", "state", "state.tmp", "audio", "ready", "stop", "vi_radio_host"] {
+    for file in [
+        "request",
+        "request.tmp",
+        "state",
+        "state.tmp",
+        "art",
+        "art.tmp",
+        "audio",
+        "ready",
+        "stop",
+        "vi_radio_host",
+    ] {
         let _ = fs::remove_file(folder.join(file));
     }
     let _ = fs::remove_dir(folder);
@@ -489,6 +726,89 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::{Rgba, RgbaImage};
+
+    #[test]
+    fn only_https_cover_urls() {
+        assert!(https_art_url("https://example.org/a.jpg").is_some());
+        for url in [
+            "http://example.org/a",
+            "file:///tmp/a",
+            "https://user@example.org/a",
+            "https://",
+            "data:image/png;base64,AA",
+        ] {
+            assert!(https_art_url(url).is_none(), "{url}");
+        }
+    }
+
+    #[test]
+    fn crops_center_and_flattens_alpha() {
+        let mut image = RgbaImage::new(6, 2);
+        for y in 0..2 {
+            for x in 0..6 {
+                image.put_pixel(
+                    x,
+                    y,
+                    if x < 2 {
+                        Rgba([255, 0, 0, 0])
+                    } else if x < 4 {
+                        Rgba([0, 200, 0, 12])
+                    } else {
+                        Rgba([0, 0, 255, 255])
+                    },
+                );
+            }
+        }
+        let pixels = cover_pixels(&DynamicImage::ImageRgba8(image));
+        assert_eq!(pixels.len(), ART_BYTES);
+        for pixel in pixels.chunks_exact(4) {
+            assert_eq!(pixel, &[0, 200, 0, 255]);
+        }
+    }
+
+    #[test]
+    fn cover_token_resets_and_is_monotonic() {
+        let folder = std::env::temp_dir().join(format!("vi-radio-art-test-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let mut art = Art::new();
+        let identity = ArtIdentity {
+            track: "/one".into(),
+            title: "Song".into(),
+            artists: "Artist".into(),
+            url: None,
+        };
+        assert_eq!(art.update(Some(identity.clone()), &folder).unwrap(), 0);
+        let pixels = vec![42; ART_BYTES];
+        art.shared.0.lock().unwrap().completed = Some(ArtResult {
+            identity: identity.clone(),
+            pixels: Ok(pixels.clone()),
+        });
+        assert_eq!(art.update(Some(identity.clone()), &folder).unwrap(), 1);
+        let bytes = fs::read(folder.join("art")).unwrap();
+        assert_eq!(bytes.len(), 8 + ART_BYTES);
+        assert_eq!(&bytes[..8], &1u64.to_le_bytes());
+        assert_eq!(&bytes[8..], pixels);
+        let next = ArtIdentity {
+            track: "/two".into(),
+            ..identity.clone()
+        };
+        assert_eq!(art.update(Some(next.clone()), &folder).unwrap(), 0);
+        art.shared.0.lock().unwrap().completed = Some(ArtResult {
+            identity,
+            pixels: Ok(vec![0; ART_BYTES]),
+        });
+        assert_eq!(art.update(Some(next.clone()), &folder).unwrap(), 0);
+        art.shared.0.lock().unwrap().completed = Some(ArtResult {
+            identity: next.clone(),
+            pixels: Ok(vec![1; ART_BYTES]),
+        });
+        assert_eq!(art.update(Some(next), &folder).unwrap(), 2);
+        assert_eq!(art.update(None, &folder).unwrap(), 0);
+        drop(art);
+        fs::remove_file(folder.join("art")).unwrap();
+        fs::remove_dir(folder).unwrap();
+    }
 
     #[test]
     fn parses_request_and_expires_heartbeat() {
@@ -502,9 +822,12 @@ mod tests {
                 play: true,
                 feed: false,
                 next: 12,
-                previous: 3
+                previous: 3,
+                art: false,
             })
         );
+        fs::write(&path, "1 1 12 3 1").unwrap();
+        assert!(request(&path).unwrap().unwrap().art);
         fs::write(&path, "1 0 2").unwrap();
         assert!(request(&path).is_err());
         fs::remove_file(&path).unwrap();
