@@ -252,6 +252,15 @@ pub fn take_overlap() -> Option<String> {
 
 pub fn installed() -> bool { INSTALLED.load(Ordering::SeqCst) }
 pub fn feeding() -> bool { FEED.load(Ordering::Relaxed) }
+
+/// The station is switching to another player app (player.rs), called before the switch is visible: feeding stops and
+/// the capture gain goes back to x1 at once. Otherwise beat.rs, which follows the switch on its own thread, could feed
+/// the new app at its full volume times 1/V_LOW until the link tick lowers it (2026-12-17: +80 dB for about 1 s).
+/// SpotifyVolume::tick puts the old app back, lowers the new one and feeds again after its volume ramp (HOLD_UNTIL).
+pub fn stop_feed_for_switch() {
+    if FEED.swap(false, Ordering::SeqCst) { log("inject: feeding off while the station switches player apps"); }
+    COMP.store(1f32.to_bits(), Ordering::SeqCst);
+}
 /// Spotify was just lowered (Some(true)) or put back (Some(false)) since the last call; for diag.rs.
 pub fn take_volume_event() -> Option<bool> {
     match VOL_EVENT.swap(0, Ordering::Relaxed) { 1 => Some(true), 2 => Some(false), _ => None }
@@ -598,6 +607,40 @@ unsafe fn sessions_of(pids: Vec<u32>) -> Vec<ISimpleAudioVolume> {
             let Ok(c2) = c.cast::<IAudioSessionControl2>() else { continue };
             if !pids.contains(&c2.GetProcessId().unwrap_or(0)) { continue; }
             if let Ok(v) = c.cast::<ISimpleAudioVolume>() { out.push(v); }
+        }
+    }
+    out
+}
+
+/// A session's peak (IAudioMeterInformation, 0..1) above this is sound. At V_LOW (-80 dB) music still peaks around
+/// 1e-5 on the meter; a stream that is open but silent reads exactly 0.
+const SOUNDING_PEAK: f32 = 1e-7;
+
+/// The player apps (player.rs indexes) whose audio is sounding right now: an active audio session of one of their
+/// processes (with child processes) whose peak meter is above silence. Both apps on one Spotify account are Spotify
+/// Connect devices, and only one plays at a time: pressing play in one can make it a remote for the other, which
+/// then plays while the first one's media session says Playing (tested 2026-12-17: Spotifast's session Playing, the
+/// sound from Spotify.exe). This tells which app the sound really comes from.
+pub(crate) unsafe fn sounding_players() -> Vec<usize> {
+    use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
+    let sets: Vec<Vec<u32>> = (0..crate::player::PLAYERS.len()).map(|i| player_pids(Some(i))).collect();
+    let mut out = Vec::new();
+    if sets.iter().all(|s| s.is_empty()) { return out; }
+    let Ok(en) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else { return out };
+    let Ok(col) = en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else { return out };
+    for d in 0..col.GetCount().unwrap_or(0) {
+        let Ok(dev) = col.Item(d) else { continue };
+        let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { continue };
+        let Ok(se) = mgr.GetSessionEnumerator() else { continue };
+        for j in 0..se.GetCount().unwrap_or(0) {
+            let Ok(c) = se.GetSession(j) else { continue };
+            if c.GetState().map_or(true, |s| s != AudioSessionStateActive) { continue; }
+            let Ok(c2) = c.cast::<IAudioSessionControl2>() else { continue };
+            let pid = c2.GetProcessId().unwrap_or(0);
+            let Some(i) = sets.iter().position(|s| s.contains(&pid)) else { continue };
+            if out.contains(&i) { continue; }
+            let peak = c.cast::<IAudioMeterInformation>().and_then(|m| m.GetPeakValue()).unwrap_or(0.0);
+            if peak > SOUNDING_PEAK { out.push(i); }
         }
     }
     out

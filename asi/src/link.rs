@@ -391,9 +391,13 @@ impl Link {
             let playing = s.GetPlaybackInfo().and_then(|pi| pi.PlaybackStatus()).map(|st| st == Status::Playing).unwrap_or(false);
             found.push((s, p, playing));
         }
-        let keys: Vec<(usize, bool)> = found.iter().map(|(_, p, pl)| (*p, *pl)).collect();
+        // with more than one app open: which one's audio really sounds (Spotify Connect, see player.rs)
+        let sounding = if found.len() >= 2 { unsafe { crate::inject::sounding_players() } } else { Vec::new() };
+        let keys: Vec<(usize, bool, bool)> = found.iter().map(|(_, p, pl)| (*p, *pl, sounding.contains(p))).collect();
         let spotify: Option<Session> = crate::player::pick(&keys, crate::player::active()).map(|k| {
-            crate::player::set_active(found[k].1);
+            // a change of app is taken once it wins two ticks in a row; until then the followed app's session
+            let follow = crate::player::confirm(found[k].1, keys[k].2);
+            let k = found.iter().position(|f| f.1 == follow).unwrap_or(k);
             found.swap_remove(k).0
         });
         let Some(s) = spotify else {
