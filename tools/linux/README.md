@@ -15,6 +15,30 @@ that wrapper when switching to the self-starting ASI. Do not run both bridges.
 
 ## Install
 
+### Prebuilt Linux/Proton release
+
+Download `vi_radio.zip` from this fork's
+[releases](https://github.com/vantajem/GTA-VI-Spotify-Radio-Linux/releases)
+and verify it against `SHA256SUMS.txt`. With the game closed, extract
+`vi_radio.asi` into `Larp/mods` next to ViceHook. Keep only one copy of the mod.
+Keep your existing configuration and launcher. Do not run the old Python bridge.
+The ASI contains the native helper; there is no separate helper to install.
+Install `pipewire-pulse` and `libpulse` on CachyOS (`pactl` and `parec` must
+be available), and use the native Spotify desktop client in the same session.
+See steps 3–4 below for session access and playback details.
+
+For changing covers, add `album_art = true` to `vi_radio.toml`; it is off
+by default. The release's `vi_radio.dll` is an alternative filename of the
+same binary, **not** a second plugin to install alongside the ASI.
+`vi_radio.pdb` is optional debugging information, not required to play.
+Updates are manual in this build.
+
+The first binary release was built on CachyOS with glibc 2.44. It is not a
+portable, all-distribution Linux build: older glibc versions may require a
+source build. Other runners, Flatpak Spotify and Steam Deck remain unverified.
+
+### Build from source
+
 1. On x86-64 Linux, from `asi/`, using the project's Rust toolchain and the
    Windows MSVC SDK, run:
 

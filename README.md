@@ -23,8 +23,9 @@
 > **Linux / Proton fork:** the `linux-proton` build embeds and starts its native
 > Spotify bridge from the ASI. It does **not** need `tools/linux/vi_radio.py` or
 > a separate Spotify launcher script; keep your normal game launcher and any
-> save-mount/session-lock rules. Build the opt-in feature from this branch, not
-> the Windows release linked below. See [Linux setup and limitations](tools/linux/README.md).
+> save-mount/session-lock rules. Download the [Linux/Proton release](https://github.com/vantajem/GTA-VI-Spotify-Radio-Linux/releases),
+> not the Windows release linked below, or build the opt-in feature from this branch.
+> See [Linux setup and limitations](tools/linux/README.md).
 > The station and in-car audio work on the tested LarpCity setup, but the
 > Linux build embeds the icon as RGBA to bypass Proton's WinRT decoder, and
 > supports covers when `album_art = true`. The wheel icon and changing covers
