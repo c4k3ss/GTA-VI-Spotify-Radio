@@ -314,11 +314,23 @@ fn float_format(channels: u16, mask: u32) -> WAVEFORMATEXTENSIBLE {
 /// SessionVolume undoes whatever volume it has.
 const CAPTURE_SESSION: GUID = GUID::from_u128(0x6a3c1f52_8d47_4e0b_9b1e_5f2a7c93d41e);
 
-/// 1 / the capture session's volume (f32 bits), set by SessionVolume; inject::capture_gain multiplies it in.
-static SESSION_GAIN: AtomicU32 = AtomicU32::new(0x3f80_0000);
+/// 1 / the capture session's volume (f32 bits, low half), set by SessionVolume; inject::capture_gain multiplies it in.
+/// High half: the volume thread that may set it (VolumeWatch; 0 = none). A thread held up past its Drop's wait is left
+/// running, and its late reads must not change the gain of the capture after it (review 2026-12-18).
+static SESSION_GAIN: AtomicU64 = AtomicU64::new(0x3f80_0000);
+/// The last volume thread's number (VolumeWatch::start).
+static NEXT_WATCH: AtomicU32 = AtomicU32::new(0);
+
+/// Set the gain for volume thread `id`, if the gain is still that thread's.
+fn set_gain(id: u32, g: f32) {
+    let _ = SESSION_GAIN.try_update(Ordering::SeqCst, Ordering::SeqCst,
+                                    |c| ((c >> 32) as u32 == id).then_some((id as u64) << 32 | g.to_bits() as u64));
+}
+/// Give the gain to volume thread `id` (0: to none), back at 1.
+fn give_gain(id: u32) { SESSION_GAIN.store((id as u64) << 32 | 1f32.to_bits() as u64, Ordering::SeqCst); }
 
 /// What the capture's session volume takes off, given back (inject::capture_gain): 1 while no capture runs.
-pub fn session_gain() -> f32 { f32::from_bits(SESSION_GAIN.load(Ordering::Relaxed)) }
+pub fn session_gain() -> f32 { f32::from_bits(SESSION_GAIN.load(Ordering::Relaxed) as u32) }
 
 /// The gain that undoes a session volume `v`. Muted or (nearly) 0: the capture is silent, nothing to give back.
 fn undo_volume(v: f32, muted: bool) -> f32 {
@@ -355,11 +367,12 @@ unsafe fn find_session(guid: &GUID) -> Option<ISimpleAudioVolume> {
     None
 }
 
-/// Follows the capture session's volume into SESSION_GAIN (capture thread; see CAPTURE_SESSION). The lookup runs on the
-/// capture thread and walks every output device, so it runs when the capture starts and again only after a failed
-/// read, a second apart and SESSION_TRIES times per capture at most: never on a timer while audio flows.
+/// Follows the capture session's volume into SESSION_GAIN (see CAPTURE_SESSION), on a thread of its own (VolumeWatch).
+/// The lookup walks every output device, so it runs when the capture starts and again only after a failed read, a
+/// second apart and SESSION_TRIES times per capture at most.
 struct SessionVolume {
     guid: GUID,
+    id: u32,                     // the volume thread's number (set_gain)
     vol: Option<ISimpleAudioVolume>,
     tries: u32,                  // lookups left for this capture
     find_at: Option<Instant>,    // the next lookup (None: none due)
@@ -373,9 +386,9 @@ const SESSION_READ: Duration = Duration::from_millis(50);
 const SESSION_TRIES: u32 = 5;
 
 impl SessionVolume {
-    fn new(guid: GUID) -> Self {
+    fn new(guid: GUID, id: u32) -> Self {
         let now = Instant::now();
-        Self { guid, vol: None, tries: SESSION_TRIES, find_at: Some(now), read_at: now, last: (-1.0, false), settled_at: None,
+        Self { guid, id, vol: None, tries: SESSION_TRIES, find_at: Some(now), read_at: now, last: (-1.0, false), settled_at: None,
                logged: None }
     }
 
@@ -396,7 +409,7 @@ impl SessionVolume {
                 return;
             } else {
                 self.find_at = None;
-                SESSION_GAIN.store(1f32.to_bits(), Ordering::Relaxed);
+                set_gain(self.id, 1.0);
                 log(&format!("beat: the capture's audio session is not listed on any output device ({SESSION_TRIES} lookups); \
                               if the game is below 100% in Windows' volume mixer, the station comes out quieter by that much"));
                 return;
@@ -407,10 +420,10 @@ impl SessionVolume {
             // the session went away (its device?): looked up again in a second, while lookups are left
             self.vol = None;
             if self.tries > 0 { self.find_at = Some(now + Duration::from_secs(1)); }
-            SESSION_GAIN.store(1f32.to_bits(), Ordering::Relaxed);
+            set_gain(self.id, 1.0);
             return;
         };
-        SESSION_GAIN.store(undo_volume(v, muted).to_bits(), Ordering::Relaxed);
+        set_gain(self.id, undo_volume(v, muted));
         if (v - self.last.0).abs() > 0.001 || muted != self.last.1 { self.last = (v, muted); self.settled_at = Some(now); }
         if self.settled_at.is_some_and(|t| now.duration_since(t) >= Duration::from_secs(1)) {
             self.settled_at = None;
@@ -425,7 +438,82 @@ impl SessionVolume {
 }
 
 impl Drop for SessionVolume {
-    fn drop(&mut self) { SESSION_GAIN.store(1f32.to_bits(), Ordering::Relaxed); }
+    fn drop(&mut self) { set_gain(self.id, 1.0); }
+}
+
+/// SessionVolume on a thread of its own, one per capture: its reads (GetMasterVolume and GetMute took 5 to 35 ms in the
+/// game, 2026-12-18, against 0.2 ms in a test) and its lookup no longer hold up the capture thread, where the slowest
+/// read of a session came with its only underrun. Stopped and waited for when the capture ends.
+struct VolumeWatch { stop: Arc<AtomicBool>, thread: Option<JoinHandle<()>> }
+
+impl VolumeWatch {
+    fn start(guid: GUID) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let s = stop.clone();
+        let id = NEXT_WATCH.fetch_add(1, Ordering::SeqCst).wrapping_add(1).max(1);
+        give_gain(id);
+        let thread = match std::thread::Builder::new().name("vi_radio session volume".into()).spawn(move || watch_session(guid, id, &s)) {
+            Ok(h) => Some(h),
+            Err(e) => {
+                log(&format!("beat: no thread for the capture session's volume ({e}); with the game below 100% in Windows' \
+                              volume mixer, the station comes out quieter by that much"));
+                None
+            }
+        };
+        Self { stop, thread }
+    }
+}
+
+impl Drop for VolumeWatch {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let Some(h) = self.thread.take() else { return };
+        use std::os::windows::io::AsRawHandle;
+        if unsafe { WaitForSingleObject(h.as_raw_handle() as _, 2000) } == WAIT_OBJECT_0 { let _ = h.join(); return; }
+        // held up in a call into Windows: it runs our code again when that returns, so the DLL stays loaded (can_unload)
+        UNLOAD_BLOCKED.store(true, Ordering::SeqCst);
+        give_gain(0); // taken from it: its late reads change nothing
+        log("beat: the capture session's volume thread did not stop within 2 s; keeping the DLL loaded until game exit");
+    }
+}
+
+/// The volume thread: SessionVolume read every SESSION_READ until `stop`. A panic of ours ends it (logged by the hook)
+/// with the gain back at 1, as without the fix.
+fn watch_session(guid: GUID, id: u32, stop: &AtomicBool) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        {
+            let mut sv = SessionVolume::new(guid, id);
+            while !stop.load(Ordering::SeqCst) {
+                sv.tick();
+                std::thread::sleep(SESSION_READ);
+            }
+        }
+        CoUninitialize();
+    }));
+    set_gain(id, 1.0);
+}
+
+/// The capture thread's own timing while our audio goes through the game, per 30 s: the longest gap between packets
+/// (a gap the game's queue does not cover is an underrun) and the longest packet's work. Logged only when one of them
+/// is long (rc.3: underruns came with the mixer fix, 2026-12-17).
+struct CaptureTiming { from: Instant, last: Option<Instant>, gap: Duration, work: Duration }
+
+impl CaptureTiming {
+    fn new() -> Self { Self { from: Instant::now(), last: None, gap: Duration::ZERO, work: Duration::ZERO } }
+    fn packet(&mut self, now: Instant, feeding: bool) {
+        if let (Some(l), true) = (self.last, feeding) { self.gap = self.gap.max(now.duration_since(l)); }
+        self.last = Some(now);
+    }
+    fn line(&mut self) -> Option<String> {
+        if self.from.elapsed() < Duration::from_secs(30) { return None; }
+        let ms = |d: Duration| d.as_secs_f64() * 1e3;
+        let out = (self.gap > Duration::from_millis(25) || self.work > Duration::from_millis(10))
+            .then(|| format!("beat: capture timing over 30 s: longest gap between packets {:.0} ms, longest packet work {:.1} ms",
+                             ms(self.gap), ms(self.work)));
+        *self = Self { last: self.last, ..Self::new() };
+        out
+    }
 }
 
 /// `session`: our own audio session (CAPTURE_SESSION), or None for the process's default one.
@@ -456,7 +544,9 @@ unsafe fn capture_with(pid: u32, proc_h: usize, ev: usize, dsp: &mut Dsp) -> Res
         log(&format!("beat: capture refused ({}); capturing {} in {}", refused.join("; "), if ch == 2 { "stereo" } else { "7.1" },
                      if own { "its own audio session" } else { "the game's audio session" }));
     }
-    let mut session = SessionVolume::new(if own { CAPTURE_SESSION } else { GUID::zeroed() });
+    // the capture session's volume, undone in capture_gain (see CAPTURE_SESSION): followed on its own thread
+    let _volume = VolumeWatch::start(if own { CAPTURE_SESSION } else { GUID::zeroed() });
+    let mut timing = CaptureTiming::new();
     client.SetEventHandle(HANDLE(ev as *mut _)).map_err(|e| format!("SetEventHandle: {e}"))?;
     let cap: IAudioCaptureClient = client.GetService().map_err(|e| format!("GetService: {e}"))?;
     client.Start().map_err(|e| format!("Start: {e}"))?;
@@ -470,12 +560,13 @@ unsafe fn capture_with(pid: u32, proc_h: usize, ev: usize, dsp: &mut Dsp) -> Res
     while !STOP.load(Ordering::SeqCst) {
         if WaitForSingleObject(proc_h as _, 0) == WAIT_OBJECT_0 { log("beat: Spotify exited"); break; }
         WaitForSingleObject(ev as _, 100);
-        session.tick(); // the capture session's volume, undone in capture_gain (see CAPTURE_SESSION)
         loop {
             let n = match cap.GetNextPacketSize() { Ok(n) => n, Err(e) => { res = Err(format!("GetNextPacketSize: {e}")); break; } };
             if n == 0 { break; }
             let (mut data, mut frames, mut flags, mut qpc) = (std::ptr::null_mut::<u8>(), 0u32, 0u32, 0u64);
             if let Err(e) = cap.GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut qpc)) { res = Err(format!("GetBuffer: {e}")); break; }
+            let t_packet = Instant::now();
+            timing.packet(t_packet, crate::inject::feeding());
             mono.clear();
             let comp = crate::inject::capture_gain(); // 1, or 1/V_LOW while Spotify is lowered; x 1/session volume
             let now = now_s();
@@ -501,7 +592,9 @@ unsafe fn capture_with(pid: u32, proc_h: usize, ev: usize, dsp: &mut Dsp) -> Res
                 log("beat: Spotify's audio has nothing in front left/right but has a center channel (a mono device?): the center goes to both sides");
             }
             dsp.push(&mono, qpc as f64 * 1e-7, flags & (AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32) != 0);
+            timing.work = timing.work.max(t_packet.elapsed());
         }
+        if let Some(l) = timing.line() { log(&l); }
         if res.is_err() { break; }
     }
     drop(_ready); // restore desktop output even if the client's Stop call takes time
@@ -1440,7 +1533,7 @@ mod layout_probe {
                 client.SetEventHandle(HANDLE(ev as *mut _)).unwrap();
                 let cap: IAudioCaptureClient = client.GetService().unwrap();
                 client.Start().unwrap();
-                let mut sv = SessionVolume::new(CAPTURE_SESSION);
+                let mut sv = SessionVolume::new(CAPTURE_SESSION, 0);
                 let t0 = Instant::now();
                 let mut last: Option<Instant> = None;
                 let (mut n, mut frames_all, mut gaps) = (0u64, 0u64, Vec::new());
@@ -1555,6 +1648,22 @@ mod session_tests {
         assert_eq!(undo_volume(0.7, true), 1.0);
         assert_eq!(undo_volume(f32::NAN, false), 1.0);
         assert!(undo_volume(0.001, false) <= 1000.0);
+    }
+
+    #[test]
+    fn only_the_current_volume_thread_sets_the_gain() {
+        give_gain(7);
+        set_gain(7, 2.0);
+        assert_eq!(session_gain(), 2.0);
+        give_gain(8); // a new capture's thread: back at 1, and the old one's late reads change nothing
+        assert_eq!(session_gain(), 1.0);
+        set_gain(7, 3.0);
+        assert_eq!(session_gain(), 1.0);
+        set_gain(8, 1.5);
+        assert_eq!(session_gain(), 1.5);
+        give_gain(0); // the old thread given up on: none sets it
+        set_gain(8, 4.0);
+        assert_eq!(session_gain(), 1.0);
     }
 
     #[test]

@@ -29,8 +29,8 @@
   it, whatever song the game would have played underneath
 * **Local files too** - Spotify plays local files without its loudness normalization (often several dB louder); each
   file is measured beforehand and turned down to the same level
-* **Follows the radio** - tune to it (in a car or on headphones) and Spotify plays, tune away or switch the radio off
-  and it pauses (or, with `continuous_playback = true`, plays on unheard, like a live station)
+* **Follows the radio** - tune to it (in a car, on headphones, or on a radio like the one in your apartment) and
+  Spotify plays, tune away or switch the radio off and it pauses (or, with `continuous_playback = true`, plays on unheard, like a live station)
 * **Song and artists on the wheel** - the title and every artist of what's playing, live
 * **Album cover (optional)** - the station's icon on the wheel can show the cover of the song that's playing
 * **Dances to the beat** - your character's in-car dance follows the real tempo of the song
@@ -103,10 +103,11 @@ with your keyboard's media keys (Next / Previous Track). The wheel follows. `con
 plays through the station. To keep it playing on your PC instead, put `pause_on_start = false` in `vi_radio.toml`;
 the station then takes it over while you listen and gives it back playing when you tune away.
 
-**Radios in the world:** only your own radio (the car you're in, or headphones) plays Spotify. It keeps playing when
-you get out of the car or a cutscene starts, for as long as the game keeps that radio playing; when the game turns it
-off, Spotify pauses. With `world_radios = true` in `vi_radio.toml`, a radio elsewhere that the game tunes to the
-station (a shop's, another car's) plays it too; Spotify then also runs while such a radio plays out of earshot, so
+**Radios in the world:** only your own radio plays Spotify: the car you're in, headphones, or a radio you tune to the
+station yourself with its wheel (the one in your apartment, say). It keeps playing when you get out of the car, walk
+away from that radio or a cutscene starts, for as long as the game keeps that radio playing; when you tune it to
+another station, or the game stops playing it (you're far enough away), Spotify pauses. With `world_radios = true` in
+`vi_radio.toml`, a radio elsewhere that the game tunes to the station (a shop's, another car's) plays it too; Spotify then also runs while such a radio plays out of earshot, so
 songs can move on unheard.
 
 **Continuous playback:** with `continuous_playback = true` in `vi_radio.toml`, the station behaves like the game's
@@ -152,7 +153,8 @@ game by its code, so it should work on any of them. Only a real run shows it doe
 | --- | --- | --- | --- | --- |
 | larp | 1.3.0 | v0.3.2 | Works (short session) | c4k3ss (maintainer) |
 | larp | 1.3.0 | v0.3.1 | Works; can crash the game after a long session (fixed in v0.3.2-rc.1) | c4k3ss (maintainer) |
-| VODKA | 0.7.6 | v0.3.3-rc.2 | Works | c4k3ss (maintainer) |
+| VODKA | 0.7.6 | v0.3.3-rc.3 | Works | c4k3ss (maintainer) |
+| VODKA | 0.7.0 | v0.3.2 | Works; no song names and a slow first start (fixed in v0.3.3-rc.1), the apartment radio silent (fixed in v0.3.3-rc.3) | [killimren](../../issues/18) |
 | VODKA + VISE | 0.7.0 + VISE 0.5.0 | v0.3.2-rc.4 | Works | c4k3ss (maintainer) |
 | VODKA | 0.6.3 | v0.3.2-rc.2 | Works | c4k3ss (maintainer) |
 
@@ -212,7 +214,8 @@ media controls and the Windows Spotify app.
   your music too, so the DLL raises each block by it. Spotify normalizes to -14 LUFS as well, so they match. Local
   files, which Spotify doesn't normalize, are measured from the files themselves (or from the captured audio, if a
   file can't be read) and turned down to -14 LUFS by the DLL.
-* **Song text:** the wheel's title and artist text lookups for this station are answered with the current song.
+* **Song text:** the wheel's title and artist text lookups for this station, on any radio tuned to it, are answered
+  with the current song.
 * **The icon:** a texture the DLL makes with the game's own texture function, put in place of an off-wheel station's
   icon; a cover is a new texture over a second picture buffer.
 * **The dance:** the dance reads a beat clock from the station's stream; the DLL gives it one, timed from the tempo it
