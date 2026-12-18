@@ -147,12 +147,14 @@ next game start, so no box comes up while you play.
 ## Tested Layers
 
 The runtimes (the compatibility layers that run the Xbox game on PC) all run the same game build, and the mod finds the
-game by its code, so it should work on any of them. Only a real run shows it does, and so far only larp and VODKA are tested here.
+game by its code, so it should work on any of them. Only a real run shows it does, and so far only larp, Larp-More-Better and
+VODKA have been tried.
 
 | Runtime | Runtime version | Mod version | Result | Report |
 | --- | --- | --- | --- | --- |
 | larp | 1.3.0 | v0.3.2 | Works (short session) | c4k3ss (maintainer) |
 | larp | 1.3.0 | v0.3.1 | Works; can crash the game after a long session (fixed in v0.3.2-rc.1) | c4k3ss (maintainer) |
+| Larp-More-Better | 0.6.2 | v0.3.3-rc.2 | Works; boomboxes and portable radios showed the wrong song name (should be fixed in v0.3.3-rc.3) | [A6uh](../../issues/26) |
 | VODKA | 0.7.6 | v0.3.3-rc.3 | Works | c4k3ss (maintainer) |
 | VODKA | 0.7.0 | v0.3.2 | Works; no song names and a slow first start (fixed in v0.3.3-rc.1), the apartment radio silent (fixed in v0.3.3-rc.3) | [killimren](../../issues/18) |
 | VODKA + VISE | 0.7.0 + VISE 0.5.0 | v0.3.2-rc.4 | Works | c4k3ss (maintainer) |
@@ -223,6 +225,9 @@ media controls and the Windows Spotify app.
 
 Code comments mention research scripts (`tools/*.py` other than `make_icon.py`) and dev notes that are not part of
 this repository; every address they refer to is in the source.
+
+Also by me: [GTA VI RPC](https://github.com/c4k3ss/GTA-VI-RPC), a Discord presence that shows where you are in the
+game.
 
 ## Building From Source
 
