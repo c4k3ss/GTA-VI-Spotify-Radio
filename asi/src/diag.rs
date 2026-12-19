@@ -73,7 +73,7 @@ fn state_name(s: AudioSessionState) -> &'static str {
 
 /// One line per output device with a Spotify session (name, default roles, mix format, spatial sound, other apps
 /// playing on it), then one per session (process, state, volume, mute, per-channel volumes).
-unsafe fn sessions() -> Vec<String> {
+pub(crate) unsafe fn sessions() -> Vec<String> {
     let mut out = Vec::new();
     let pids = crate::inject::spotify_pids();
     let Ok(en) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else {
@@ -241,5 +241,61 @@ mod tests {
         println!("ducking: {}", super::ducking());
         println!("prefs: {}", super::audio_prefs());
         println!("slider: {:?}", crate::artists::Artists::new().volume());
+    }
+}
+
+/// Every audio session on every active device, output and input, with its process and volume (read only).
+/// `cargo test --release all_sessions -- --ignored --nocapture`.
+#[cfg(test)]
+mod all_sessions_probe {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn all_sessions() {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+            let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap();
+            for (flow, fname) in [(eRender, "output"), (eCapture, "input")] {
+                let col = en.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE).unwrap();
+                for i in 0..col.GetCount().unwrap_or(0) {
+                    let Ok(dev) = col.Item(i) else { continue };
+                    println!("{fname} \"{}\": {}", friendly_name(&dev).unwrap_or_else(|| "?".into()), mix_format(&dev));
+                    let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { continue };
+                    let Ok(se) = mgr.GetSessionEnumerator() else { continue };
+                    for j in 0..se.GetCount().unwrap_or(0) {
+                        let Ok(c) = se.GetSession(j) else { continue };
+                        let Ok(c2) = c.cast::<IAudioSessionControl2>() else { continue };
+                        let pid = c2.GetProcessId().unwrap_or(0);
+                        let state = c.GetState().unwrap_or(AudioSessionState(-1));
+                        let name = process_name(pid);
+                        let vol = c.cast::<ISimpleAudioVolume>().ok();
+                        let master = vol.as_ref().and_then(|v| v.GetMasterVolume().ok()).map_or("?".into(), |v| format!("{v:.4}"));
+                        let mute = vol.as_ref().and_then(|v| v.GetMute().ok()).map_or("?", |b| if b.as_bool() { "yes" } else { "no" });
+                        let ch = c.cast::<IChannelAudioVolume>().ok().map_or("?".into(), |cv| {
+                            (0..cv.GetChannelCount().unwrap_or(0).min(8))
+                                .map(|k| cv.GetChannelVolume(k).map_or("?".into(), |x| format!("{x:.2}")))
+                                .collect::<Vec<String>>().join(" ")
+                        });
+                        println!("  pid {pid} {name}: {}, volume {master}, muted {mute}, channels [{ch}]", state_name(state));
+                    }
+                }
+            }
+        }
+    }
+
+    fn process_name(pid: u32) -> String {
+        use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION};
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() { return if pid == 0 { "(system sounds)".into() } else { "?".into() }; }
+            let mut buf = [0u16; 512];
+            let mut n = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut n) != 0;
+            windows_sys::Win32::Foundation::CloseHandle(h);
+            if !ok { return "?".into(); }
+            let p = String::from_utf16_lossy(&buf[..n as usize]);
+            p.rsplit('\\').next().unwrap_or(&p).to_string()
+        }
     }
 }

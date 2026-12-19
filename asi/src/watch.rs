@@ -113,8 +113,3 @@ pub unsafe extern "system" fn vi_watch_dump(_: *const u64) -> u32 {
     for (c, k) in v { log(&format!("  watch{} {} x{c}", k >> 60, ann(image, k & 0x0fff_ffff_ffff_ffff))); }
     0
 }
-/// The text-system addresses step 2 found, for tools/inject.py: our name's key record and its text object.
-#[no_mangle]
-pub unsafe extern "system" fn vi_text_addrs(_: *const u64) -> u32 {
-    log(&format!("text addrs: key entry {:#x}, text object {:#x}", crate::setup::KNOWN_ENTRY, crate::setup::TEXT_OBJ.load(Ordering::Relaxed))); 0
-}

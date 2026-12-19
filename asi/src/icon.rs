@@ -1,13 +1,21 @@
-//! Step 3: a custom wheel icon. The wheel resolves a row's 64-bit icon key through the asset registry to a texture
-//! slot index (`g_tex_mip_slots`, 16-byte entries {texture, refs, flags}) and draws that texture's view (+0x28).
-//! The open wheel can retain that texture/view, so they stay stable; covers change the view's descriptor pointer
-//! (+0x18), never the descriptor records or resources a submitted draw might still use.
-//! We create our own texture with the title's creation thunk (larp's `tex_create_thunk(owner, desc, 1, 2, placement,
-//! bind, 0, clear, 0, 0)`), placed over a buffer of ours holding 256x256 RGBA8 pixels in row-major layout (bind bit 5
-//! -> D3D layout word 1 = linear, which larp uploads without detiling), then swap The Vault's slot (an off-wheel
-//! station's icon) to it and give our row The Vault's icon key. Function addresses are larp's table for this build.
+//! Step 3: the wheel icon, in an icon slot of our own. The wheel resolves a row's 64-bit icon key through the asset
+//! registry (image+0x4f66960) to an 8-byte entry {texture description index : 12, ..., pack : byte 4, mip slot : u16 at
+//! +6}, reads the slot (`g_tex_mip_slots`, 16-byte entries {texture, u16 refs, u16 next free, residency bytes}) and draws
+//! that texture's view (+0x28). Our row (setup.rs, a row of our own) carries OWN_KEY, a key no pack has. Only the wheel's own two lookups (the row size,
+//! return address image+0x15be97c, and the draw, image+0x4037a2d) get our entry for it; the wheel's loaded checks
+//! (image+0x13b8a20 from LOADED_SITES) are told it is loaded. Every other caller sees an unknown key, as for any key no
+//! pack has: the game's texture cache falls back to its placeholder, its stream request for the key never completes,
+//! both harmless (the lab tests of 2026-12-14, D:\gta6-re\out\icon-notes.md).
+//! Our entry lives in a page of ours that is never freed and names a mip slot taken from the game's own allocator
+//! (image+0x55cc180, lock-free), holding our texture with a standing ref: nothing of the game's knows the entry, so
+//! nothing releases the slot (a save load released every game icon slot and left ours alone).
+//! The texture is made with the title's creation thunk (larp's `tex_create_thunk(owner, desc, 1, 2, placement, bind, 0,
+//! clear, 0, 0)`), placed over a buffer of ours holding 256x256 RGBA8 pixels in row-major layout (bind bit 5 -> D3D
+//! layout word 1 = linear, which larp uploads without detiling). The open wheel can retain that texture/view, so they
+//! stay stable; covers change the view's descriptor pointer (+0x18), never the descriptor records or resources a
+//! submitted draw might still use. Function addresses are this build's.
 use crate::game::*;
-use crate::{log, probe};
+use crate::{hook, log, probe};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -18,7 +26,25 @@ pub const G_TLS_INDEX: usize = 0x6e08b2c;   // u32: the title's static TLS slot
 pub const FN_D3D_DESC: usize = 0xc4b010;    // tex_desc_to_d3d_desc_thunk(out[64], desc, bind, 1): writes 64 bytes, see SPARE
 pub const FN_CREATE: usize = 0x5204e60;     // tex_create_thunk(owner, desc, cpu, mapping, placement, bind, gpu, clear, packed, existing) -> texture
 pub const G_SLOTS: usize = 0x9c3e108;       // g_tex_mip_slots: pointer to the 16-byte slots
-pub const VAULT_ICON_KEY: u64 = 0x718dc4e912037335;
+const G_SLOT_N: usize = 0x92a7f4c;          // u32: slots in g_tex_mip_slots
+const G_SLOT_USED: usize = 0x9c3e118;       // u32: slots in use
+/// Free slots there must be before we take one: the allocator stops the game (int3) when none is left, and other
+/// threads may take some between our check and our call.
+const SLOT_MARGIN: u32 = 256;
+const FN_SLOT_ALLOC: usize = 0x55cc180;     // (entry): pops a free slot into entry+6, refs 0 (int3 when none is left)
+const G_DESC: usize = 0x9c3e1d0;            // 0x38-byte texture descriptions (an entry's low 12 bits); +8 u16 width, u16 height
+const DESC_CLASS: u64 = 0x10;               // the description of the game's 256 x 256 station icons
+const FN_LOADED: usize = 0x13b8a20;         // (obj) -> bool: is the asset keyed at obj+8 loaded?
+const PRO_LOOKUP: [u8; 5] = [0x56, 0x48, 0x83, 0xec, 0x20];       // push rsi; sub rsp, 0x20
+const PRO_LOADED: [u8; 6] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55]; // push r15; push r14; push r13
+/// Return addresses (image offsets) of the wheel's registry lookups: the row size (image+0x15be960) and the draw
+/// (image+0x4037a10). Only these get our entry.
+const LOOKUP_SITES: [usize; 2] = [0x15be97c, 0x4037a2d];
+/// Return addresses of the wheel's loaded checks: the widget's request (image+0x13b8880), right before the draw
+/// (image+0x22cabb0), and the widget update (image+0x15be700).
+const LOADED_SITES: [usize; 3] = [0x13b88dc, 0x22cad08, 0x15be7a6];
+/// Our row's icon key: no pack of this build has it (checked at install).
+pub const OWN_KEY: u64 = 0xf878_d05e_3192_c97e;
 pub const W: usize = 256; pub const H: usize = 256; pub const PIXELS: usize = W * H * 4;
 
 /// Desired content: the base Spotify texture or a cover. The slot itself always holds ICON_TEX.
@@ -28,13 +54,20 @@ pub static ICON_TEX: AtomicUsize = AtomicUsize::new(0);
 static ICON_RECORD: AtomicUsize = AtomicUsize::new(0);
 // The descriptor record keep() last left in the stable view (steer_view); 0 = the view is not written to again.
 static VIEW_RECORD: AtomicUsize = AtomicUsize::new(0);
-// Keep the base pixels alive, but create their texture only once the wheel's donor slot is loaded.
+// The base pixels; their texture is made once the game's own station icons are loaded.
 static ICON_BUF: AtomicUsize = AtomicUsize::new(0);
-pub static SLOT_ENTRY: AtomicUsize = AtomicUsize::new(0);
-pub static OLD_TEX: AtomicUsize = AtomicUsize::new(0);
-pub static OLD_ROW_ICON: AtomicUsize = AtomicUsize::new(0);
-/// Every texture we made since the game last let go of the slot: never taken for the game's own when keep() swaps
-/// (OLD_TEX).
+/// Our registry entry, once its slot holds our texture (the hooks answer with it only then); 0 = not yet, or no more.
+static ENTRY: AtomicUsize = AtomicUsize::new(0);
+/// Our mip slot (address of its 16 bytes), kept for the checks in keep().
+static SLOT: AtomicUsize = AtomicUsize::new(0);
+static IMAGE: AtomicUsize = AtomicUsize::new(0);
+static ORIG_LOOKUP: AtomicUsize = AtomicUsize::new(0);
+static ORIG_LOADED: AtomicUsize = AtomicUsize::new(0);
+static PATCHES: Mutex<Vec<(usize, Vec<u8>, Vec<u8>)>> = Mutex::new(Vec::new());
+/// keep() runs under it and vi_icon_remove waits for it, so a removal never lands in the middle of a keep() that is
+/// publishing our entry or steering a view. (At process exit removal does not run at all: see DllMain.)
+static KEEP: Mutex<()> = Mutex::new(());
+/// Every texture we made: never taken for the game's own.
 static OURS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// Covers (art.rs): each its own pixel buffer and texture, kept for when the cover comes back (the next song of the
 /// album). larp reads a texture's pixels when a view is made over them, at the next frame's submission at the latest;
@@ -54,6 +87,29 @@ const MAX_COVERS: usize = 32; // 8 MB of pixels
 const ART_EVERY: Duration = Duration::from_millis(250);
 
 #[inline] unsafe fn wq(a: usize, v: usize) { core::ptr::write_unaligned(a as *mut usize, v) }
+#[inline] unsafe fn rw(a: usize) -> u16 { core::ptr::read_unaligned(a as *const u16) }
+
+/// `ret` is one of `sites` (image offsets of return addresses).
+#[inline] fn called_from(ret: usize, sites: &[usize]) -> bool {
+    sites.contains(&ret.wrapping_sub(IMAGE.load(Ordering::Relaxed)))
+}
+
+/// The registry lookup (image+0x4f66960, called all the time): a compare, then the game's own function.
+unsafe extern "system" fn lookup_hook(key: u64, a2: u64, ret: usize) -> u64 {
+    if key == OWN_KEY {
+        let e = ENTRY.load(Ordering::Acquire);
+        if e != 0 && called_from(ret, &LOOKUP_SITES) { return e as u64; }
+    }
+    let f: unsafe extern "system" fn(u64, u64) -> u64 = std::mem::transmute(ORIG_LOOKUP.load(Ordering::Relaxed));
+    f(key, a2)
+}
+
+/// The loaded check (image+0x13b8a20(obj), key at obj+8): from the wheel's sites, our key is loaded once published.
+unsafe extern "system" fn loaded_hook(obj: u64, a2: u64, ret: usize) -> u64 {
+    if ENTRY.load(Ordering::Acquire) != 0 && called_from(ret, &LOADED_SITES) && rq(obj as usize + 8) as u64 == OWN_KEY { return 1; }
+    let f: unsafe extern "system" fn(u64, u64) -> u64 = std::mem::transmute(ORIG_LOADED.load(Ordering::Relaxed));
+    f(obj, a2)
+}
 
 /// Read-only readiness check (start-up from Larp\mods\): the texture slot table exists.
 pub unsafe fn ready(image: usize) -> bool { rq(image + G_SLOTS) != 0 }
@@ -72,31 +128,33 @@ unsafe fn tls_ready(image: usize) {
     }
 }
 
-unsafe fn our_row(r: usize) -> Option<usize> {
+/// The registry's entry for `key`, through the game's function (before our hook goes in) or our hook's original.
+unsafe fn lookup(image: usize, key: u64) -> usize {
+    let o = ORIG_LOOKUP.load(Ordering::SeqCst);
+    let f: unsafe extern "system" fn(u64, u64) -> u64 = std::mem::transmute(if o != 0 { o } else { image + probe::FN_LOOKUP });
+    f(key, 0) as usize
+}
+
+/// The game's own station icons are loaded (a wheel row other than ours has its texture resident): the point from
+/// which a texture of ours made now is usable on the wheel. Read-only.
+unsafe fn game_icons_loaded(image: usize) -> bool {
+    let r = radio_object(image); if r == 0 { return false; }
+    let slots = rq(image + G_SLOTS); if slots == 0 { return false; }
     let tab = rq(r + crate::setup::O_TAB); let n = (rd(r + crate::setup::O_TAB_CNT) & 0xffff) as usize;
-    (0..n).map(|i| tab + i * 0x18).find(|&e| rd(e) == crate::setup::RC_HASH)
+    for i in 0..n.min(64) {
+        let row = tab + i * 0x18;
+        let key = rq(row + 8) as u64;
+        if rd(row) == crate::setup::RC_HASH || key == 0 || key == OWN_KEY { continue; }
+        let e = lookup(image, key); if e == 0 { continue; }
+        let s = slots + 16 * rw(e + 6) as usize;
+        if rw(e + 6) != 0 && rq(s) != 0 && rb(s + 0xc).min(rb(s + 0xe)) != 0 { return true; }
+    }
+    false
 }
 
-/// Slot index for an icon key: the registry's packed value, high 16 bits.
-unsafe fn slot_index(image: usize, key: u64) -> Option<usize> {
-    let lookup: unsafe extern "system" fn(u64) -> usize = std::mem::transmute(image + probe::FN_LOOKUP);
-    let slot = lookup(key); if slot == 0 { return None; }
-    let v = rq(slot); Some(v >> 48)
-}
-
-/// The Vault icon's slot entry, once the game has given that icon a slot holding a texture. The game streams the icon
-/// in when a wheel row with its key is first shown (our row, after install): until then the key's slot index is 0.
-unsafe fn vault_entry(image: usize) -> Option<usize> {
-    let idx = slot_index(image, VAULT_ICON_KEY)?;
-    let slots = rq(image + G_SLOTS);
-    if idx == 0 || slots == 0 { return None; }
-    let e = slots + 16 * idx;
-    if rq(e) == 0 { None } else { Some(e) }
-}
-
-/// rage_tex_desc: The Vault icon's class description with the format changed to R8G8B8A8_UNORM (0x1c) and the swizzle
-/// byte (+8) zeroed: tex_desc_to_d3d_desc then writes layout word 0x100 (swizzle 0), larp's linear layout (rows aligned
-/// to 256 bytes: our 1024-byte rows as they are). A nonzero swizzle gives 0x100|swizzle, tiled.
+/// rage_tex_desc: the game's 256 x 256 station icon class with the format changed to R8G8B8A8_UNORM (0x1c) and the
+/// swizzle byte (+8) zeroed: tex_desc_to_d3d_desc then writes layout word 0x100 (swizzle 0), larp's linear layout (rows
+/// aligned to 256 bytes: our 1024-byte rows as they are). A nonzero swizzle gives 0x100|swizzle, tiled.
 const DESC: [u8; 16] = [0x00, 0x01, 0x00, 0x01, 0x01, 0x00, 0x01, 0x1c, 0x00, 0x00, 0x01, 0x00, 0x40, 0x00, 0x00, 0x00];
 const BIND: u64 = 8; // shader resource, as the mip sites pass it
 
@@ -114,8 +172,9 @@ fn spare_used(what: &str, buf: &[u8], used: usize) {
     }
 }
 
-/// A texture of ours over `buf` (PIXELS bytes, filled before: the view's creation is when larp reads them). 0 = failed.
-unsafe fn create_over(image: usize, buf: usize) -> usize {
+/// A texture of ours over `buf` (PIXELS bytes, filled before: the view's creation is when larp reads them), `owner` the
+/// icon key it is made for. 0 = failed.
+unsafe fn create_over(image: usize, buf: usize, owner: u64) -> usize {
     let mut desc = [0u8; SPARE];
     desc[..DESC.len()].copy_from_slice(&DESC);
     let mut placement = [0u8; SPARE];
@@ -123,7 +182,7 @@ unsafe fn create_over(image: usize, buf: usize) -> usize {
     placement[0x18..0x20].copy_from_slice(&(PIXELS as u64).to_le_bytes());
     let mut clear = [0u8; SPARE];
     let create: unsafe extern "system" fn(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) -> u64 = std::mem::transmute(image + FN_CREATE);
-    let t = create(VAULT_ICON_KEY, desc.as_mut_ptr() as u64, 1, 2, placement.as_mut_ptr() as u64, BIND, 0,
+    let t = create(owner, desc.as_mut_ptr() as u64, 1, 2, placement.as_mut_ptr() as u64, BIND, 0,
                    clear.as_mut_ptr() as u64, 0, 0) as usize;
     // once: what the title does with them is the same for every texture
     static CHECKED: std::sync::Once = std::sync::Once::new();
@@ -131,8 +190,6 @@ unsafe fn create_over(image: usize, buf: usize) -> usize {
     if t != 0 { if let Ok(mut o) = OURS.lock() { o.push(t); } }
     t
 }
-
-fn ours(t: usize) -> bool { OURS.lock().map(|o| o.contains(&t)).unwrap_or(false) }
 
 /// The game's draw path (image+0x3a0c3) reads texture+0x28 -> view+0x18 -> descriptor record.
 unsafe fn view_record(texture: usize) -> usize {
@@ -149,9 +206,8 @@ unsafe fn retarget_view(view: usize, record: usize) -> bool {
 }
 
 /// retarget_view only while the view still holds what keep() left there (`left`; 0 = stopped). Nothing else changes
-/// that pointer while the texture lives: in the save-load crash logs it changed only in the tick the game released
-/// The Vault's slot. Anything else there, the game is taking the texture down: the view is not written again. Returns
-/// what keep() leaves there now (0: stopped).
+/// that pointer while the texture lives; anything else there, the texture is being taken down: the view is not written
+/// again. Returns what keep() leaves there now (0: stopped).
 unsafe fn steer_view(view: usize, left: usize, record: usize) -> usize {
     if left == 0 || view == 0 || rq(view + 0x18) != left { return 0; }
     if retarget_view(view, record) { record } else { left }
@@ -171,7 +227,7 @@ pub fn art_target() -> Option<u64> {
     match &a.want { Some(w) => w.as_ref().map(|(h, _)| *h), None => a.shown }
 }
 
-/// The cover art.rs asked for, made into a texture keep() then puts in the slot (on keep()'s thread, as the install).
+/// The cover art.rs asked for, made into a texture whose view record keep() then puts in our texture's view.
 unsafe fn art(image: usize) {
     let icon = ICON_TEX.load(Ordering::SeqCst); if icon == 0 { return; }
     let Ok(mut a) = ART.lock() else { return };
@@ -195,7 +251,7 @@ unsafe fn art(image: usize) {
         return;
     }
     let shown = TEX.load(Ordering::SeqCst);
-    // a buffer without a texture first (a failed creation, or forget_textures)
+    // a buffer without a texture first (a failed creation)
     let slot = if let Some(i) = a.covers.iter().position(|c| c.tex == 0) {
         i
     } else if a.covers.len() < MAX_COVERS {
@@ -214,7 +270,7 @@ unsafe fn art(image: usize) {
     // the slot's old cover goes (a failed creation below leaves the slot empty, never with pixels it does not show)
     c.hash = 0; c.tex = 0;
     std::ptr::copy_nonoverlapping(px.as_ptr(), c.buf as *mut u8, PIXELS);
-    let t = create_over(image, c.buf);
+    let t = create_over(image, c.buf, OWN_KEY);
     if t == 0 || view_record(t) == 0 { log("icon: cover texture/view not ready; not cached, the wheel keeps what it shows"); return; }
     *c = Cover { hash, buf: c.buf, tex: t, used: now };
     a.shown = Some(hash);
@@ -222,85 +278,91 @@ unsafe fn art(image: usize) {
     log(&format!("icon: cover -> texture {t:#x} (buffer {slot})"));
 }
 
-/// The game let go of the texture we put in The Vault's slot: it released the slot (loading a save from the pause
-/// menu does), gave the icon another slot, or put a texture of its own back. The slot's texture was ours, and it may
-/// be freed by now, with the view we point at covers. In the logs of the save-load crash that view changed under us as
-/// the slot was released, and the game went down a second or two after the old texture went into the new slot. So
-/// nothing made before is used again: our textures are forgotten (their pixel buffers are ours and stay, for the next
-/// ones), the cover on the wheel is asked for again from its buffer, and keep() makes a new texture once the icon is
-/// loaded again. Textures the game did not free stay made and unused (a few, each over a buffer of ours).
-unsafe fn forget_textures() {
-    SLOT_ENTRY.store(0, Ordering::SeqCst);
-    ICON_TEX.store(0, Ordering::SeqCst);
-    TEX.store(0, Ordering::SeqCst);
-    ICON_RECORD.store(0, Ordering::SeqCst);
-    VIEW_RECORD.store(0, Ordering::SeqCst);
-    // the game may hand those addresses out again, to textures of its own
-    if let Ok(mut o) = OURS.lock() { o.clear(); }
-    let Ok(mut a) = ART.lock() else { return };
-    // art.rs reads a song's cover only in its first seconds: the one on the wheel goes up again over the new texture
-    if a.want.is_none() {
-        let mut again = None;
-        if let Some(c) = a.covers.iter().find(|c| c.tex != 0 && Some(c.hash) == a.shown) {
-            let mut px = vec![0u8; PIXELS];
-            std::ptr::copy_nonoverlapping(c.buf as *const u8, px.as_mut_ptr(), PIXELS);
-            again = Some((c.hash, px));
-        }
-        if again.is_some() { a.want = Some(again); }
+/// Our entry: a mip slot from the game's allocator holding `tex` with a standing ref and resident marks, named by an
+/// 8-byte entry {DESC_CLASS, pack 0, slot} in a page of ours that is never freed. Nothing is published here.
+/// Returns (entry, slot address), or why not.
+unsafe fn make_entry(image: usize, tex: usize) -> Result<(usize, usize), String> {
+    let d = image + G_DESC + DESC_CLASS as usize * 0x38;
+    if (rw(d + 8), rw(d + 10)) != (W as u16, H as u16) {
+        return Err(format!("texture description {DESC_CLASS:#x} is {} x {}, not {W} x {H}", rw(d + 8), rw(d + 10)));
     }
-    a.shown = None;
-    for c in a.covers.iter_mut() { c.hash = 0; c.tex = 0; }
+    let slots = rq(image + G_SLOTS);
+    if slots == 0 { return Err("no mip slot table".into()); }
+    let page = VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as usize;
+    if page == 0 { return Err("no memory for the entry".into()); }
+    core::ptr::write_unaligned(page as *mut u64, DESC_CLASS);
+    let (n, used) = (rd(image + G_SLOT_N), rd(image + G_SLOT_USED));
+    if n.saturating_sub(used) < SLOT_MARGIN { return Err(format!("only {} of {n} mip slots free", n.saturating_sub(used))); }
+    let alloc: unsafe extern "system" fn(usize) = std::mem::transmute(image + FN_SLOT_ALLOC);
+    alloc(page);
+    let idx = rw(page + 6) as usize;
+    if idx == 0 { return Err("the allocator gave slot 0".into()); }
+    let s = slots + 16 * idx;
+    wq(s, tex);
+    core::ptr::write_unaligned((s + 8) as *mut u32, 1); // refs 1 (ours, never released); next free 0 = in use
+    for o in [0xc, 0xd, 0xe] { core::ptr::write((s + o) as *mut u8, 1); } // resident, as the game's loaded icons
+    core::ptr::write((s + 0xf) as *mut u8, 0);
+    Ok((page, s))
 }
 
-/// How the game let go of our texture, if it did: `published` is the slot entry keep() put `icon` in (0: none yet),
-/// `entry` The Vault's slot entry now and the texture in it.
-fn let_go(published: usize, entry: Option<(usize, usize)>, icon: usize) -> Option<String> {
-    if published == 0 { return None; }
-    match entry {
-        None => Some("The Vault's slot was released".to_string()),
-        Some((ne, _)) if ne != published => Some(format!("The Vault's icon moved to slot entry {ne:#x}")),
-        Some((ne, cur)) if cur != icon => Some(format!("the game put texture {cur:#x} in slot entry {ne:#x}")),
-        Some(_) => None,
-    }
+/// Our slot as make_entry() left it: our texture, refs still ours, not on the free list. 0 (removed) is not.
+unsafe fn slot_intact(s: usize, tex: usize) -> bool {
+    s != 0 && rq(s) == tex && core::ptr::read_unaligned((s + 8) as *const u32) == 1
 }
 
-/// Keep our texture in The Vault's slot (lib.rs calls this a few times a second): swap it in once the game has
-/// streamed the icon in; once the game lets go of it (forget_textures), a new one when the icon is loaded again.
+/// lib.rs calls this a few times a second: once the game's icons are loaded, our texture and slot, then publish (the
+/// hooks start answering, the wheel redoes its rows); after that the covers, and checks that our slot stays ours.
 pub unsafe fn keep(image: usize) {
+    let _g = match KEEP.try_lock() { Ok(g) => g, Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(), Err(_) => return };
     if ICON_BUF.load(Ordering::SeqCst) == 0 { return; }
     tls_ready(image);
-    // checked before anything goes through our texture, which may be freed once the game has let go of it
-    let entry = vault_entry(image).map(|ne| (ne, rq(ne)));
-    let e = SLOT_ENTRY.load(Ordering::SeqCst);
-    if let Some(why) = let_go(e, entry, ICON_TEX.load(Ordering::SeqCst)) {
-        forget_textures();
-        log(&format!("icon: {why}; a new texture goes in once the icon is loaded again"));
-        return;
-    }
-    let Some((ne, cur)) = entry else { return };
-    if ICON_TEX.load(Ordering::SeqCst) == 0 {
-        // A non-null texture from startup need not be usable when the wheel starts streaming. Create it at the
-        // same point we can actually publish it, after the game's original slot has finished loading.
+    let r = radio_object(image);
+    if ENTRY.load(Ordering::SeqCst) == 0 {
+        if !game_icons_loaded(image) { return; }
         let buf = ICON_BUF.load(Ordering::SeqCst);
-        let t = create_over(image, buf);
-        if t == 0 { log("icon: texture creation failed after the wheel loaded; disabling icon"); ICON_BUF.store(0, Ordering::SeqCst); return; }
+        let t = create_over(image, buf, OWN_KEY);
+        if t == 0 { log("icon: texture creation failed; no icon"); ICON_BUF.store(0, Ordering::SeqCst); return; }
         let record = view_record(t);
-        if record == 0 { log("icon: base texture view not ready; disabling icon"); ICON_BUF.store(0, Ordering::SeqCst); return; }
+        if record == 0 { log("icon: texture view not ready; no icon"); ICON_BUF.store(0, Ordering::SeqCst); return; }
+        let (entry, s) = match make_entry(image, t) {
+            Ok(x) => x,
+            Err(e) => { log(&format!("icon: {e}; no icon")); ICON_BUF.store(0, Ordering::SeqCst); return; }
+        };
         ICON_RECORD.store(record, Ordering::SeqCst);
         VIEW_RECORD.store(record, Ordering::SeqCst);
         ICON_TEX.store(t, Ordering::SeqCst);
         TEX.store(t, Ordering::SeqCst);
-        // Publish the base by itself first. A cover already queued during startup must not be created and cached
-        // in the same tick as the initial texture/slot setup (the first cover could otherwise stay blank forever).
-        if let Ok(mut a) = ART.lock() { a.at = Some(Instant::now()); }
-        log(&format!("icon: wheel loaded; texture {t:#x} created over pixels {buf:#x}"));
-        // the first texture only: one made after a world reload is laid out the same
+        SLOT.store(s, Ordering::SeqCst);
+        // the slot is complete before the hooks hand out the entry
+        ENTRY.store(entry, Ordering::Release);
+        if r != 0 { set_changed(r); }
+        if let Ok(mut a) = ART.lock() {
+            // A cover already queued during startup goes up at the next keep(), not in the tick of the first publish.
+            a.at = Some(Instant::now());
+            // after a remove and a new install: the cover that was on the wheel, from its texture (ours, still made)
+            if let Some(h) = a.shown {
+                match a.covers.iter().find(|c| c.tex != 0 && c.hash == h) { Some(c) => TEX.store(c.tex, Ordering::SeqCst), None => a.shown = None }
+            }
+        }
+        log(&format!("icon: texture {t:#x} over pixels {buf:#x} in our slot {:#x} (entry {entry:#x} = {:#018x}); the wheel shows it",
+                     (s - rq(image + G_SLOTS)) / 16, rq(entry)));
         static DUMPED: std::sync::Once = std::sync::Once::new();
         DUMPED.call_once(|| probe::dump(image, t, 0x70, "icon: texture"));
+        return;
+    }
+    let t = ICON_TEX.load(Ordering::SeqCst);
+    let s = SLOT.load(Ordering::SeqCst);
+    if s == 0 { return; } // vi_icon_remove ran since the check above
+    if !slot_intact(s, t) {
+        // never seen: the game would have taken our slot back. Stop answering (a blank icon), make nothing again.
+        ENTRY.store(0, Ordering::SeqCst);
+        ICON_BUF.store(0, Ordering::SeqCst);
+        log("icon: our mip slot changed under us; the icon stays blank");
+        if r != 0 { set_changed(r); }
+        return;
     }
     art(image);
     let content = TEX.load(Ordering::SeqCst);
-    let t = ICON_TEX.load(Ordering::SeqCst); // stable texture, including while the menu remains open
     let record = if content == t { ICON_RECORD.load(Ordering::SeqCst) } else { view_record(content) };
     let left = VIEW_RECORD.load(Ordering::SeqCst);
     if left != 0 {
@@ -308,13 +370,6 @@ pub unsafe fn keep(image: usize) {
         VIEW_RECORD.store(now, Ordering::SeqCst);
         if now == 0 { log("icon: our texture's view changed under us; not writing to it again"); }
         else if now != left { log(&format!("icon: live view -> descriptor {record:#x} (content {content:#x})")); }
-    }
-    if e == 0 {
-        // the game's own texture (vi_icon_remove puts it back); not one of ours
-        if !ours(cur) { OLD_TEX.store(cur, Ordering::SeqCst); }
-        SLOT_ENTRY.store(ne, Ordering::SeqCst);
-        wq(ne, t);
-        log(&format!("icon: slot entry {ne:#x}: texture {cur:#x} -> ours {t:#x}"));
     }
 }
 
@@ -339,21 +394,26 @@ fn load_pixels(path: &std::path::Path) -> Result<Vec<u8>, String> {
         .ok_or_else(|| "built-in icon: no usable picture".to_string())
 }
 
-/// Prepare the pixels and point our row at The Vault's icon key; keep() creates the texture once its slot is loaded.
+/// Prepare the pixels and hook the wheel's lookups (our row already carries OWN_KEY: a blank icon until keep() publishes
+/// our slot).
+/// 1/2/8 = not there yet (lib.rs retries); anything else is final.
 #[no_mangle]
 pub unsafe extern "system" fn vi_icon_install(_: *const u64) -> u32 {
     if !crate::build_ok() { return 1; }
     let image = match crate::find_image() { Some((b, _)) => b, None => return 1 };
     let r = radio_object(image); if r == 0 { return 2; }
-    if ICON_BUF.load(Ordering::SeqCst) != 0 { log("icon: already installed or waiting for the wheel"); return 0; }
+    if ICON_BUF.load(Ordering::SeqCst) != 0 || !PATCHES.lock().map(|p| p.is_empty()).unwrap_or(false) {
+        log("icon: already installed"); return 0;
+    }
     let path = crate::our_dir().join("icon_rgba.bin");
     let data = match load_pixels(&path) { Ok(data) => data, Err(e) => { log(&format!("icon: {e}")); return 3; } };
     use sha2::{Digest, Sha256};
     log(&format!("icon: {} pixels SHA-256 {:x}", if path.is_file() { "override/fallback" } else { "built-in" }, Sha256::digest(&data)));
     // the title's thread-local block, as larp makes it before calling title code from its own threads
     tls_ready(image);
-    // our row must exist before anything is made, so a failed try leaves nothing behind (lib.rs retries 8)
-    let row = match our_row(r) { Some(x) => x, None => { log("icon: our UI row not found"); return 8; } };
+    // our row must be answered before anything is made, so a failed try leaves nothing behind (lib.rs retries 8)
+    if !crate::setup::row_in() { log("icon: our UI row is not in"); return 8; }
+    if lookup(image, OWN_KEY) != 0 { log(&format!("icon: the game knows our icon key {OWN_KEY:#x}; not installing")); return 10; }
     let buf = VirtualAlloc(std::ptr::null(), 0x40000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as usize;
     if buf == 0 { return 4; }
     std::ptr::copy_nonoverlapping(data.as_ptr(), buf as *mut u8, PIXELS);
@@ -369,30 +429,48 @@ pub unsafe extern "system" fn vi_icon_install(_: *const u64) -> u32 {
     }
     spare_used("desc (d3d)", &desc, DESC.len());
     if d3d[11] != 0x100 { log("icon: layout word is not 0x100 (linear); not creating"); return 9; }
+    // the hooks: they answer only once keep() has published our entry
+    IMAGE.store(image, Ordering::SeqCst);
+    let page = match hook::near_page(image) { Some(p) => p, None => { log("icon: no free page near the image"); return 5; } };
+    let mut at = page;
+    let hooked = hook::detour(&mut at, image + probe::FN_LOOKUP, &PRO_LOOKUP, lookup_hook as *const () as usize, true, &ORIG_LOOKUP, &PATCHES)
+        .and_then(|_| hook::detour(&mut at, image + FN_LOADED, &PRO_LOADED, loaded_hook as *const () as usize, true, &ORIG_LOADED, &PATCHES));
+    if let Err(e) = hooked {
+        let n = hook::undo_detours(&PATCHES);
+        log(&format!("icon: {e} ({n} hooks taken out again); no icon"));
+        return 6;
+    }
     ICON_BUF.store(buf, Ordering::SeqCst);
-    // our wheel row: The Vault's icon key (showing the row is what makes the game stream that icon in)
-    if rq(row + 8) != VAULT_ICON_KEY as usize { OLD_ROW_ICON.store(rq(row + 8), Ordering::SeqCst); }
-    wq(row + 8, VAULT_ICON_KEY as usize); set_changed(r);
-    log(&format!("icon: row {row:#x} icon key -> {VAULT_ICON_KEY:#x}"));
-    // the slot: now if The Vault's icon is already loaded (a reload mid-game), else as soon as it is
+    log(&format!("icon: hooks in; our row's icon key {OWN_KEY:#x} gets our slot once it is made"));
+    // the slot: now if the game's icons are already loaded (a reload mid-game), else as soon as they are
     keep(image);
-    if SLOT_ENTRY.load(Ordering::SeqCst) == 0 { log("icon: The Vault's icon not loaded yet; creating and swapping in ours once the wheel shows it"); }
+    if ENTRY.load(Ordering::SeqCst) == 0 { log("icon: the game's station icons are not loaded yet; our slot follows once they are"); }
     0
 }
 
-/// Undo the swap (the texture itself stays; nothing frees it).
+/// Undo: the hooks stop answering, then come out (our row's key is unknown again: a blank icon; on an unload setup.rs
+/// takes our row out first). Our page, slot and textures stay: the game may still hold the entry's address or our
+/// texture.
+/// Live calls only (the export, or DllMain on FreeLibrary, where inject.py unload has stopped our threads first): it
+/// waits for a running keep() to finish, and takes PATCHES, either of which a thread killed at process exit could hold.
 #[no_mangle]
 pub unsafe extern "system" fn vi_icon_remove(_: *const u64) -> u32 {
     // never installed (icon decoding failed, or start-up stopped early, e.g. on another game build): touch nothing
-    if TEX.load(Ordering::SeqCst) == 0 && SLOT_ENTRY.load(Ordering::SeqCst) == 0 && OLD_ROW_ICON.load(Ordering::SeqCst) == 0 { return 0; }
-    let image = match crate::find_image() { Some((b, _)) => b, None => return 1 };
-    let r = radio_object(image); if r == 0 { return 2; }
-    let display = ICON_TEX.load(Ordering::SeqCst);
-    if display != 0 { steer_view(rq(display + 0x28), VIEW_RECORD.load(Ordering::SeqCst), ICON_RECORD.load(Ordering::SeqCst)); }
-    let e = SLOT_ENTRY.swap(0, Ordering::SeqCst);
-    if e != 0 { wq(e, OLD_TEX.load(Ordering::SeqCst)); }
-    if let Some(row) = our_row(r) { let old = OLD_ROW_ICON.load(Ordering::SeqCst); if old != 0 { wq(row + 8, old); set_changed(r); } }
-    log("icon: removed (slot + row restored)");
+    if PATCHES.lock().map(|p| p.is_empty()).unwrap_or(true) { return 0; }
+    let _g = KEEP.lock().unwrap_or_else(|p| p.into_inner());
+    // the game parts only where they can still be found; the hooks come out in any case (this DLL may be unloading)
+    let r = crate::find_image().map(|(b, _)| radio_object(b)).unwrap_or(0);
+    if r != 0 {
+        let display = ICON_TEX.load(Ordering::SeqCst);
+        if display != 0 { steer_view(rq(display + 0x28), VIEW_RECORD.load(Ordering::SeqCst), ICON_RECORD.load(Ordering::SeqCst)); }
+    }
+    ENTRY.store(0, Ordering::SeqCst);
+    ICON_BUF.store(0, Ordering::SeqCst);
+    SLOT.store(0, Ordering::SeqCst);
+    VIEW_RECORD.store(0, Ordering::SeqCst);
+    let n = hook::undo_detours(&PATCHES);
+    if r != 0 { set_changed(r); } // the wheel redoes its rows: our key, unknown now
+    log(&format!("icon: removed ({n} hooks out; our slot and page stay)"));
     0
 }
 
@@ -401,14 +479,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_slot_the_game_let_go_of_is_noticed() {
-        let (entry, ours, theirs) = (0x10, 0x50, 0x99);
-        assert_eq!(let_go(0, None, 0), None, "nothing published yet");
-        assert_eq!(let_go(0, Some((entry, theirs)), ours), None, "the first swap is still to come");
-        assert_eq!(let_go(entry, Some((entry, ours)), ours), None, "ours is in place");
-        assert!(let_go(entry, None, ours).unwrap().contains("released"));
-        assert!(let_go(entry, Some((0x20, ours)), ours).unwrap().contains("moved"));
-        assert!(let_go(entry, Some((entry, theirs)), ours).unwrap().contains("put texture 0x99"));
+    fn only_the_wheels_sites_count() {
+        IMAGE.store(0x1_4000_0000, Ordering::SeqCst);
+        assert!(called_from(0x1_4000_0000 + 0x15be97c, &LOOKUP_SITES));
+        assert!(called_from(0x1_4000_0000 + 0x22cad08, &LOADED_SITES));
+        assert!(!called_from(0x1_4000_0000 + 0x15be97d, &LOOKUP_SITES), "one byte off");
+        assert!(!called_from(0x15be97c, &LOOKUP_SITES), "below the image: wraps, never matches");
+        assert!(!called_from(0x1_4000_0000 + 0x13b88dc, &LOOKUP_SITES), "a loaded-check site is not a lookup site");
+    }
+
+    #[test]
+    fn our_slot_is_checked_as_left() {
+        let mut s = [0u8; 16];
+        let a = s.as_mut_ptr() as usize;
+        unsafe {
+            wq(a, 0x1234);
+            core::ptr::write_unaligned((a + 8) as *mut u32, 1);
+            assert!(slot_intact(a, 0x1234));
+            assert!(!slot_intact(a, 0x9999), "another texture");
+            core::ptr::write_unaligned((a + 8) as *mut u32, 0);
+            assert!(!slot_intact(a, 0x1234), "refs gone");
+            core::ptr::write_unaligned((a + 8) as *mut u32, 0x0005_0001);
+            assert!(!slot_intact(a, 0x1234), "on the free list");
+            assert!(!slot_intact(0, 0x1234), "removed: never read");
+        }
     }
 
     #[test]
@@ -428,36 +522,6 @@ mod tests {
             assert_eq!(view[3], theirs);
             assert_eq!(steer_view(0, ours, cover), 0, "no view");
         }
-    }
-
-    #[test]
-    fn forgetting_drops_every_texture_and_shows_the_cover_again() {
-        let shown: Vec<u8> = (0..PIXELS).map(|i| i as u8).collect();
-        let older = vec![7u8; PIXELS];
-        ICON_TEX.store(0x50, Ordering::SeqCst);
-        TEX.store(0x60, Ordering::SeqCst);
-        ICON_RECORD.store(0x70, Ordering::SeqCst);
-        VIEW_RECORD.store(0x90, Ordering::SeqCst);
-        SLOT_ENTRY.store(0x10, Ordering::SeqCst);
-        OURS.lock().unwrap().extend([0x50, 0x60, 0x80]);
-        {
-            let mut a = ART.lock().unwrap();
-            a.want = None;
-            a.shown = Some(2);
-            a.covers = vec![Cover { hash: 1, buf: older.as_ptr() as usize, tex: 0x80, used: 1 },
-                            Cover { hash: 2, buf: shown.as_ptr() as usize, tex: 0x60, used: 2 }];
-        }
-        unsafe { forget_textures(); }
-        assert_eq!([&ICON_TEX, &TEX, &ICON_RECORD, &VIEW_RECORD, &SLOT_ENTRY].map(|s| s.load(Ordering::SeqCst)), [0; 5]);
-        assert!(!ours(0x50) && !ours(0x60) && !ours(0x80), "the game may reuse those addresses");
-        let mut a = ART.lock().unwrap();
-        assert_eq!(a.shown, None);
-        assert!(a.covers.iter().all(|c| c.tex == 0 && c.hash == 0), "no cover texture is used again");
-        assert_eq!(a.covers.len(), 2, "their buffers stay for the next covers");
-        assert!(a.want == Some(Some((2, shown.clone()))), "the cover on the wheel goes up again");
-        // as a fresh DLL has them (the buffers above are this test's)
-        a.want = None;
-        a.covers.clear();
     }
 
     #[test]
