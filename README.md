@@ -112,8 +112,8 @@ songs can move on unheard.
 
 **Continuous playback:** with `continuous_playback = true` in `vi_radio.toml`, the station behaves like the game's
 own: once you have tuned to it, Spotify never pauses for you leaving it. It plays on unheard while you're on another
-station or out of the car, and coming back you hear whatever is playing now. When the game exits, Spotify is paused
-(unless it was already playing before the station took it and `pause_on_start = false`). While the game runs,
+station or out of the car, and coming back you hear whatever is playing now. When the game window is closed, Spotify is
+paused (unless it was already playing before the station took it and `pause_on_start = false`). While the game runs,
 Spotify then plays only through the station.
 
 **Album cover:** `album_art = true` in `vi_radio.toml` shows the cover of the song that's playing as the station's icon
@@ -174,9 +174,14 @@ media controls and the Windows Spotify app.
   the dance, and the audio of that one station. No game file is changed, and nothing is left behind when the game
   closes.
 * **Spotify's volume in the Windows volume mixer**: while the station plays, Spotify's own output is turned down to
-  -80 dB, so you only hear it through the game, and it is put back when you tune away or close the game. The old
-  volume is kept in `vi_radio_spotify_volume.txt` until then, so after a crash the next start puts it back (or raise
-  Spotify in the volume mixer yourself).
+  -80 dB, so you only hear it through the game, and it is put back when you tune away or close the game window. The old
+  volume is kept in `vi_radio_spotify_volume.txt` until then. If the game ends any other way (a crash, "End process", a
+  restart from the game's own menu), or Spotify has no sound output at that moment, the next game start puts it back (or
+  raise Spotify in the volume mixer yourself).
+* **The game window's messages**, read-only: it watches the thread that owns the game window for the window being closed
+  (two Windows message hooks on that one thread; nothing in other programs). While Spotify is turned down, the close
+  waits about half a second, so Spotify can be paused and get its volume back first. A console handler does the same
+  when the console the game was started from is closed or gets Ctrl+C.
 * **Spotify's sound**: it records what Spotify plays, using Windows' per-app audio capture (Spotify's own process only,
   never your microphone or any other app), to play it through the station and to follow its beat for the dancing. Some
   antivirus programs, Kaspersky for one, count any audio recording as microphone access, so they may ask whether the

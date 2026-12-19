@@ -12,8 +12,8 @@
 //!   GRACE, so a short gap (the game briefly not playing it, scrolling away and back on the wheel) is bridged and
 //!   coming back is instant; then it is paused and its volume put back. The game state is checked every 50 ms.
 //! - `continuous_playback = true` in vi_radio.toml (issue #20): once the station has played, Spotify never pauses for
-//!   leaving it; it plays on lowered (heard nowhere) like a live station, until the game exits. The exit guard
-//!   (inject.rs) pauses it then, before its volume comes back, unless it is to be handed back playing (below).
+//!   leaving it; it plays on lowered (heard nowhere) like a live station, until the game window is closed. Then
+//!   close.rs pauses it and puts its volume back, unless it is to be handed back playing (below).
 //! - Spotify already playing on the PC when the game world loads: paused once (`pause_on_start`, the default), so it
 //!   only plays through the station. With `pause_on_start = false` in vi_radio.toml it is left alone, and a Spotify
 //!   that was playing before the station took it is handed back playing (after HANDBACK_GRACE) when the player leaves.
@@ -65,6 +65,7 @@ pub unsafe extern "system" fn vi_link_stop(_: *const u64) -> u32 {
     }
     std::thread::sleep(Duration::from_millis(100)); // its last instructions after clearing RUNNING
     if !crate::update::stop() { return 1; }
+    if !crate::close::stop() { return 1; }
     if !crate::files::stop() { return 1; }
     if !crate::pad::stop() { return 1; }
     if !crate::beat::stop() { return 1; }
@@ -321,7 +322,7 @@ fn want_now() -> bool {
     let (now, prev) = (uptime_ms(), TICK_AT_MS.load(Ordering::Relaxed));
     let own_at = own_credit(by_radio || wheel_ours, other || away, plays, OWN_AT_MS.load(Ordering::Relaxed), prev, now);
     let own = own_alive(own_at, prev, now);
-    by_radio || game_counts(plays, own, WORLD_RADIOS.load(Ordering::Relaxed))
+    (by_radio || game_counts(plays, own, WORLD_RADIOS.load(Ordering::Relaxed))) && !crate::close::closing()
 }
 
 impl Link {
@@ -382,7 +383,9 @@ impl Link {
         TICK_AT_MS.store(now, Ordering::Relaxed);
         let own = plays && own_alive(own_at, prev, now);
         let by_game = game_counts(plays, own, WORLD_RADIOS.load(Ordering::Relaxed));
-        let want = by_radio || by_game;
+        // the game window is closing (close.rs): the station is over, Spotify is neither lowered nor asked to play, and
+        // if it plays for the station it is paused below, without the grace
+        let want = (by_radio || by_game) && !crate::close::closing();
         let skips = crate::pad::take(); // controller presses (pad.rs): acted on below, or dropped
         // Lower Spotify only while a started capture can feed the game; errors/restarters restore desktop output.
         let inj = crate::inject::installed() && crate::beat::available();
@@ -390,7 +393,7 @@ impl Link {
         // just left our station: Spotify plays on, lowered (only through the game; without the hook it would be heard)
         let grace_len = if self.was_playing && !self.pause_on_start { HANDBACK_GRACE } else { GRACE };
         // continuous_playback: the grace never ends (only a capture that can no longer feed the game, !inj, ends it)
-        let grace = inj && !want && self.ours_playing
+        let grace = inj && !crate::close::closing() && !want && self.ours_playing
             && (self.continuous || self.left_at.map(|t| t.elapsed() < grace_len).unwrap_or(false));
         self.last_want = want;
         // item 3: Spotify through the game while our station plays (lowers / restores Spotify's own output)

@@ -36,6 +36,7 @@ pub mod diag;
 pub mod files;
 pub mod art;
 pub mod update;
+pub mod close;
 pub mod pad;
 mod hidpad;
 
@@ -85,8 +86,8 @@ pub fn our_path() -> std::path::PathBuf {
     std::path::PathBuf::from(String::from_utf16_lossy(&buf[..n]))
 }
 
-/// The process we are loaded into is rundll32 (the exit guard of inject.rs or the updater's box helper, which only need
-/// the vi_guard / vi_box export and must not start anything). Any other host is a game runtime (larp.exe, or whatever loads .asi files).
+/// The process we are loaded into is rundll32 (the updater's box helper, which only needs the vi_box export and must not
+/// start anything). Any other host is a game runtime (larp.exe, or whatever loads .asi files).
 fn host_is_rundll32() -> bool {
     let mut buf = [0u16; 1024];
     let n = unsafe { GetModuleFileNameW(std::ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
@@ -222,7 +223,7 @@ fn retry<T>(what: &str, tries: u32, secs: u64, mut f: impl FnMut() -> Result<T, 
 }
 
 /// A bug of ours that panics is logged, and ends only the thread it happened on: the background threads (std threads:
-/// link, files, update) and the start-up thread (main_thread catches it) stop, the game goes on; the beat capture
+/// link, files, update, close) and the start-up thread (main_thread catches it) stop, the game goes on; the beat capture
 /// restarts a few times first (beat.rs run), and the link thread puts Spotify's volume back (inject.rs). Release builds
 /// unwind for this (Cargo.toml); with panic = "abort" up to v0.3.1 any such slip ended the whole game, without a larp
 /// crash report (v0.3.1: the beat thread, after a long session). A panic inside a game hook still ends the game: it
@@ -348,6 +349,8 @@ fn start_up() -> u32 { unsafe {
     // step 5: the Spotify link (play/pause by station, song text, dance gate), in-process. Also without the song text:
     // before v0.3.2-rc.4 a failed songs::install (another mod's hook in the way, issues #8/#10) left the station silent
     link::start();
+    // Spotify's volume back when the game window is closed (close.rs)
+    close::start();
     // self-update from GitHub releases (installed copies only, see update.rs)
     update::start();
     // from here on: our icon slot (made once the game's station icons are loaded) and the covers in it, until an unload
