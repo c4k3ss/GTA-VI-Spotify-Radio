@@ -31,8 +31,6 @@ const NO_TEXT: u32 = 0xa4cb4487;
 const ROW_SIZE: usize = 0x18;
 
 pub static CLONE: AtomicUsize = AtomicUsize::new(0);
-/// The template station (VCRR) the clone was made from.
-pub static TEMPLATE_AT: AtomicUsize = AtomicUsize::new(0);
 /// Our row (in a page of ours, never freed: the wheel copies from it, it never keeps the address, but nothing dangles
 /// either way).
 static ROW: AtomicUsize = AtomicUsize::new(0);
@@ -69,7 +67,6 @@ pub unsafe fn ui_ready(r: usize) -> bool {
 
 /// Clone the template into a fresh page and insert it at the end of the wheel. Returns the clone address.
 pub unsafe fn add_station(r: usize) -> Result<usize, String> {
-    if let Some((_, t)) = find_in_list(r, TEMPLATE) { TEMPLATE_AT.store(t, Ordering::SeqCst); }
     if let Some((i, s)) = find_in_list(r, RC_HASH) { CLONE.store(s, Ordering::SeqCst); log(&format!("custom station already in the list at {i} ({s:#x})")); return Ok(s); }
     let (ti, tpl) = find_in_list(r, TEMPLATE).ok_or("template station (VCRR) not in the list")?;
     let ok = rq(tpl) == tpl && rq(tpl + 0x18) == tpl + 0x20 && rq(tpl + 0x190) == tpl + 0x198 && rq(tpl + 0x268) == tpl + 0x270;

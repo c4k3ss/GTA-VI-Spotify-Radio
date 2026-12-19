@@ -381,14 +381,6 @@ fn load_pixels(path: &std::path::Path) -> Result<Vec<u8>, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
         Err(e) => log(&format!("icon: {}: {e}; using built-in icon", path.display())),
     }
-    #[cfg(feature = "linux-proton")]
-    {
-        // Wine/Proton does not provide the WinRT image decoder used below.
-        // The build script decodes the same embedded PNG on the Linux host.
-        let pixels = include_bytes!(concat!(env!("OUT_DIR"), "/icon_rgba.bin"));
-        return Ok(pixels.to_vec());
-    }
-    #[cfg(not(feature = "linux-proton"))]
     crate::art::decode_icon(include_bytes!("../../assets/icon.png"))
         .map_err(|e| format!("built-in icon: {e}"))?
         .ok_or_else(|| "built-in icon: no usable picture".to_string())
