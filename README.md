@@ -28,7 +28,8 @@
 > See [Linux setup and limitations](tools/linux/README.md).
 > This branch rebases the Linux changes onto **v0.3.3**. The player confirmed
 > it working on CachyOS/LarpCity on 2026-12-19; logs show audio, metadata,
-> the new icon slot and album covers. No new binary release yet.
+> the new icon slot and album covers. Download the `linux-proton-v0.3.3.1`
+> release for this version.
 > The Linux build embeds the icon as RGBA
 > to bypass Proton's WinRT decoder and supports covers when `album_art = true`.
 > The Windows-specific features described below do not all apply to this build.

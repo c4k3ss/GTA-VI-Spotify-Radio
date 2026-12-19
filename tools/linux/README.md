@@ -10,8 +10,8 @@ release does not include this.
 The player confirmed **v0.3.3 working in-game on CachyOS/LarpCity** on
 2026-12-19. The session log records the new icon slot, song metadata, cover
 textures and PipeWire audio with nonzero peaks. This is an initial test, not
-validation of every feature or runner. No v0.3.3 binary release yet; the
-published v0.3.2 preview remains the previous binary.
+validation of every feature or runner. Download `linux-proton-v0.3.3.1`
+for this version; the v0.3.2 preview is retained only as an older fallback.
 See the [local rebase/build report](../../docs/linux-proton-v0.3.3-rebase.md)
 for exact validation commands and conflict decisions.
 
