@@ -10,6 +10,7 @@
 !/docs/
 /docs/*
 !/docs/images/
+!/docs/linux-proton-v0.3.3-rebase.md
 !/.github/
 
 !/asi/

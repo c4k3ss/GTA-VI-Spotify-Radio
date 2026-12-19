@@ -26,11 +26,11 @@
 > save-mount/session-lock rules. Download the [Linux/Proton release](https://github.com/vantajem/GTA-VI-Spotify-Radio-Linux/releases),
 > not the Windows release linked below, or build the opt-in feature from this branch.
 > See [Linux setup and limitations](tools/linux/README.md).
-> The station and in-car audio work on the tested LarpCity setup, but the
-> Linux build embeds the icon as RGBA to bypass Proton's WinRT decoder, and
-> supports covers when `album_art = true`. The wheel icon and changing covers
-> were confirmed in-game on LarpCity. The Windows-specific features described
-> below do not all apply to this build.
+> This branch rebases the Linux changes onto **v0.3.3**; it is not a new
+> published release and has **not been tested in-game**. The v0.3.2 preview's
+> LarpCity tests are historical only. The Linux build embeds the icon as RGBA
+> to bypass Proton's WinRT decoder and supports covers when `album_art = true`.
+> The Windows-specific features described below do not all apply to this build.
 
 ## Features
 
@@ -178,11 +178,13 @@ with your `vi_radio.log`. A working run helps as much as a broken one. The first
 version gets a row here, with your GitHub name and a link to your report.
 
 **Linux / Proton (experimental fork):** [Build and install the self-starting MPRIS/PipeWire bridge](tools/linux/README.md).
-In-car audio and station controls were confirmed on CachyOS with LarpCity v1.3.1-linux,
-ViceHook, Proton Experimental and the native Spotify desktop client. No separate Python
+In the historical v0.3.2 preview, in-car audio and station controls were confirmed on
+CachyOS with LarpCity v1.3.1-linux, ViceHook, Proton Experimental and the native Spotify
+desktop client. No separate Python
 helper or wrapper is needed; a game launcher may still be needed for LarpCity and shared
 saves. The default build still uses Windows media controls. The wheel icon and
-changing album covers were confirmed on this LarpCity setup; see the Linux instructions.
+changing album covers were confirmed on that v0.3.2 LarpCity setup.
+The v0.3.3 Linux rebase needs fresh game testing; see the Linux instructions.
 
 ## What It Touches
 

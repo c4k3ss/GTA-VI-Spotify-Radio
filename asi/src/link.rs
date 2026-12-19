@@ -311,6 +311,10 @@ fn game_plays_us() -> bool {
 fn pipewire(dir: &std::path::Path) {
     let config=std::fs::read_to_string(crate::our_dir().join("vi_radio.toml")).unwrap_or_default();
     let album_art=toml_bool(&config,"album_art").unwrap_or(false);
+    if let Some(db) = volume_db(&config) {
+        crate::inject::set_volume_db(db);
+        log(&format!("link: volume_db = {db:+.1} (Linux game mixer output)"));
+    }
     WORLD_RADIOS.store(toml_bool(&config,"world_radios").unwrap_or(false), Ordering::Relaxed);
     if toml_bool(&config,"controller_skip").unwrap_or(true) { crate::pad::start(); }
     let (mut next,mut prev)=(0u32,0u32);
@@ -324,6 +328,7 @@ fn pipewire(dir: &std::path::Path) {
     let tmp=dir.join("request.tmp");
     log("link: Linux MPRIS controller ready");
     while !STOP.load(Ordering::SeqCst) {
+        crate::songs::report();
         let want=check_station(true);
         if want { left=None; }
         else if active && left.is_none() {left=Some(Instant::now());}
@@ -412,15 +417,18 @@ fn check_station(commit: bool) -> bool {
     let (cur, on) = (unsafe { player_station(image, r) }, radio_on(r));
     let by_radio = on && cur == clone;
     let other = on && cur != 0 && cur != clone;
-    let (wheel_ours, wheel_other) = wheel_since(crate::songs::WHEEL.load(Ordering::Relaxed), WHEEL_TAKEN.load(Ordering::Relaxed));
-    let away = tuned_away(by_radio, wheel_ours, wheel_other, WHEEL_AWAY.load(Ordering::Relaxed))
-        && own_by_wheel(by_radio, wheel_ours, OWN_BY_WHEEL.load(Ordering::Relaxed));
+    // Commit exactly the observation used below. A second WHEEL load could consume a
+    // newer event without ever applying it (the game's script thread publishes it).
+    let w = crate::songs::WHEEL.load(Ordering::Relaxed);
+    let (wheel_ours, wheel_other) = wheel_since(w, WHEEL_TAKEN.load(Ordering::Relaxed));
+    let away = tuned_away(by_radio, wheel_ours, wheel_other, WHEEL_AWAY.load(Ordering::Relaxed));
+    let by_wheel = own_by_wheel(by_radio, wheel_ours, OWN_BY_WHEEL.load(Ordering::Relaxed));
     let (now, prev) = (uptime_ms(), TICK_AT_MS.load(Ordering::Relaxed));
-    let own_at = own_credit(by_radio || wheel_ours, other || away, plays, OWN_AT_MS.load(Ordering::Relaxed), prev, now);
+    let own_at = own_credit(by_radio || wheel_ours, other || (away && by_wheel), plays, OWN_AT_MS.load(Ordering::Relaxed), prev, now);
     if commit {
-        WHEEL_TAKEN.store(crate::songs::WHEEL.load(Ordering::Relaxed), Ordering::Relaxed);
-        WHEEL_AWAY.store(tuned_away(by_radio, wheel_ours, wheel_other, WHEEL_AWAY.load(Ordering::Relaxed)), Ordering::Relaxed);
-        OWN_BY_WHEEL.store(own_by_wheel(by_radio, wheel_ours, OWN_BY_WHEEL.load(Ordering::Relaxed)), Ordering::Relaxed);
+        WHEEL_TAKEN.store(w, Ordering::Relaxed);
+        WHEEL_AWAY.store(away, Ordering::Relaxed);
+        OWN_BY_WHEEL.store(by_wheel, Ordering::Relaxed);
         OWN_AT_MS.store(own_at,Ordering::Relaxed);
         TICK_AT_MS.store(now,Ordering::Relaxed);
     }
