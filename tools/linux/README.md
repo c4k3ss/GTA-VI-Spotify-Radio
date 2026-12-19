@@ -7,11 +7,11 @@ automatically through Wine when the ASI loads. Under Steam Runtime it uses
 No Python launcher wrapper or PyGObject is required. The upstream Windows
 release does not include this.
 
-This is a local source rebase, not a new published Linux release. **v0.3.3 has
-not been tested in-game on Linux/Proton.** The published v0.3.2 preview and its
-test results below are historical; they do not establish compatibility for this
-branch. Upstream's new station row/icon slot, song lookup hooks and audio
-changes need fresh game testing.
+The player confirmed **v0.3.3 working in-game on CachyOS/LarpCity** on
+2026-12-19. The session log records the new icon slot, song metadata, cover
+textures and PipeWire audio with nonzero peaks. This is an initial test, not
+validation of every feature or runner. No v0.3.3 binary release yet; the
+published v0.3.2 preview remains the previous binary.
 See the [local rebase/build report](../../docs/linux-proton-v0.3.3-rebase.md)
 for exact validation commands and conflict decisions.
 
@@ -122,7 +122,7 @@ owned icon slot are retained; no donor row or Vault icon slot is restored.
 Windows-only: the Linux helper retains its pause-on-connect and five-second
 tune-away grace behavior. Self-update remains disabled for `linux-proton`.
 
-Before any v0.3.3 Linux compatibility claim, manually test ASI/helper startup,
+For broader v0.3.3 validation, manually test ASI/helper startup,
 wheel name/icon and other stations, song/artist updates, tune-in/out and car exit,
 house/world radios, controller skip, in-game audio levels/beat tracking,
 rapid cover changes, save/world reloads, helper failure recovery and normal

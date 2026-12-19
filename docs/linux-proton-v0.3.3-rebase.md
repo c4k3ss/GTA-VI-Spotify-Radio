@@ -1,7 +1,7 @@
 # Local Linux/Proton v0.3.3 rebase
 
-Date: 2026-12-19. This is source/build validation, **not game compatibility
-validation** and not a published release.
+Date: 2026-12-19. Initial source/build report, followed by a player-confirmed
+game test below. No new binary release.
 
 ## Branches and replay
 
@@ -102,4 +102,25 @@ Nothing was installed, pushed, force-updated, tagged or released.
 - Save/world reloads and icon-slot lifetime.
 - Helper/MPRIS failure, heartbeat timeout, normal unload/exit and desktop-output restoration.
 
-No game was launched. No v0.3.3 Linux/Proton compatibility claim is made.
+The rebase/build phase did not launch the game.
+
+## Subsequent LarpCity game test — 2026-12-19
+
+With the game closed, the built ASI was installed after backing up the old
+ASI/config to `~/Projects/vi-radio-pre-v033-20261219-qLsvF2/`.
+Configuration was preserved. Installed SHA-256:
+`898a64f97fd369769f0f9ff3859cf4d8a3637e5d0dd20adcfe66e1f39954dc63`.
+
+The player reported it working. Session `vi_radio.log` records:
+
+```text
+91093 icon: texture 0x971889ae0 over pixels 0x62530000 in our slot 0x98d
+91361 link: album cover -> token 2
+91361 icon: cover -> texture 0x9727ea720 (buffer 0)
+91366 PipeWire: packets=251 peak=0.966
+```
+
+This supports initial audio/icon/metadata/cover operation on the player's
+CachyOS/LarpCity/Proton setup. It does not establish the remaining reload,
+controller, world-radio, recovery, volume calibration or long-session tests,
+nor pengVin compatibility.

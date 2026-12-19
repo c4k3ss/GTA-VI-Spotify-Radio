@@ -26,9 +26,10 @@
 > save-mount/session-lock rules. Download the [Linux/Proton release](https://github.com/vantajem/GTA-VI-Spotify-Radio-Linux/releases),
 > not the Windows release linked below, or build the opt-in feature from this branch.
 > See [Linux setup and limitations](tools/linux/README.md).
-> This branch rebases the Linux changes onto **v0.3.3**; it is not a new
-> published release and has **not been tested in-game**. The v0.3.2 preview's
-> LarpCity tests are historical only. The Linux build embeds the icon as RGBA
+> This branch rebases the Linux changes onto **v0.3.3**. The player confirmed
+> it working on CachyOS/LarpCity on 2026-12-19; logs show audio, metadata,
+> the new icon slot and album covers. No new binary release yet.
+> The Linux build embeds the icon as RGBA
 > to bypass Proton's WinRT decoder and supports covers when `album_art = true`.
 > The Windows-specific features described below do not all apply to this build.
 
@@ -184,7 +185,7 @@ desktop client. No separate Python
 helper or wrapper is needed; a game launcher may still be needed for LarpCity and shared
 saves. The default build still uses Windows media controls. The wheel icon and
 changing album covers were confirmed on that v0.3.2 LarpCity setup.
-The v0.3.3 Linux rebase needs fresh game testing; see the Linux instructions.
+The v0.3.3 Linux rebase has an initial player-confirmed LarpCity test; see the Linux instructions for remaining tests.
 
 ## What It Touches
 
