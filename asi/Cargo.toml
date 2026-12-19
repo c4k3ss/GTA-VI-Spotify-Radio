@@ -1,6 +1,6 @@
 [package]
 name = "vi_radio"
-version = "0.3.3-rc.3"
+version = "0.3.3"
 edition = "2021"
 description = "A Spotify station on GTA VI's radio wheel (Xbox build 1.0.2.1 under larp), played through the game's own audio"
 license = "MIT"
