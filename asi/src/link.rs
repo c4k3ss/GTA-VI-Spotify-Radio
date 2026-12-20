@@ -1078,6 +1078,21 @@ mod tests {
     }
 
     #[test]
+    fn auto_priority_when_two_play_is_spotify_spotifast_apple_music_deezer() {
+        use super::{choose_auto, Player::*};
+        let order = [Spotify, Spotifast, AppleMusic, Deezer];
+        for (i, &a) in order.iter().enumerate() {
+            for &b in &order[i + 1..] {
+                let mut playing = [false; 4];
+                playing[a.index()] = true; playing[b.index()] = true;
+                for current in [None, Some(a), Some(b)] { // whoever was followed before, the higher one wins
+                    assert_eq!(choose_auto(&[a, b], &playing, current), Some(a), "{a:?} over {b:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn repeat_cycles_off_album_song_off() {
         use super::{next_repeat, repeat_name, MediaPlaybackAutoRepeatMode as M};
         assert_eq!(next_repeat(M::None), M::List);
