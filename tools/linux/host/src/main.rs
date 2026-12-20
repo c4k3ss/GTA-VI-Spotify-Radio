@@ -21,6 +21,13 @@ use zbus::{
     zvariant::{OwnedObjectPath, OwnedValue},
 };
 
+#[allow(dead_code)]
+#[path = "../../../../asi/src/linux_pause.rs"]
+mod pause_policy;
+use pause_policy::{Action, Playback};
+mod handoff;
+use handoff::{Handoff, Step};
+
 const PLAYER: &str = "org.mpris.MediaPlayer2.Player";
 const DEST: &str = "org.mpris.MediaPlayer2.spotify";
 const OBJECT: &str = "/org/mpris/MediaPlayer2";
@@ -225,15 +232,54 @@ impl Drop for Art {
 }
 
 fn pactl(args: &[&str]) -> io::Result<String> {
-    let output = Command::new("pactl").args(args).output()?;
-    if !output.status.success() {
+    #[cfg(test)]
+    if let Some(result) = handoff_tests::mock_pactl(args) {
+        return result;
+    }
+    let mut child = Command::new("pactl")
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    // Drain both pipes while waiting, including large JSON stream lists.
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let out = thread::spawn(move || {
+        let mut b = Vec::new();
+        stdout.read_to_end(&mut b).map(|_| b)
+    });
+    let err = thread::spawn(move || {
+        let mut b = Vec::new();
+        stderr.read_to_end(&mut b).map(|_| b)
+    });
+    let deadline = Instant::now() + Duration::from_millis(600);
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break Some(status);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        thread::sleep(Duration::from_millis(5));
+    };
+    let stdout = out
+        .join()
+        .map_err(|_| io::Error::other("pactl stdout reader failed"))??;
+    let stderr = err
+        .join()
+        .map_err(|_| io::Error::other("pactl stderr reader failed"))??;
+    let status =
+        status.ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "pactl timed out"))?;
+    if !status.success() {
         return Err(io::Error::other(format!(
             "pactl {}: {}",
             args.join(" "),
-            String::from_utf8_lossy(&output.stderr).trim()
+            String::from_utf8_lossy(&stderr).trim()
         )));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    Ok(String::from_utf8_lossy(&stdout).trim().to_owned())
 }
 
 fn objects(kind: &str) -> io::Result<Vec<Value>> {
@@ -241,23 +287,32 @@ fn objects(kind: &str) -> io::Result<Vec<Value>> {
     serde_json::from_str(&json).map_err(io::Error::other)
 }
 
+fn index(value: &Value) -> Option<u32> {
+    value
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .or_else(|| value.as_str()?.parse().ok())
+}
+
+fn spotify(stream: &Value) -> bool {
+    ["application.process.binary", "application.name"]
+        .iter()
+        .any(|key| {
+            stream["properties"][*key]
+                .as_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case("spotify"))
+        })
+}
+
 fn streams() -> io::Result<HashMap<u32, u32>> {
     let mut result = HashMap::new();
     for stream in objects("sink-inputs")? {
-        let props = &stream["properties"];
-        if ["application.process.binary", "application.name"]
-            .iter()
-            .any(|key| {
-                props[*key]
-                    .as_str()
-                    .is_some_and(|name| name.eq_ignore_ascii_case("spotify"))
-            })
-        {
-            if let (Some(index), Some(sink)) = (stream["index"].as_u64(), stream["sink"].as_u64()) {
-                if let (Ok(index), Ok(sink)) = (u32::try_from(index), u32::try_from(sink)) {
-                    result.insert(index, sink);
-                }
-            }
+        if spotify(&stream) {
+            let at = index(&stream["index"])
+                .ok_or_else(|| io::Error::other("invalid Spotify stream index"))?;
+            let sink = index(&stream["sink"])
+                .ok_or_else(|| io::Error::other("invalid Spotify stream sink"))?;
+            result.insert(at, sink);
         }
     }
     Ok(result)
@@ -271,10 +326,19 @@ struct Audio {
     reader: Option<Child>,
     pump: Option<JoinHandle<()>>,
     last: Arc<AtomicU64>,
+    noise: Arc<AtomicU64>,
     started: Instant,
     routes: HashMap<u32, u32>,
     check: Instant,
     failed: bool,
+    // Only mutes applied by handback, with the expected desktop sink.
+    guarded: HashMap<u32, u32>,
+    handoff: Option<Handoff>,
+    pause_retry: Instant,
+    close_retry: Instant,
+    close_warned: bool,
+    startup_mutes: HashMap<u32, u32>,
+    last_output: Option<u32>,
 }
 
 impl Audio {
@@ -295,31 +359,66 @@ impl Audio {
             reader: None,
             pump: None,
             last: Arc::new(AtomicU64::new(0)),
+            noise: Arc::new(AtomicU64::new(0)),
             started: Instant::now(),
             routes: HashMap::new(),
             check: Instant::now(),
             failed: false,
+            guarded: HashMap::new(),
+            handoff: None,
+            pause_retry: Instant::now(),
+            close_retry: Instant::now(),
+            close_warned: false,
+            startup_mutes: HashMap::new(),
+            last_output: None,
         })
     }
 
     fn start(&mut self) -> io::Result<()> {
-        let name = format!("sink_name={}", self.name);
-        self.module = Some(pactl(&[
-            "load-module",
-            "module-null-sink",
-            &name,
-            "rate=48000",
-            "channels=2",
-            "sink_properties=device.description=LarpSpotify",
-        ])?);
+        if self.module.is_none() {
+            let name = format!("sink_name={}", self.name);
+            self.module = Some(pactl(&[
+                "load-module",
+                "module-null-sink",
+                &name,
+                "rate=48000",
+                "channels=2",
+                "sink_properties=device.description=LarpSpotify",
+            ])?);
+        }
         let sink = objects("sinks")?
             .into_iter()
             .find(|s| s["name"] == self.name)
-            .and_then(|s| s["index"].as_u64())
-            .and_then(|n| u32::try_from(n).ok())
+            .and_then(|s| index(&s["index"]))
             .ok_or_else(|| io::Error::other("virtual output not found"))?;
         self.sink = Some(sink);
         self.ensure_not_default()?;
+        if !self.capture_alive() {
+            self.start_capture()?;
+        }
+        Ok(())
+    }
+
+    fn capture_alive(&mut self) -> bool {
+        #[cfg(test)]
+        if let Some(alive) = handoff_tests::mock_capture_alive() {
+            return alive;
+        }
+        self.reader
+            .as_mut()
+            .is_some_and(|r| r.try_wait().ok() == Some(None))
+            && self.started.elapsed().as_millis() as u64
+                <= self.last.load(Ordering::Relaxed).saturating_add(1501)
+    }
+
+    fn start_capture(&mut self) -> io::Result<()> {
+        self.stop_capture();
+        #[cfg(test)]
+        if handoff_tests::mock_start_capture() {
+            self.started = Instant::now();
+            self.last.store(1, Ordering::Relaxed);
+            return Ok(());
+        }
         let file = OpenOptions::new().read(true).write(true).open(&self.path)?;
         let mut ring = unsafe { MmapMut::map_mut(&file)? };
         let initial_seq = u32::from_le_bytes(ring[..4].try_into().expect("ring counter"));
@@ -343,12 +442,20 @@ impl Audio {
             .ok_or_else(|| io::Error::other("parec stdout unavailable"))?;
         self.started = Instant::now();
         self.last.store(0, Ordering::Relaxed);
+        self.noise.store(0, Ordering::Relaxed);
         let last = Arc::clone(&self.last);
+        let noise = Arc::clone(&self.noise);
         let started = self.started;
         self.pump = Some(thread::spawn(move || {
             let mut block = [0; BLOCK];
             let mut seq = initial_seq;
             while pipe.read_exact(&mut block).is_ok() {
+                if block.iter().any(|byte| *byte != 0) {
+                    noise.store(
+                        started.elapsed().as_millis().min(u64::MAX as u128) as u64 + 1,
+                        Ordering::Relaxed,
+                    );
+                }
                 let offset = 4 + (seq as usize % SLOTS) * BLOCK;
                 ring[offset..offset + BLOCK].copy_from_slice(&block);
                 seq = seq.wrapping_add(1);
@@ -371,10 +478,87 @@ impl Audio {
         }
     }
 
+    /// Acquire while muted, including a retained/corked input before Play.
+    /// During the short, volume-gated Play transaction only, tolerate Spotify
+    /// restoring its *known original* output. A different user output is never
+    /// overridden. Outside this transaction update() still rejects any move.
+    fn prepare_startup(&mut self, allow_original_restore: bool) -> io::Result<(bool, bool, bool)> {
+        self.start()?;
+        let sink = self
+            .sink
+            .ok_or_else(|| io::Error::other("missing virtual output"))?;
+        let current = objects("sink-inputs")?;
+        let mut found = false;
+        let mut moved = false;
+        for stream in current.iter().filter(|s| spotify(s)) {
+            let at =
+                index(&stream["index"]).ok_or_else(|| io::Error::other("invalid stream index"))?;
+            let output =
+                index(&stream["sink"]).ok_or_else(|| io::Error::other("invalid stream sink"))?;
+            let original = match self.routes.get(&at).copied() {
+                Some(original)
+                    if output == sink || allow_original_restore && output == original =>
+                {
+                    original
+                }
+                Some(_) => return Err(io::Error::other("startup output changed manually")),
+                None if output == sink => self
+                    .last_output
+                    .ok_or_else(|| io::Error::other("unowned Spotify input on virtual output"))?,
+                None => output,
+            };
+            let muted = stream["mute"]
+                .as_bool()
+                .ok_or_else(|| io::Error::other("missing stream mute state"))?;
+            found = true;
+            self.routes.insert(at, original);
+            self.last_output = Some(original);
+            if !muted {
+                self.startup_mutes.insert(at, original);
+                pactl(&["set-sink-input-mute", &at.to_string(), "1"])?;
+            }
+            if output != sink {
+                pactl(&["move-sink-input", &at.to_string(), &sink.to_string()])?;
+                moved = true;
+            }
+        }
+        let after = streams()?;
+        let ready = found
+            && !after.is_empty()
+            && after
+                .iter()
+                .all(|(at, output)| *output == sink && self.routes.contains_key(at));
+        if ready {
+            self.failed = false;
+        }
+        Ok((!found, ready, moved))
+    }
+
+    fn release_startup_mutes(&mut self) -> io::Result<()> {
+        let current = streams()?;
+        if current.is_empty()
+            || current
+                .iter()
+                .any(|(at, output)| Some(*output) != self.sink || !self.routes.contains_key(at))
+        {
+            return Err(io::Error::other("startup routing changed before unmute"));
+        }
+        for at in self.startup_mutes.keys() {
+            if current.get(at) == self.sink.as_ref() {
+                pactl(&["set-sink-input-mute", &at.to_string(), "0"])?;
+            }
+        }
+        self.startup_mutes.clear();
+        Ok(())
+    }
+
     fn update(&mut self, wanted: bool) -> bool {
         if !wanted {
-            self.close();
-            self.failed = false;
+            self.begin_handoff();
+            if self.handoff.is_none() {
+                self.close();
+                self.failed = false;
+            }
             return false;
         }
         if self.failed || Instant::now() < self.check {
@@ -384,21 +568,18 @@ impl Audio {
         let result = (|| -> io::Result<bool> {
             let current = streams()?;
             if current.is_empty() {
-                self.close();
+                // A corked Spotify can remove its stream and later recreate it.
+                // Do not unload an owned sink as a side effect of that gap.
                 return Ok(false);
             }
             if self.module.is_none() {
                 self.start()?;
             }
             self.ensure_not_default()?;
-            if self
-                .reader
-                .as_mut()
-                .is_some_and(|r| r.try_wait().ok().flatten().is_some())
-                || self.started.elapsed().as_millis() as u64
-                    > self.last.load(Ordering::Relaxed).saturating_add(1501)
-            {
-                return Err(io::Error::other("monitor unavailable"));
+            if !self.capture_alive() {
+                // A retained sink is reusable. Restart only its monitor, never
+                // create another same-name module or abandon route ownership.
+                self.start_capture()?;
             }
             let sink = self
                 .sink
@@ -410,6 +591,7 @@ impl Audio {
                     }
                     pactl(&["move-sink-input", &index.to_string(), &sink.to_string()])?;
                     self.routes.insert(index, original);
+                    self.last_output = Some(original);
                     println!("VI Radio: Spotify → PipeWire → GTA");
                 }
             }
@@ -418,15 +600,16 @@ impl Audio {
         match result {
             Ok(active) => active,
             Err(error) => {
-                eprintln!("Spotify: falling back to desktop output: {error}");
-                self.close();
+                eprintln!("Spotify: retaining isolated output after routing failure: {error}");
                 self.failed = true;
                 false
             }
         }
     }
 
-    fn close(&mut self) {
+    fn stop_capture(&mut self) {
+        #[cfg(test)]
+        handoff_tests::mock_stop_capture();
         if let Some(mut reader) = self.reader.take() {
             let _ = reader.kill();
             let _ = reader.wait();
@@ -434,32 +617,188 @@ impl Audio {
         if let Some(pump) = self.pump.take() {
             let _ = pump.join();
         }
-        if let Some(module) = self.module.take() {
-            if let (Some(sink), Ok(current)) = (self.sink, streams()) {
-                for (index, original) in &self.routes {
-                    // Never override a stream subsequently moved by the user.
-                    if current.get(index) == Some(&sink) {
-                        if let Err(error) =
-                            pactl(&["move-sink-input", &index.to_string(), &original.to_string()])
-                        {
-                            eprintln!("Spotify: restoring output: {error}");
-                        }
+    }
+
+    fn close(&mut self) -> bool {
+        if Instant::now() < self.close_retry {
+            return false;
+        }
+        self.close_retry = Instant::now() + Duration::from_secs(1);
+        if let Some(module) = self.module.as_ref() {
+            // Unloading implicitly moves any remaining inputs to the desktop.
+            // Never use that as a fallback for a failed/partial handback.
+            match (self.sink, objects("sink-inputs")) {
+                (Some(sink), Ok(inputs))
+                    if !inputs
+                        .iter()
+                        .any(|s| index(&s["sink"]).is_none_or(|at| at == sink)) => {}
+                _ => {
+                    if !self.close_warned {
+                        eprintln!("Spotify: virtual output still occupied/unavailable; retaining capture for retry");
+                        self.close_warned = true;
                     }
+                    return false;
                 }
             }
-            if let Err(error) = pactl(&["unload-module", &module]) {
+            if let Err(error) = pactl(&["unload-module", module]) {
                 eprintln!("Spotify: unloading virtual output: {error}");
+                return false;
             }
+            self.module = None;
         }
+        self.stop_capture();
         self.routes.clear();
         self.sink = None;
         self.check = Instant::now();
+        self.close_warned = false;
+        true
+    }
+
+    fn begin_handoff(&mut self) {
+        if self.handoff.is_none() && (!self.routes.is_empty() || !self.guarded.is_empty()) {
+            self.handoff = Some(Handoff::new(self.started.elapsed()));
+            self.pause_retry = Instant::now();
+            println!("VI Radio: pausing Spotify before output handback");
+        }
+    }
+
+    /// Mute before moving, never after: moving itself may make Spotify resume.
+    /// Retain already-muted streams as muted and never undo a manual output move.
+    fn move_muted(&mut self) -> io::Result<()> {
+        let current = objects("sink-inputs")?;
+        for stream in current {
+            if !spotify(&stream) {
+                continue;
+            }
+            let Some(index) = index(&stream["index"]) else {
+                continue;
+            };
+            let Some(original) = self.routes.get(&index).copied() else {
+                continue;
+            };
+            if crate::index(&stream["sink"]) != self.sink {
+                if self.startup_mutes.remove(&index).is_some()
+                    && crate::index(&stream["sink"]) == Some(original)
+                {
+                    self.guarded.insert(index, original);
+                }
+                continue;
+            }
+            // Missing mute information is not permission to restore audibly.
+            let muted = stream["mute"]
+                .as_bool()
+                .ok_or_else(|| io::Error::other("missing stream mute state"))?;
+            if !muted {
+                self.guarded.insert(index, original);
+                pactl(&["set-sink-input-mute", &index.to_string(), "1"])?;
+            }
+            if self.startup_mutes.remove(&index).is_some() {
+                self.guarded.insert(index, original);
+            }
+            pactl(&["move-sink-input", &index.to_string(), &original.to_string()])?;
+        }
+        Ok(())
+    }
+
+    fn release_guards(&mut self) -> io::Result<()> {
+        let current = streams()?;
+        if self
+            .sink
+            .is_some_and(|sink| self.routes.keys().any(|at| current.get(at) == Some(&sink)))
+        {
+            return Err(io::Error::other(
+                "Spotify returned to private output before mute release",
+            ));
+        }
+        let mut done = Vec::new();
+        for (&index, &expected) in &self.guarded {
+            if current.get(&index) == Some(&expected) {
+                pactl(&["set-sink-input-mute", &index.to_string(), "0"])?;
+            }
+            done.push(index);
+        }
+        for index in done {
+            self.guarded.remove(&index);
+        }
+        Ok(())
+    }
+
+    fn handoff_tick(&mut self, player: Option<&Proxy<'_>>, paused: Option<bool>) -> io::Result<()> {
+        self.begin_handoff();
+        let Some(handoff) = self.handoff.as_mut() else {
+            // No owned stream: unloading an unused sink cannot expose Spotify.
+            if self.routes.is_empty() && self.guarded.is_empty() {
+                self.close();
+            }
+            return Ok(());
+        };
+        let now = self.started.elapsed();
+        let noise = Duration::from_millis(self.noise.load(Ordering::Relaxed));
+        let step = handoff.step(now, paused, now.saturating_sub(noise));
+        if handoff.warn_timeout(now) {
+            eprintln!("Spotify: handback did not settle; keeping owned output isolated/muted. \
+                Will recover after observed pause; manual recovery: pause Spotify, then choose output/unmute in mixer.");
+        }
+        if paused != Some(true) && Instant::now() >= self.pause_retry {
+            self.pause_retry = Instant::now() + Duration::from_secs(1);
+            if let Some(player) = player {
+                if let Err(error) = player.call_method("Pause", &()) {
+                    eprintln!("Spotify: handback pause failed (output retained): {error}");
+                }
+            }
+        }
+        match step {
+            Step::MoveMuted => {
+                self.move_muted()?;
+                self.handoff.as_mut().unwrap().moved(self.started.elapsed());
+                println!("VI Radio: output restored muted; checking for Spotify auto-resume");
+            }
+            Step::Release => {
+                let current = streams()?;
+                if self.sink.is_some_and(|sink| {
+                    self.routes
+                        .keys()
+                        .any(|index| current.get(index) == Some(&sink))
+                }) {
+                    // A move reply is not a routing observation. PipeWire may
+                    // still show the old sink, or Spotify may return to it.
+                    // Keep ownership/mutes/capture and retry before releasing.
+                    self.move_muted()?;
+                    self.handoff.as_mut().unwrap().moved(self.started.elapsed());
+                    return Ok(());
+                }
+                self.release_guards()?;
+                // All owned streams were moved while muted. close() must not
+                // perform a second, unguarded restore.
+                self.routes.clear();
+                self.handoff = None;
+                self.close();
+                self.failed = false;
+                println!("VI Radio: Spotify output handback settled");
+            }
+            Step::Wait => {}
+        }
+        Ok(())
     }
 }
 
 impl Drop for Audio {
     fn drop(&mut self) {
-        self.close();
+        if self.routes.is_empty() && self.guarded.is_empty() {
+            self.close();
+            // Runtime close retries retain capture; process teardown must not
+            // leave an orphan parec child if a foreign input keeps the sink.
+            self.stop_capture();
+        } else {
+            // Never unload an unresolved sink: PulseAudio would automatically
+            // move its still-playing inputs to the default output.
+            self.stop_capture();
+            eprintln!(
+                "Spotify: leaving unresolved output isolated/muted for manual recovery \
+                (sink {}, module {:?}); pause Spotify before changing output/unmuting",
+                self.name, self.module
+            );
+        }
     }
 }
 
@@ -470,6 +809,7 @@ struct Request {
     next: i64,
     previous: i64,
     art: bool,
+    paused: bool,
 }
 
 fn request(path: &Path) -> io::Result<Option<Request>> {
@@ -487,7 +827,7 @@ fn request(path: &Path) -> io::Result<Option<Request>> {
     }
     let text = fs::read_to_string(path)?;
     let fields: Vec<_> = text.split_whitespace().collect();
-    if fields.len() != 4 && fields.len() != 5 {
+    if !(4..=6).contains(&fields.len()) {
         return Err(io::Error::other("invalid request"));
     }
     let values: Vec<i64> = fields
@@ -500,6 +840,7 @@ fn request(path: &Path) -> io::Result<Option<Request>> {
         next: values[2],
         previous: values[3],
         art: values.get(4).is_some_and(|v| *v != 0),
+        paused: values.get(5).is_some_and(|v| *v != 0),
     }))
 }
 
@@ -511,11 +852,32 @@ struct Radio {
     requested: Option<bool>,
     commands: (i64, i64),
     retry_at: Instant,
+    playback: Playback,
+    suspended: bool,
+    startup: Option<Startup>,
+}
+
+struct Startup {
+    volume: f64,
+    began: Instant,
+    routed_since: Option<Instant>,
+    play_sent: bool,
+}
+
+fn player(bus: &Connection) -> zbus::Result<Proxy<'_>> {
+    zbus::blocking::proxy::Builder::new(bus)
+        .destination(DEST)?
+        .path(OBJECT)?
+        .interface(PLAYER)?
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .build()
 }
 
 impl Radio {
     fn new(folder: PathBuf) -> Result<Self, Box<dyn std::error::Error>> {
-        let bus = Connection::session()?;
+        let bus = zbus::blocking::connection::Builder::session()?
+            .method_timeout(Duration::from_millis(500))
+            .build()?;
         Ok(Self {
             audio: Audio::new(&folder)?,
             art: Art::new(),
@@ -524,14 +886,15 @@ impl Radio {
             requested: None,
             commands: (0, 0),
             retry_at: Instant::now(),
+            playback: Playback::default(),
+            suspended: false,
+            startup: None,
         })
     }
 
-    fn player(&self) -> zbus::Result<Proxy<'_>> {
-        Proxy::new(&self.bus, DEST, OBJECT, PLAYER)
-    }
-
     fn stop(&mut self) {
+        let owned = self.playback.owns() || !self.audio.routes.is_empty() || self.startup.is_some();
+        self.protect_startup_abort();
         if self.art.current.is_some() {
             let tmp = self.folder.join("state.tmp");
             if let Err(error) = fs::write(&tmp, b"0\n\n\n0\n")
@@ -541,23 +904,38 @@ impl Radio {
             }
         }
         let _ = self.art.update(None, &self.folder);
-        if self.requested == Some(true) {
-            if let Ok(player) = self.player() {
+        let bus = self.bus.clone();
+        let player = if owned || self.audio.handoff.is_some() {
+            player(&bus).ok()
+        } else {
+            None
+        };
+        if owned && self.audio.routes.is_empty() && self.audio.handoff.is_none() {
+            if let Some(player) = &player {
                 if let Err(error) = player.call_method("Pause", &()) {
                     eprintln!("Spotify: pause on stop failed: {error}");
                 }
             }
         }
-        self.audio.update(false);
-        // Moving the stream back to the desktop can cause Spotify to resume it.
-        if self.requested == Some(true) {
-            if let Ok(player) = self.player() {
-                if let Err(error) = player.call_method("Pause", &()) {
-                    eprintln!("Spotify: pause after restoring output failed: {error}");
+        let paused = player
+            .as_ref()
+            .and_then(|p| p.get_property::<String>("PlaybackStatus").ok())
+            .map(|status| status == "Paused" || status == "Stopped");
+        if let Err(error) = self.audio.handoff_tick(player.as_ref(), paused) {
+            eprintln!("Spotify: retaining output during handback: {error}");
+        }
+        if paused == Some(true) && self.audio.handoff.is_none() {
+            if let Some(player) = player.as_ref() {
+                if let Err(error) = self.release_volume(player) {
+                    eprintln!("Spotify: startup volume remains protected: {error}");
                 }
             }
         }
-        self.requested = None;
+        if self.audio.handoff.is_none() {
+            self.requested = None;
+        }
+        self.playback = Playback::default();
+        self.suspended = false;
     }
 
     fn tick(&mut self) -> Result<(), Box<dyn std::error::Error>> {
@@ -565,33 +943,180 @@ impl Radio {
             self.stop();
             return Ok(());
         };
-        let player = Proxy::new(&self.bus, DEST, OBJECT, PLAYER)?;
+        let bus = self.bus.clone();
+        let player = player(&bus)?;
         let playing: String = player.get_property("PlaybackStatus")?;
+        let paused = playing == "Paused" || playing == "Stopped";
         let playing = playing == "Playing";
+        if !req.play {
+            self.protect_startup_abort();
+        }
+        if self.audio.handoff.is_some()
+            && req.play
+            && req.feed
+            && !req.paused
+            && self.requested == Some(false)
+        {
+            // Explicit off -> on may reuse an isolated/muted stream even when
+            // its original desktop output disappeared or a restore is stuck.
+            // Establish the application gate before cancelling handback.
+            self.arm_startup(&player)?;
+            for (at, original) in self.audio.guarded.drain() {
+                self.audio.startup_mutes.insert(at, original);
+            }
+            self.audio.handoff = None;
+            self.audio.failed = false;
+            let startup = self.startup.as_mut().unwrap();
+            startup.began = Instant::now();
+            startup.routed_since = None;
+            self.playback = Playback::default();
+            self.requested = Some(true);
+            println!("VI Radio: reusing protected output for fresh station selection");
+        }
+        if self.audio.handoff.is_some() {
+            // Otherwise finish the handback without undoing safety mutes early.
+            if !req.play || !req.paused {
+                self.requested = Some(req.play);
+            }
+            self.audio.handoff_tick(Some(&player), Some(paused))?;
+            if paused && self.audio.handoff.is_none() {
+                self.release_volume(&player)?;
+            }
+            return Ok(());
+        }
         let metadata: HashMap<String, OwnedValue> = player.get_property("Metadata")?;
-        if req.play {
-            if !playing && Instant::now() >= self.retry_at {
-                player.call_method("Play", &())?;
+        if self.suspended && !req.paused {
+            // Give the retained monitor a chance to publish after uncorking.
+            self.audio.check = Instant::now() + Duration::from_millis(800);
+            if let Some(startup) = self.startup.as_mut() {
+                startup.began = Instant::now();
+                startup.routed_since = None;
+            }
+        }
+        if req.play
+            && req.paused
+            && !self.suspended
+            && playing
+            && self.startup.as_ref().is_some_and(|s| s.play_sent)
+        {
+            // The first Playing observation may be the menu-entry tick itself.
+            // Record that a successfully requested outside-menu Play took
+            // effect before asking the menu policy to pause it.
+            self.playback.action(true, false, true);
+        }
+        self.suspended = req.paused;
+        // Preserve the bridge's historical pause-on-connect outside a station,
+        // but never acquire menu-resume credit from desktop playback.
+        if !req.play && !req.paused && self.requested.is_none() && playing {
+            player.call_method("Pause", &())?;
+        }
+        let action = self.playback.action(req.play, req.paused, playing);
+        if playing {
+            if let Some(startup) = self.startup.as_mut() {
+                startup.play_sent = false;
+            }
+        }
+        if req.play
+            && req.feed
+            && !req.paused
+            && (action == Some(Action::Play) || self.requested != Some(true))
+        {
+            self.arm_startup(&player)?;
+        }
+        if let Some(action) = action {
+            if !req.play && !self.audio.routes.is_empty() {
+                // The handback owns Pause/retries until observed silence, not
+                // just until this method returns.
+            } else if action == Action::Pause || Instant::now() >= self.retry_at {
+                if action == Action::Play && req.feed {
+                    let (empty, ready, _) = self.audio.prepare_startup(true)?;
+                    // With no input, a player-level zero-volume gate is the
+                    // only available protection while Play creates that input.
+                    if !empty && !ready {
+                        return Ok(());
+                    }
+                }
+                player.call_method(
+                    if action == Action::Play {
+                        "Play"
+                    } else {
+                        "Pause"
+                    },
+                    &(),
+                )?;
+                self.playback.applied(action);
+                if action == Action::Play {
+                    if let Some(startup) = self.startup.as_mut() {
+                        startup.play_sent = true;
+                    }
+                }
                 self.retry_at = Instant::now() + Duration::from_secs(1);
             }
-            // A paused Spotify may retain a sink-input and move it back to its
-            // desktop output during Play. Route only after it reports Playing.
-            self.audio.update(req.feed && playing);
+        }
+        if req.play {
+            // Startup/owned resume is volume-gated before Play and stream-muted
+            // until isolated Playing has settled. Ordinary menu suspension keeps
+            // its existing sink/monitor, including corked or absent sink-inputs.
+            if self.startup.is_some() && req.feed && !req.paused {
+                let allow_restore = self.startup.as_ref().unwrap().routed_since.is_none();
+                let (_, ready, moved) = self.audio.prepare_startup(allow_restore)?;
+                let startup = self.startup.as_mut().unwrap();
+                if moved {
+                    startup.routed_since = None;
+                }
+                if !playing && action.is_none() {
+                    // An observed manual pause is not a failed startup and
+                    // must not become an error/reset that later grants Play.
+                    startup.began = Instant::now();
+                }
+                if startup.began.elapsed() > Duration::from_secs(5) {
+                    return Err(io::Error::other(
+                        "Spotify startup routing did not settle; retaining protection",
+                    )
+                    .into());
+                }
+                if playing && ready {
+                    let since = *startup.routed_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= Duration::from_millis(450) {
+                        self.audio.release_startup_mutes()?;
+                        // Re-read after unmuting. Do not restore application
+                        // volume if a route changed in that interval.
+                        let current = streams()?;
+                        if current.is_empty()
+                            || current.values().any(|s| Some(*s) != self.audio.sink)
+                        {
+                            return Err(io::Error::other(
+                                "Spotify startup output changed before volume restore",
+                            )
+                            .into());
+                        }
+                        self.release_volume(&player)?;
+                        println!("VI Radio: Spotify startup isolated and ready");
+                    }
+                } else {
+                    startup.routed_since = None;
+                }
+            } else if !(req.feed && self.audio.module.is_some() && (req.paused || !playing)) {
+                self.audio.update(req.feed && playing);
+            }
             for (old, new, method) in [
                 (self.commands.0, req.next, "Next"),
                 (self.commands.1, req.previous, "Previous"),
             ] {
-                for _ in 0..new.saturating_sub(old).min(5) {
+                for _ in 0..if req.paused {
+                    0
+                } else {
+                    new.saturating_sub(old).min(5)
+                } {
                     player.call_method(method, &())?;
+                    println!("VI Radio: Spotify {method} sent");
                 }
             }
         } else {
-            if self.requested != Some(false) && playing {
-                player.call_method("Pause", &())?;
-            }
-            self.audio.update(false);
-            if self.requested == Some(true) {
-                player.call_method("Pause", &())?;
+            self.requested = Some(false);
+            self.audio.handoff_tick(Some(&player), Some(paused))?;
+            if paused && self.audio.handoff.is_none() {
+                self.release_volume(&player)?;
             }
             self.retry_at = Instant::now();
         }
@@ -633,11 +1158,84 @@ impl Radio {
         fs::rename(tmp, self.folder.join("state"))?;
         Ok(())
     }
+
+    fn arm_startup(&mut self, player: &Proxy<'_>) -> zbus::Result<()> {
+        if self.startup.is_none() {
+            let volume: f64 = player.get_property("Volume")?;
+            if !volume.is_finite() || volume < 0.0 {
+                return Err(zbus::Error::Failure("invalid Spotify Volume".into()));
+            }
+            self.startup = Some(Startup {
+                volume,
+                began: Instant::now(),
+                routed_since: None,
+                play_sent: false,
+            });
+            player.set_property("Volume", 0.0f64)?;
+            let guarded: f64 = player.get_property("Volume")?;
+            if guarded != 0.0 {
+                return Err(zbus::Error::Failure(
+                    "Spotify did not accept zero-volume startup guard; not issuing Play".into(),
+                ));
+            }
+            self.audio.failed = false;
+            println!("VI Radio: guarding Spotify startup before Play");
+        } else {
+            let current: f64 = player.get_property("Volume")?;
+            if current != 0.0 {
+                if !current.is_finite() || current < 0.0 {
+                    return Err(zbus::Error::Failure("invalid Spotify Volume".into()));
+                }
+                self.startup.as_mut().unwrap().volume = current;
+                player.set_property("Volume", 0.0f64)?;
+                if player.get_property::<f64>("Volume")? != 0.0 {
+                    return Err(zbus::Error::Failure(
+                        "Spotify did not accept startup guard".into(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn protect_startup_abort(&mut self) {
+        if self.startup.is_some() && self.audio.handoff.is_none() {
+            self.audio.handoff = Some(Handoff::new(self.audio.started.elapsed()));
+            self.audio.pause_retry = Instant::now();
+        }
+    }
+
+    fn release_volume(&mut self, player: &Proxy<'_>) -> zbus::Result<()> {
+        if let Some(startup) = self.startup.as_ref() {
+            let current: f64 = player.get_property("Volume")?;
+            // A manual volume change revokes our ownership. Never overwrite it.
+            if current == 0.0 {
+                player.set_property("Volume", startup.volume)?;
+            }
+            self.startup = None;
+        }
+        Ok(())
+    }
 }
 
 impl Drop for Radio {
     fn drop(&mut self) {
+        // Only process teardown may wait. Normal request loss/tune-away advances
+        // one handback step per tick so ready/request heartbeats remain live.
+        let deadline = Instant::now() + Duration::from_secs(5);
         self.stop();
+        while (self.audio.handoff.is_some() || self.startup.is_some()) && Instant::now() < deadline
+        {
+            thread::sleep(TICK);
+            self.stop();
+        }
+        if let Some(startup) = self.startup.as_ref() {
+            eprintln!(
+                "Spotify: startup volume guard could not be released; pause Spotify before \
+                restoring its application volume (previously {})",
+                startup.volume
+            );
+        }
     }
 }
 
@@ -679,7 +1277,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     last_error = message;
                     last_error_at = Instant::now();
                 }
-                // Lost MPRIS or malformed heartbeat must not leave Spotify routed.
+                // Lost MPRIS/malformed heartbeat revokes ownership immediately,
+                // but routing remains protected until a guarded handback settles.
                 radio.stop();
             }
         }
@@ -704,7 +1303,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         thread::sleep(TICK);
     }
-    drop(radio); // restore the Spotify stream before removing the shared files
+    drop(radio); // bounded guarded handback before removing the shared files
     for file in [
         "request",
         "request.tmp",
@@ -722,6 +1321,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _ = fs::remove_dir(folder);
     Ok(())
 }
+
+#[cfg(test)]
+mod handoff_tests;
 
 #[cfg(test)]
 mod tests {
@@ -824,10 +1426,18 @@ mod tests {
                 next: 12,
                 previous: 3,
                 art: false,
+                paused: false,
             })
         );
         fs::write(&path, "1 1 12 3 1").unwrap();
         assert!(request(&path).unwrap().unwrap().art);
+        assert!(!request(&path).unwrap().unwrap().paused);
+        fs::write(&path, "1 1 12 3 1 1").unwrap();
+        assert!(request(&path).unwrap().unwrap().paused);
+        let file = fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(SystemTime::now() - HEARTBEAT - Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(request(&path).unwrap(), None);
         fs::write(&path, "1 0 2").unwrap();
         assert!(request(&path).is_err());
         fs::remove_file(&path).unwrap();

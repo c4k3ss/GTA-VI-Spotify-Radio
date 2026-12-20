@@ -26,10 +26,12 @@
 > save-mount/session-lock rules. Download the [Linux/Proton release](https://github.com/vantajem/GTA-VI-Spotify-Radio-Linux/releases),
 > not the Windows release linked below, or build the opt-in feature from this branch.
 > See [Linux setup and limitations](tools/linux/README.md).
-> This branch rebases the Linux changes onto **v0.3.3**. The player confirmed
-> it working on CachyOS/LarpCity on 2026-12-19; logs show audio, metadata,
-> the new icon slot and album covers. Download the `linux-proton-v0.3.3.1`
-> release for this version.
+> This Linux branch is based on **v0.3.3**. Audio, metadata, icons, covers,
+> menu/map pause, controller skips and clean audio handback have been tested on
+> CachyOS with Proton Experimental, LarpCity v1.3.1-linux and ViceHook.
+> Other Linux runners and distributions are unverified. The published
+> `linux-proton-v0.3.3.1` predates the pause, handback and portability changes;
+> see each release's notes rather than assuming it matches this branch.
 > The Linux build embeds the icon as RGBA
 > to bypass Proton's WinRT decoder and supports covers when `album_art = true`.
 > The Windows-specific features described below do not all apply to this build.
@@ -160,9 +162,21 @@ next game start, so no box comes up while you play.
 
 ## Tested Layers
 
-The runtimes (the compatibility layers that run the Xbox game on PC) all run the same game build, and the mod finds the
-game by its code, so it should work on any of them. Only a real run shows it does, and so far only larp, Larp-More-Better and
-VODKA have been tried.
+### Linux / Proton
+
+| Runtime | Environment | Result |
+| --- | --- | --- |
+| LarpCity 1.3.1-linux + ViceHook | CachyOS, Proton Experimental, native Spotify, Xbox Series game 1.0.2.1 | Player-confirmed audio, metadata, icon/covers, menu/map pause, B/X skip, capture without desktop bursts, radio-off and Alt+F4 handback |
+| VODKA, Larp-More-Better and other Linux runners | Not tested with this port | Unverified, not known incompatible |
+| Other distributions, Steam Deck, Flatpak Spotify | Not tested | Unverified |
+
+The static helper removes its dependency on the build host's glibc. That is
+not evidence of compatibility with every Linux distribution.
+
+### Upstream Windows reports
+
+The following table is retained from upstream. **These are Windows reports,
+not Linux/Proton validation for the corresponding runners.**
 
 | Runtime | Runtime version | Mod version | Result | Report |
 | --- | --- | --- | --- | --- |
@@ -179,14 +193,9 @@ VODKA have been tried.
 with your `vi_radio.log`. A working run helps as much as a broken one. The first report for each runtime or runtime
 version gets a row here, with your GitHub name and a link to your report.
 
-**Linux / Proton (experimental fork):** [Build and install the self-starting MPRIS/PipeWire bridge](tools/linux/README.md).
-In the historical v0.3.2 preview, in-car audio and station controls were confirmed on
-CachyOS with LarpCity v1.3.1-linux, ViceHook, Proton Experimental and the native Spotify
-desktop client. No separate Python
-helper or wrapper is needed; a game launcher may still be needed for LarpCity and shared
-saves. The default build still uses Windows media controls. The wheel icon and
-changing album covers were confirmed on that v0.3.2 LarpCity setup.
-The v0.3.3 Linux rebase has an initial player-confirmed LarpCity test; see the Linux instructions for remaining tests.
+For Linux build/install details and remaining limitations, see
+[the Linux instructions](tools/linux/README.md). The default build still uses
+Windows media controls.
 
 ## What It Touches
 

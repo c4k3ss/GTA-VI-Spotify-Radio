@@ -254,9 +254,14 @@ pub fn take_overlap() -> Option<String> {
 pub fn installed() -> bool { INSTALLED.load(Ordering::SeqCst) }
 pub fn feeding() -> bool { FEED.load(Ordering::Relaxed) }
 #[cfg(feature = "linux-proton")]
+static PIPEWIRE_FLUSH: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "linux-proton")]
 pub fn pipewire_feed(on: bool) {
     // The virtual output is already isolated; no Windows mixer attenuation.
-    FEED.store(on, Ordering::Release);
+    if FEED.load(Ordering::Acquire) != on {
+        PIPEWIRE_FLUSH.store(true, Ordering::Release);
+        FEED.store(on, Ordering::Release);
+    }
 }
 
 #[cfg(feature = "linux-proton")]
@@ -334,6 +339,13 @@ pub fn push(data: Option<&[f32]>, frames: usize, now: f64) {
 unsafe fn build(blk: &mut [f32; FRAMES * 3]) {
     let w = W.load(Ordering::Acquire);
     let mut r = R.load(Ordering::Relaxed);
+    // Only the mixer owns R. A menu can stop mixer ticks entirely, so a reset
+    // must survive until the first resumed tick (not just while FEED is false).
+    #[cfg(feature = "linux-proton")]
+    if PIPEWIRE_FLUSH.swap(false, Ordering::AcqRel) {
+        r = w;
+        PRIMED.store(false, Ordering::Relaxed);
+    }
     let mut avail = w.wrapping_sub(r);
     let mut ok = false;
     if !FEED.load(Ordering::Relaxed) || avail > NFR as u32 {
