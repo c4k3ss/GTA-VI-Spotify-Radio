@@ -22,12 +22,19 @@
 //! at all, the station still plays (lib.rs starts the link anyway), only without the song's name.
 use crate::game::*;
 use crate::{hook, log};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use windows_sys::Win32::System::Memory::{VirtualAlloc, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE};
 
 pub const FN_TITLE_KEY: usize = 0x4c0bbd0;
 pub const FN_ARTIST_KEY: usize = 0x4c0bd00;
+/// The helpers' key functions, `(u32* out, stream)`: the key of the stream's song into *out (0 with no song). Each is
+/// called only by its helper, after the helper found the radio's station and picked a stream from that station's own
+/// list. Hooked so a radio in the world tuned to our station (a held one, the house radio) shows our song too: the
+/// helpers' own hook knows only the player's car radio (ours_tuned).
+pub const FN_TITLE_STREAM_KEY: usize = 0x4c0bc70;
+pub const FN_ARTIST_STREAM_KEY: usize = 0x4c0bda0;
+pub(crate) const PRO_STREAM_KEY: [u8; 6] = [0x56, 0x57, 0x48, 0x83, 0xec, 0x38]; // push rsi; push rdi; sub rsp, 0x38
 pub const FN_TEXT_RESOLVE: usize = 0x37580d0;
 pub(crate) const PRO_KEY: [u8; 5] = [0x56, 0x48, 0x83, 0xec, 0x50];             // push rsi; sub rsp, 0x50
 pub(crate) const PRO_RESOLVE: [u8; 6] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55];   // push r15; push r14; push r13
@@ -59,6 +66,18 @@ pub static TITLE_BUF: AtomicUsize = AtomicUsize::new(0);
 pub static ARTIST_BUF: AtomicUsize = AtomicUsize::new(0);
 static ORIG_TITLE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_ARTIST: AtomicUsize = AtomicUsize::new(0);
+static ORIG_TITLE_STREAM: AtomicUsize = AtomicUsize::new(0);
+static ORIG_ARTIST_STREAM: AtomicUsize = AtomicUsize::new(0);
+/// Our station's stream list was found moved (ours_stream, in a hook): logged by report(), from the link thread.
+static LIST_MOVED: AtomicBool = AtomicBool::new(false);
+static LIST_MOVED_SAID: AtomicBool = AtomicBool::new(false);
+/// The station the last song-name query was about, from the title key function (run only by the title helper, which the
+/// game runs for the radio whose wheel is open, or whose song shows): `count << 2 | in_car << 1 | ours`, ours = 1 for our
+/// station's stream, in_car = 1 when the player's radio was on (in a car, where the lookups run for every station the
+/// wheel passes and the car's radio says which station it is on; noted here, as it happens, so a delayed link tick after
+/// the player got out can't count it). link.rs takes it each tick: a radio in the world whose wheel shows our station
+/// (the house radio the player tunes, #18) counts as the player's own radio, as the car radio does.
+pub static WHEEL: AtomicU64 = AtomicU64::new(0);
 static ORIG_RESOLVE: AtomicUsize = AtomicUsize::new(0);
 static PATCHES: Mutex<Vec<(usize, Vec<u8>, Vec<u8>)>> = Mutex::new(Vec::new());
 static GEN: AtomicUsize = AtomicUsize::new(0);
@@ -149,6 +168,55 @@ unsafe extern "system" fn artist_key_hook(handle: usize) -> u32 {
         Text::Game => k,
     }
 }
+/// Is `stream` one of `st`'s music streams? A station's list: count u32 at +0x14, array of stream pointers at [+0x18],
+/// inline at +0x20 (room for 32) as setup makes the clone, unless the game moved it. Pointers are compared, never
+/// followed. None: the list is not inline (not walked: a moved array can be freed under us).
+pub(crate) unsafe fn inline_list_has(st: usize, stream: usize) -> Option<bool> {
+    let n = rd(st + 0x14) as usize;
+    if n == 0 { return Some(false); }
+    if rq(st + 0x18) != st + 0x20 || n > 32 { return None; }
+    Some((0..n).any(|i| rq(st + 0x20 + i * 8) == stream))
+}
+
+/// The helpers' station test for any radio: the stream they picked is one of our clone's. Streams belong to one
+/// station, so VCRR's (the template's) never match, whatever song it plays.
+unsafe fn ours_stream(stream: usize) -> bool {
+    let clone = crate::setup::CLONE.load(Ordering::Relaxed);
+    if clone == 0 || stream == 0 { return false; }
+    match inline_list_has(clone, stream) {
+        Some(b) => b,
+        None => { LIST_MOVED.store(true, Ordering::Relaxed); false }
+    }
+}
+
+/// What the hooks saw that goes to the log, logged here on the link thread (link.rs, every 50 ms): a hook runs on a game
+/// thread, which a write to the log file would hold up, and could still be in it when the DLL unloads.
+pub fn report() {
+    if LIST_MOVED.load(Ordering::Relaxed) && !LIST_MOVED_SAID.swap(true, Ordering::Relaxed) {
+        log("songs: our station's stream list is not where setup put it; song names on radios in the world fall back to the game's");
+    }
+}
+
+// The key functions: our keys for our station's streams on any radio, the game's otherwise.
+unsafe extern "system" fn title_stream_key_hook(out: *mut u32, stream: usize) {
+    let f: unsafe extern "system" fn(*mut u32, usize) = std::mem::transmute(ORIG_TITLE_STREAM.load(Ordering::Relaxed));
+    f(out, stream);
+    let ours = ours_stream(stream);
+    if stream != 0 {
+        let image = crate::image_base();
+        let r = if image != 0 { radio_object(image) } else { 0 };
+        let car = r != 0 && radio_on(r);
+        WHEEL.store((((WHEEL.load(Ordering::Relaxed) >> 2) + 1) << 2) | (car as u64) << 1 | ours as u64, Ordering::Relaxed);
+    }
+    if ours && !out.is_null() { *out = (TITLE_KEY.load(Ordering::Relaxed) as u32).wrapping_add(gen()); }
+}
+unsafe extern "system" fn artist_stream_key_hook(out: *mut u32, stream: usize) {
+    let f: unsafe extern "system" fn(*mut u32, usize) = std::mem::transmute(ORIG_ARTIST_STREAM.load(Ordering::Relaxed));
+    f(out, stream);
+    let ours = ours_stream(stream);
+    if ours && !out.is_null() { *out = (ARTIST_KEY.load(Ordering::Relaxed) as u32).wrapping_add(gen()); }
+}
+
 unsafe extern "system" fn resolve_hook(ctx: usize, key: u32, flag: usize, out: usize) -> usize {
     if key == crate::setup::NAME_KEY {
         let o = NAME_OBJ.load(Ordering::Relaxed);
@@ -238,6 +306,12 @@ pub unsafe fn install(image: usize, name_buf: usize) -> Result<(usize, usize, us
     log(&format!("songs: text lookup hooked; our station name (key {:#010x}) reads {name_buf:#x}", crate::setup::NAME_KEY));
     hook::detour(&mut at, image + FN_TITLE_KEY, &PRO_KEY, title_key_hook as *const () as usize, false, &ORIG_TITLE, &PATCHES)?;
     hook::detour(&mut at, image + FN_ARTIST_KEY, &PRO_KEY, artist_key_hook as *const () as usize, false, &ORIG_ARTIST, &PATCHES)?;
+    // radios in the world: optional (without them the car radio still shows our song)
+    let world = hook::detour(&mut at, image + FN_TITLE_STREAM_KEY, &PRO_STREAM_KEY, title_stream_key_hook as *const () as usize,
+                             false, &ORIG_TITLE_STREAM, &PATCHES)
+        .and_then(|_| hook::detour(&mut at, image + FN_ARTIST_STREAM_KEY, &PRO_STREAM_KEY, artist_stream_key_hook as *const () as usize,
+                                   false, &ORIG_ARTIST_STREAM, &PATCHES));
+    if let Err(e) = world { log(&format!("songs: radios in the world keep the game's song names ({e})")); }
     // only now: a failed install must not count as done (the check at the top)
     TITLE_BUF.store(tbuf, Ordering::SeqCst); ARTIST_BUF.store(abuf, Ordering::SeqCst);
     log(&format!("songs: hooks in (title keys {:#010x}+0..{NKEYS}, artist keys {:#010x}+0..{NKEYS}); buffers title {tbuf:#x} artist {abuf:#x}, generation {:#x}",
@@ -290,5 +364,39 @@ mod tests {
         assert_eq!(on_foot_text(0, clone, 0, Some(0), true), Text::Game, "a station without a song");
         assert_eq!(on_foot_text(other, clone, ours, Some(ours), true), Text::Ours, "headphones elsewhere, a radio on ours");
         assert_eq!(on_foot_text(other, clone, theirs, Some(ours), true), Text::Game, "the headphones' own station");
+    }
+}
+
+#[cfg(test)]
+mod stream_list_tests {
+    use super::*;
+
+    /// A station's stream list as setup leaves the clone: count at +0x14, array pointer at +0x18 -> inline at +0x20.
+    fn station(streams: &[usize], inline: bool) -> Vec<u64> {
+        let mut st = vec![0u64; 0x200 / 8];
+        let base = st.as_ptr() as usize;
+        st[0x10 / 8] = (streams.len() as u64) << 32; // the u32 count at +0x14 (the high half of the qword at +0x10)
+        st[0x18 / 8] = if inline { (base + 0x20) as u64 } else { 0x1234_5678 };
+        for (i, s) in streams.iter().enumerate() { st[0x20 / 8 + i] = *s as u64; }
+        st
+    }
+
+    #[test]
+    fn inline_list_is_walked_and_a_moved_one_is_not() {
+        unsafe {
+            let st = station(&[0x1000, 0x2000, 0x3000], true);
+            let a = st.as_ptr() as usize;
+            assert_eq!(rd(a + 0x14), 3);
+            assert_eq!(inline_list_has(a, 0x2000), Some(true));
+            assert_eq!(inline_list_has(a, 0x4000), Some(false));
+            let empty = station(&[], true);
+            assert_eq!(inline_list_has(empty.as_ptr() as usize, 0x2000), Some(false));
+            let moved = station(&[0x1000], false);
+            assert_eq!(inline_list_has(moved.as_ptr() as usize, 0x1000), None);
+            let many: Vec<usize> = (1..=33).map(|i| i * 0x100).collect();
+            let mut big = station(&many[..32], true);
+            big[0x10 / 8] = 33u64 << 32; // a count past the inline room
+            assert_eq!(inline_list_has(big.as_ptr() as usize, 0x100), None);
+        }
     }
 }

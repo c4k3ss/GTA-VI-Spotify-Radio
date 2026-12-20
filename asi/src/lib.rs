@@ -104,6 +104,8 @@ unsafe fn signature(base: usize, size: usize) -> (usize, usize) {
         (songs::FN_TEXT_RESOLVE, songs::PRO_RESOLVE.to_vec()),
         (songs::FN_TITLE_KEY, songs::PRO_KEY.to_vec()),
         (songs::FN_ARTIST_KEY, songs::PRO_KEY.to_vec()),
+        (songs::FN_TITLE_STREAM_KEY, songs::PRO_STREAM_KEY.to_vec()),
+        (songs::FN_ARTIST_STREAM_KEY, songs::PRO_STREAM_KEY.to_vec()),
     ];
     for s in dance::SITES { sites.push((s, hook::rel32_call(base + s, base + dance::FN_STREAM_FOR).to_vec())); }
     for s in dance::DIRECT { sites.push((s, hook::rel32_call(base + s, base + dance::FN_STATION_STREAM).to_vec())); }

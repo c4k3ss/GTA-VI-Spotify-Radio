@@ -1,5 +1,5 @@
 //! Playback controls from controller and keyboard while the game window is focused:
-//! - Controller (XInput, or DualSense over HID via `hidpad.rs`): hold D-pad Left (radio wheel) and press
+//! - Controller (XInput, or a DualSense or DualShock 4 over HID via `hidpad.rs`): hold D-pad Left (radio wheel) and press
 //!   `B`/`Circle` = Next, `X`/`Square` = Previous, `Y`/`Triangle` = Play/Pause, `LT`/`L2` = Toggle Shuffle,
 //!   `RT`/`R2` = Cycle Repeat (off -> album -> song -> off).
 //!   Disabled with `controller_skip = false` in `vi_radio.toml`.
@@ -22,7 +22,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
-// XINPUT_GAMEPAD wButtons (hidpad.rs reports a DualSense in the same layout)
+// XINPUT_GAMEPAD wButtons (hidpad.rs reports a DualSense or DualShock 4 in the same layout)
 pub(crate) const DPAD_LEFT: u16 = 0x0004;
 // the triggers are axes in XInput; with_triggers() makes them two more buttons, in bits XInput leaves unused
 pub(crate) const LT: u16 = 0x0400;
@@ -364,15 +364,17 @@ fn run(controller_on: bool, keyboard_on: bool, keys: KeyConfig) {
     if controller_on {
         match xi {
             Some(_) => log("pad: hold d-pad left (radio wheel) + B = next, X = prev, Y = play/pause, LT = shuffle, RT = repeat"),
-            None => log("pad: XInput not found (a DualSense is still read over HID)"),
+            None => log("pad: XInput not found (a DualSense or DualShock 4 is still read over HID)"),
         }
-        log("pad: DualSense: hold d-pad left + Circle = next, Square = prev, Triangle = play/pause, L2 = shuffle, R2 = repeat");
+        log("pad: DualSense or DualShock 4: hold d-pad left + Circle = next, Square = prev, Triangle = play/pause, L2 = shuffle, R2 = repeat");
     }
     if keyboard_on && !keys.hotkeys.is_empty() {
         log(&format!("pad: keyboard controls active ({} bindings, focused game window only)", keys.hotkeys.len()));
     }
     let mut last = [0u16; 4];
     let mut connected = [false; 4];
+    // a DualSense or DualShock 4 is not an XInput device and vodka reads it over HID (hidpad.rs); read here only
+    // while no XInput pad is connected, or a pad seen both ways would skip twice for one press
     let mut hid: Option<crate::hidpad::Hid> = None;
     let mut hid_last: Option<u16> = None;
     let mut hid_err = String::new();
@@ -401,13 +403,13 @@ fn run(controller_on: bool, keyboard_on: bool, keys: KeyConfig) {
                 }
             }
             if connected.iter().any(|&c| c) {
-                if hid.take().is_some() { log("pad: an XInput controller is connected; the DualSense is no longer read over HID"); }
+                if let Some(h) = hid.take() { log(&format!("pad: an XInput controller is connected; the {} is no longer read over HID", h.name())); }
             } else {
                 if hid.is_none() && scan {
                     match crate::hidpad::Hid::open() {
                         Ok(Some(h)) => { hid = Some(h); hid_last = None; hid_err.clear(); }
                         Ok(None) => hid_err.clear(),
-                        Err(e) => if e != hid_err { log(&format!("pad: DualSense found but not readable: {e}")); hid_err = e; },
+                        Err(e) => if e != hid_err { log(&format!("pad: controller found but not readable: {e}")); hid_err = e; },
                     }
                 }
                 if let Some(h) = hid.as_mut() {
@@ -417,7 +419,7 @@ fn run(controller_on: bool, keyboard_on: bool, keys: KeyConfig) {
                             hid_last = Some(now);
                         }
                         Ok(None) => {}
-                        Err(()) => { log("pad: the DualSense is gone"); hid = None; }
+                        Err(()) => { log(&format!("pad: the {} is gone", h.name())); hid = None; }
                     }
                 }
             }

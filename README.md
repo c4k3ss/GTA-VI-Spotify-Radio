@@ -29,12 +29,12 @@
   it, whatever song the game would have played underneath
 * **Local files too** - Spotify plays local files without its loudness normalization (often several dB louder); each
   file is measured beforehand and turned down to the same level
-* **Follows the radio** - tune to it (in a car or on headphones) and Spotify plays, tune away or switch the radio off
-  and it pauses
+* **Follows the radio** - tune to it (in a car, on headphones, or on a radio like the one in your apartment) and
+  Spotify plays, tune away or switch the radio off and it pauses (or, with `continuous_playback = true`, plays on unheard, like a live station)
 * **Song and artists on the wheel** - the title and every artist of what's playing, live
 * **Album cover (optional)** - the station's icon on the wheel can show the cover of the song that's playing
 * **Dances to the beat** - your character's in-car dance follows the real tempo of the song
-* **One file** - `vi_radio.asi`: larp loads it from its `mods` folder, other runtimes through an .asi loader
+* **One file** - `vi_radio.asi`, loaded from your runtime's `mods` folder or through an .asi loader
 * **Updates itself** - new releases download in the background and load at the next game start (from v0.2.0 on)
 
 ## Screenshots
@@ -55,9 +55,8 @@ And with `album_art = true`, showing the cover of the song:
 
 ## Requirements
 
-* GTA VI, the Xbox Series build **1.0.2.1**, running on PC under **[larp](https://github.com/larpcity/larp)** v1.0.6 or
-  newer (tested with v1.3.0). Other runtimes for that build should work through an .asi loader (see Install);
-  [Tested Layers](#tested-layers) lists the ones tried so far.
+* GTA VI, the Xbox Series build **1.0.2.1**, running on PC under a runtime that loads .asi files, from its own `mods`
+  folder or through an .asi loader (see Install). [Tested Layers](#tested-layers) lists the ones tried so far.
   The DLL finds the game by its code; on any other game build it logs it and changes nothing.
 * The **Spotify desktop app** (Free or Premium, not the web player), **Spotifast** (`spotifast.exe`), the **Deezer desktop app** or the
   **Windows Apple Music desktop app** (`AppleMusic.exe`)
@@ -68,10 +67,10 @@ And with `album_art = true`, showing the cover of the song:
 1. Download `vi_radio.zip` from [Releases](../../releases) and check its SHA-256 against `SHA256SUMS.txt`.
 2. Close the game.
 3. Copy `vi_radio.asi` into the folder your runtime loads .asi files from:
-   * **larp**: its `mods` folder, `Larp\mods\`, next to `Larp\bin\` (make it if it isn't there).
+   * **A runtime with its own `mods` folder**: that folder (make it if it isn't there).
    * **Other runtimes** (see [Tested Layers](#tested-layers)): an .asi loader such as [VISE](https://github.com/letilav0/VISE) (its `plugins\`
      folder) or [ViceASI](https://github.com/PEVsufferer/ViceASI) (its own folder, `plugins\` or `scripts\`).
-   An older install as `vi_radio.dll` in `Larp\mods\` keeps working and updating; delete it if you switch to the .asi.
+   An older install as `vi_radio.dll` keeps working and updating; delete it if you switch to the .asi.
 4. Start the game, get in a car, open the radio wheel and pick **Spotify**. Spotify can be opened before or after.
 
 Settings go in a `vi_radio.toml` text file next to `vi_radio.asi`, one per line, e.g. `album_art = true`. All are
@@ -83,6 +82,10 @@ game's. With normalization off everything plays louder.
 Keep Spotify's own **volume slider** (bottom right in the app) at 100%: the station plays what Spotify puts out, and
 the slider is steep (at 70% Spotify is already about 13 dB quieter). Windows' volume and the game's entry in the volume
 mixer turn the game and the station down together, and the mod handles Spotify's own entry in the mixer itself.
+
+**Station volume:** the station plays as loud as the game's own stations (-14 LUFS). To change that for the Spotify
+station alone, put `volume_db = 4` in `vi_radio.toml` for 4 dB louder (about -10 LUFS), or a negative number for
+quieter. It goes from -20 to +10; much louder than that, the loudest songs would clip.
 
 **Local files:** Spotify doesn't normalize them, so the DLL does. Soon after the game starts it reads Spotify's list of
 your local files and measures each file's loudness the way Spotify measures streamed songs (ITU-R BS.1770), in the
@@ -105,7 +108,7 @@ Keep their own volume sliders at 100%.
 **Playback controls (`[controls]`):** while the game window is focused and our station is playing:
 * **Controller:** hold d-pad left (the radio wheel) and press **B** (next), **X** (previous), **Y** (play/pause), or
   **LT** (toggle shuffle) or **RT** (repeat: off, album, song, off), the triggers being free in the radio menu
-  (**Circle**, **Square**, **Triangle**, **L2** and **R2** on a DualSense). While they are on the wheel's icon wears small badges in its top-right corner (on the album cover or on the
+  (**Circle**, **Square**, **Triangle**, **L2** and **R2** on a DualSense or DualShock 4). While they are on the wheel's icon wears small badges in its top-right corner (on the album cover or on the
   player's icon): a circular arrow for repeat, with a 1 in it for repeating the song, and two crossing arrows for
   shuffle, under the repeat one when both are on. Spotifast does not offer shuffle or repeat to Windows, so the mod runs its `spotifast repeat` /
   `spotifast shuffle` command line instead. `controller_skip = false` turns controller shortcuts off.
@@ -123,18 +126,27 @@ bass_boost_db = 2.5     # 95 Hz low-shelf (-12.0 .. +12.0 dB, -3 dB pre-EQ headr
 treble_boost_db = 1.0   # 8 kHz high-shelf (-12.0 .. +12.0 dB)
 stereo_width = 1.05     # Mid/Side stereo width (0.0 = mono, 1.0 = neutral, up to 2.0)
 limiter = true          # soft-knee stereo-linked limiter so boosted bass never clips
-gain_db = 0.0           # louder (+) or quieter (-) station (-12.0 .. +12.0 dB); 3.0 cancels the -3 dB headroom
 ```
+
+The chain's -3 dB pre-EQ headroom can make the station a little quieter than the game's stations; `volume_db` (see
+above, -20 to +10 dB) raises or lowers the whole station, e.g. `volume_db = 3`.
 
 **Spotify already playing when the game starts:** it is paused once the game world has loaded, so your music only
 plays through the station. To keep it playing on your PC instead, put `pause_on_start = false` in `vi_radio.toml`;
 the station then takes it over while you listen and gives it back playing when you tune away.
 
-**Radios in the world:** only your own radio (the car you're in, or headphones) plays Spotify. It keeps playing when
-you get out of the car or a cutscene starts, for as long as the game keeps that radio playing; when the game turns it
-off, Spotify pauses. With `world_radios = true` in `vi_radio.toml`, a radio elsewhere that the game tunes to the
-station (a shop's, another car's) plays it too; Spotify then also runs while such a radio plays out of earshot, so
+**Radios in the world:** only your own radio plays Spotify: the car you're in, headphones, or a radio you tune to the
+station yourself with its wheel (the one in your apartment, say). It keeps playing when you get out of the car, walk
+away from that radio or a cutscene starts, for as long as the game keeps that radio playing; when you tune it to
+another station, or the game stops playing it (you're far enough away), Spotify pauses. With `world_radios = true` in
+`vi_radio.toml`, a radio elsewhere that the game tunes to the station (a shop's, another car's) plays it too; Spotify then also runs while such a radio plays out of earshot, so
 songs can move on unheard.
+
+**Continuous playback:** with `continuous_playback = true` in `vi_radio.toml`, the station behaves like the game's
+own: once you have tuned to it, Spotify never pauses for you leaving it. It plays on unheard while you're on another
+station or out of the car, and coming back you hear whatever is playing now. When the game exits, Spotify is paused
+(unless it was already playing before the station took it and `pause_on_start = false`). While the game runs,
+Spotify then plays only through the station.
 
 **Album cover:** `album_art = true` in `vi_radio.toml` shows the cover of the song that's playing as the station's icon
 (the one Spotify gives Windows for its media controls, cropped square). A song without a cover shows the Spotify icon.
@@ -167,12 +179,17 @@ next game start, so no box comes up while you play.
 ## Tested Layers
 
 The runtimes (the compatibility layers that run the Xbox game on PC) all run the same game build, and the mod finds the
-game by its code, so it should work on any of them. Only a real run shows it does, and so far only larp and VODKA are tested here.
+game by its code, so it should work on any of them. Only a real run shows it does, and so far only larp, Larp-More-Better and
+VODKA have been tried.
 
 | Runtime | Runtime version | Mod version | Result | Report |
 | --- | --- | --- | --- | --- |
 | larp | 1.3.0 | v0.3.2 | Works (short session) | c4k3ss (maintainer) |
 | larp | 1.3.0 | v0.3.1 | Works; can crash the game after a long session (fixed in v0.3.2-rc.1) | c4k3ss (maintainer) |
+| Larp-More-Better | 0.6.2 | v0.3.3-rc.2 | Works; boomboxes and portable radios showed the wrong song name (should be fixed in v0.3.3-rc.3) | [A6uh](../../issues/26) |
+| VODKA | 0.8.1 | v0.3.3-rc.3 | Works; Windows Defender flagged the exit guard on Windows 10 (#30) | [Robberyguy2000](../../issues/30) |
+| VODKA | 0.7.6 | v0.3.3-rc.3 | Works | c4k3ss (maintainer) |
+| VODKA | 0.7.0 | v0.3.2 | Works; no song names and a slow first start (fixed in v0.3.3-rc.1), the apartment radio silent (fixed in v0.3.3-rc.3) | [killimren](../../issues/18) |
 | VODKA + VISE | 0.7.0 + VISE 0.5.0 | v0.3.2-rc.4 | Works | c4k3ss (maintainer) |
 | VODKA | 0.6.3 | v0.3.2-rc.2 | Works | c4k3ss (maintainer) |
 
@@ -195,7 +212,7 @@ media controls and the Windows Spotify app.
 * **Spotify's sound**: it records what Spotify plays, using Windows' per-app audio capture (Spotify's own process only,
   never your microphone or any other app), to play it through the station and to follow its beat for the dancing. Some
   antivirus programs, Kaspersky for one, count any audio recording as microphone access, so they may ask whether the
-  game's runtime (larp, VODKA, …) may use the microphone. That's this capture: allow it, or the station can't play
+  game's runtime may use the microphone. That's this capture: allow it, or the station can't play
   Spotify.
 * **Spotify's playback**: it plays and pauses Spotify through Windows' media controls (the ones your keyboard's media
   keys use), pauses a Spotify that was already playing when the game world loads (unless `pause_on_start = false`), and
@@ -206,8 +223,8 @@ media controls and the Windows Spotify app.
   each file once, with Windows' own decoders at background priority, to measure its loudness. Nothing is written to
   them.
 * **Your controller**, read-only: while the game window is in front it reads the buttons through XInput (Windows'
-  controller API, the one larp uses too) to see d-pad left + X / B. A DualSense is not an XInput device, so when no
-  XInput controller is connected it opens the DualSense's HID device (shared, read-only, USB or Bluetooth) and reads
+  controller API) to see d-pad left + X / B. A DualSense or DualShock 4 is not an XInput device, so when no
+  XInput controller is connected it opens that pad's HID device (shared, read-only, USB or Bluetooth) and reads
   its input reports for d-pad left + Circle / Square. Nothing is sent to the controller.
 * **Spotify's mute**: muting Spotify in the volume mixer would silence it in the game too, so it is unmuted while the
   station plays and muted again afterwards.
@@ -232,7 +249,8 @@ media controls and the Windows Spotify app.
   your music too, so the DLL raises each block by it. Spotify normalizes to -14 LUFS as well, so they match. Local
   files, which Spotify doesn't normalize, are measured from the files themselves (or from the captured audio, if a
   file can't be read) and turned down to -14 LUFS by the DLL.
-* **Song text:** the wheel's title and artist text lookups for this station are answered with the current song.
+* **Song text:** the wheel's title and artist text lookups for this station, on any radio tuned to it, are answered
+  with the current song.
 * **The icon:** a texture the DLL makes with the game's own texture function, put in place of an off-wheel station's
   icon; a cover is a new texture over a second picture buffer.
 * **The dance:** the dance reads a beat clock from the station's stream; the DLL gives it one, timed from the tempo it
@@ -240,6 +258,9 @@ media controls and the Windows Spotify app.
 
 Code comments mention research scripts (`tools/*.py` other than `make_icon.py`) and dev notes that are not part of
 this repository; every address they refer to is in the source.
+
+Also by me: [GTA VI RPC](https://github.com/c4k3ss/GTA-VI-RPC), a Discord presence that shows where you are in the
+game.
 
 ## Building From Source
 
@@ -260,8 +281,6 @@ them out.
 
 * **[VI-Patch](https://github.com/ZiZc3/VI-Patch)** (PS5): the custom radio's wave player method, found again on the
   Xbox build
-* **[larp](https://github.com/larpcity/larp)**: runs the game on PC and loads the `mods` folder; its source showed how
-  the game's textures reach the screen there
 
 ## License
 
