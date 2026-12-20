@@ -69,6 +69,8 @@ And with `album_art = true`, showing the cover of the song:
 2. Close the game.
 3. Copy `vi_radio.asi` into the folder your runtime loads .asi files from:
    * **A runtime with its own `mods` folder**: that folder (make it if it isn't there).
+     With America's Launcher, VODKA's is `<game folder>\Runners\sources\vodka\target\release\mods`, not
+     `%LOCALAPPDATA%\larp\mods` (its **System > Logs** shows the folder in the "mod loaded" lines).
    * **Other runtimes** (see [Tested Layers](#tested-layers)): an .asi loader such as [VISE](https://github.com/letilav0/VISE) (its `plugins\`
      folder) or [ViceASI](https://github.com/PEVsufferer/ViceASI) (its own folder, `plugins\` or `scripts\`).
    An older install as `vi_radio.dll` keeps working and updating; delete it if you switch to the .asi.
