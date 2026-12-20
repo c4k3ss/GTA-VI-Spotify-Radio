@@ -27,6 +27,13 @@ pub mod icon;
 pub mod songs;
 pub mod silence;
 pub mod link;
+#[cfg(feature = "linux-proton")]
+#[allow(dead_code)] // Playback is used by the native helper; Station by this DLL.
+mod linux_pause;
+#[cfg(feature = "linux-proton")]
+mod pause;
+#[cfg(feature = "linux-proton")]
+mod linux_host;
 pub mod artists;
 pub mod dance;
 pub mod beat;
@@ -38,6 +45,7 @@ pub mod art;
 pub mod update;
 pub mod pad;
 mod hidpad;
+mod sdlpad;
 
 /// The game build every address in this DLL is for: the Xbox Series master build 1.0.2.1 (larp maps it as
 /// larp-image-b99f876b74d4a77f.dll; other runtimes as <runtime>-image-<hash>.dll). Its PE header says this; it is only
@@ -102,6 +110,8 @@ unsafe fn signature(base: usize, size: usize) -> (usize, usize) {
         (songs::FN_TEXT_RESOLVE, songs::PRO_RESOLVE.to_vec()),
         (songs::FN_TITLE_KEY, songs::PRO_KEY.to_vec()),
         (songs::FN_ARTIST_KEY, songs::PRO_KEY.to_vec()),
+        (songs::FN_TITLE_STREAM_KEY, songs::PRO_STREAM_KEY.to_vec()),
+        (songs::FN_ARTIST_STREAM_KEY, songs::PRO_STREAM_KEY.to_vec()),
     ];
     for s in dance::SITES { sites.push((s, hook::rel32_call(base + s, base + dance::FN_STREAM_FOR).to_vec())); }
     for s in dance::DIRECT { sites.push((s, hook::rel32_call(base + s, base + dance::FN_STATION_STREAM).to_vec())); }
@@ -326,6 +336,8 @@ fn start_up() -> u32 { unsafe {
     // item 3: Spotify's audio through the game's wave players (inject.rs; the link lowers Spotify's own output)
     if let Err(e) = inject::install(base, clone) { log(&format!("inject: {e}")); }
     // item 5: the dance follows the Spotify song's tempo (beat.rs captures Spotify's audio, and feeds inject's ring)
+    #[cfg(feature = "linux-proton")]
+    linux_host::start();
     beat::start();
     // step 3: the wheel icon (embedded PNG, optionally overridden by icon_rgba.bin next to the DLL); 1/2/8 = not there yet.
     // Our slot and texture follow in the loop at the end (icon::keep), once the game's own icons are loaded.
