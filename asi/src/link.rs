@@ -321,7 +321,12 @@ fn pipewire(dir: &std::path::Path) {
     let mut last=String::new();
     let mut art_seen=0u64;
     let mut next_art_read=Instant::now();
-    let mut left=None;
+    let mut station=crate::linux_pause::Station::default();
+    let mut tick=Instant::now();
+    let pause_supported=crate::pause::supported();
+    log(if pause_supported { "link: verified UI-app menu/map pause detector enabled" }
+        else { "link: UI-app pause contract unavailable; menu/map freezing disabled" });
+    let mut paused=false;
     let mut active=false;
     let mut last_report=Instant::now();
     let request=dir.join("request");
@@ -329,22 +334,28 @@ fn pipewire(dir: &std::path::Path) {
     log("link: Linux MPRIS controller ready");
     while !STOP.load(Ordering::SeqCst) {
         crate::songs::report();
-        let want=check_station(true);
-        if want { left=None; }
-        else if active && left.is_none() {left=Some(Instant::now());}
-        let play=want || left.is_some_and(|t| t.elapsed()<GRACE);
+        let was_paused=paused;
+        if pause_supported { paused=crate::pause::sample().unwrap_or(true); }
+        if paused != was_paused { log(&format!("link: game menu/map paused={paused}")); }
+        let now=Instant::now();
+        let observed=check_station_paused(true, paused);
+        let away=paused && pause_tuned_away();
+        let want=observed && !away;
+        if away { station.cancel(); }
+        let play=station.play(want, paused || was_paused, now.duration_since(tick));
+        tick=now;
         let feed=play && crate::inject::installed() && crate::beat::available();
-        crate::inject::pipewire_feed(feed);
+        crate::inject::pipewire_feed(feed && !paused);
         if want != active {
-            log(&format!("link: Spotify station={want} game_audio={feed}"));
+            log(&format!("link: Spotify station={want} game_audio={}",feed && !paused));
             active=want;
         }
         for (at,k) in crate::pad::take() {
-            if want && crate::pad::fresh(at) {
+            if want && !paused && crate::pad::fresh(at) {
                 match k {crate::pad::Skip::Next=>next+=1,crate::pad::Skip::Previous=>prev+=1}
             }
         }
-        let command=format!("{} {} {next} {prev} {}",play as u8,feed as u8,album_art as u8);
+        let command=format!("{} {} {next} {prev} {} {}",play as u8,feed as u8,album_art as u8,paused as u8);
         if let Err(e)=std::fs::write(&tmp,command).and_then(|_|std::fs::rename(&tmp,&request)) {
             if last_report.elapsed().as_secs()>5 {log(&format!("MPRIS: {e}"));last_report=Instant::now();}
         }
@@ -354,7 +365,7 @@ fn pipewire(dir: &std::path::Path) {
             .is_ok_and(|age| age<Duration::from_secs(3));
         if let Some(state)=fresh.then(|| std::fs::read_to_string(&state_path)).and_then(Result::ok) {
             let mut lines=state.lines();
-            crate::dance::MUSIC.store(play && lines.next()==Some("1"),Ordering::Relaxed);
+            crate::dance::MUSIC.store(play && !paused && lines.next()==Some("1"),Ordering::Relaxed);
             let title=lines.next().unwrap_or_default();
             let artist=lines.next().unwrap_or_default();
             let key=format!("{title} / {artist}");
@@ -408,6 +419,22 @@ fn want_now() -> bool {
 
 /// The Proton controller uses this as its tick and commits own-radio credit.
 fn check_station(commit: bool) -> bool {
+    check_station_paused(commit, false)
+}
+
+#[cfg(feature = "linux-proton")]
+fn pause_tuned_away() -> bool {
+    let image=crate::image_base();
+    let r=radio_object(image);
+    let clone=crate::setup::CLONE.load(Ordering::Relaxed);
+    let other=r != 0 && radio_on(r) && unsafe {
+        let cur=player_station(image,r);
+        cur != 0 && cur != clone
+    };
+    other || (WHEEL_AWAY.load(Ordering::Relaxed) && OWN_BY_WHEEL.load(Ordering::Relaxed))
+}
+
+fn check_station_paused(commit: bool, paused: bool) -> bool {
     let image = crate::image_base();
     if image == 0 { return false; }
     let r = radio_object(image);
@@ -424,7 +451,9 @@ fn check_station(commit: bool) -> bool {
     let away = tuned_away(by_radio, wheel_ours, wheel_other, WHEEL_AWAY.load(Ordering::Relaxed));
     let by_wheel = own_by_wheel(by_radio, wheel_ours, OWN_BY_WHEEL.load(Ordering::Relaxed));
     let (now, prev) = (uptime_ms(), TICK_AT_MS.load(Ordering::Relaxed));
-    let own_at = own_credit(by_radio || wheel_ours, other || (away && by_wheel), plays, OWN_AT_MS.load(Ordering::Relaxed), prev, now);
+    let held = paused && own_alive(OWN_AT_MS.load(Ordering::Relaxed), prev, now)
+        && !other && !(away && by_wheel);
+    let own_at = own_credit(by_radio || wheel_ours || held, other || (away && by_wheel), plays, OWN_AT_MS.load(Ordering::Relaxed), prev, now);
     if commit {
         WHEEL_TAKEN.store(w, Ordering::Relaxed);
         WHEEL_AWAY.store(away, Ordering::Relaxed);
@@ -433,7 +462,7 @@ fn check_station(commit: bool) -> bool {
         TICK_AT_MS.store(now,Ordering::Relaxed);
     }
     let own = own_alive(own_at, prev, now);
-    by_radio || game_counts(plays, own, WORLD_RADIOS.load(Ordering::Relaxed))
+    by_radio || game_counts(plays || held, own, WORLD_RADIOS.load(Ordering::Relaxed))
 }
 
 impl Link {

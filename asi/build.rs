@@ -1,5 +1,7 @@
 fn main() {
     println!("cargo:rerun-if-changed=../tools/linux/host");
+    println!("cargo:rerun-if-changed=../tools/linux/host/src/main.rs");
+    println!("cargo:rerun-if-changed=src/linux_pause.rs");
     println!("cargo:rerun-if-changed=../assets/icon.png");
     if std::env::var_os("CARGO_FEATURE_LINUX_PROTON").is_none() {
         return;
@@ -22,17 +24,19 @@ fn main() {
     let target = out.join("linux-host-build");
     let status = std::process::Command::new(std::env::var_os("CARGO").unwrap())
         .args(["build", "--release", "--locked", "--manifest-path", "../tools/linux/host/Cargo.toml",
-                "--target", "x86_64-unknown-linux-gnu"])
+                "--target", "x86_64-unknown-linux-musl"])
         .env("CARGO_TARGET_DIR", &target)
-        // The outer Windows cross-build may pass +crt-static to build scripts.
-        // A static-glibc host helper crashes in NSS during artwork DNS lookup.
+        // Do not inherit Windows cross-build flags. Static musl avoids both a
+        // build-host glibc requirement and static-glibc NSS/DNS failures.
+        // ring's C code still needs a musl compiler (see tools/linux/BUILD.md).
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
         .env_remove("RUSTFLAGS")
-        .env("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS", "-C target-feature=-crt-static")
+        .env("CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS",
+             "-C target-feature=+crt-static -C linker=rust-lld -C link-self-contained=yes")
         .status()
         .expect("could not run Cargo for the native Linux bridge");
     assert!(status.success(), "native Linux bridge build failed");
-    std::fs::copy(target.join("x86_64-unknown-linux-gnu/release/vi_radio_host"),
+    std::fs::copy(target.join("x86_64-unknown-linux-musl/release/vi_radio_host"),
                   out.join("vi_radio_host"))
         .expect("could not embed the native Linux bridge");
 }

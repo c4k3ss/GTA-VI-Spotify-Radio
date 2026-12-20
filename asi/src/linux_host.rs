@@ -2,22 +2,77 @@
 //! Wine's start.exe /unix delegates to the host; the helper owns its session directory.
 use crate::log;
 use std::path::PathBuf;
+use std::ffi::{c_char, CStr, CString};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::process::Command;
 use std::time::{Duration, Instant};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const HOST: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vi_radio_host"));
 
-fn unix_to_wine(path: &str) -> PathBuf {
-    PathBuf::from(format!("Z:{}", path.replace('/', "\\")))
+#[path = "linux_paths.rs"]
+mod paths;
+
+fn wine_export(module: &[u8], name: &[u8]) -> windows_sys::Win32::Foundation::FARPROC {
+    unsafe {
+        let handle = windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(module.as_ptr());
+        if handle.is_null() { None } else {
+            windows_sys::Win32::System::LibraryLoader::GetProcAddress(handle, name.as_ptr())
+        }
+    }
+}
+
+fn is_wine() -> bool {
+    wine_export(b"ntdll.dll\0", b"wine_get_version\0").is_some()
+        || std::env::var_os("WINEPREFIX").is_some()
+        || std::env::var_os("STEAM_COMPAT_DATA_PATH").is_some()
+        || std::env::var_os("LARP_LINUX_DATA").is_some()
+}
+
+fn unix_to_wine(path: &str) -> Option<PathBuf> {
+    use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapFree};
+    let input = CString::new(path).ok()?;
+    if !path.starts_with('/') { return None; }
+    if let Some(export) = wine_export(b"kernel32.dll\0", b"wine_get_dos_file_name\0") {
+        unsafe {
+            let convert: unsafe extern "system" fn(*const c_char) -> *mut u16 = std::mem::transmute(export);
+            let result = convert(input.as_ptr());
+            if !result.is_null() {
+                let mut len = 0;
+                while *result.add(len) != 0 { len += 1; }
+                let wide = std::slice::from_raw_parts(result, len);
+                let output = PathBuf::from(std::ffi::OsString::from_wide(wide));
+                HeapFree(GetProcessHeap(), 0, result.cast());
+                return Some(output);
+            }
+        }
+        return None;
+    }
+    log("Linux bridge: Wine path API unavailable; trying conventional Z: mapping");
+    paths::unix_to_z(path)
+}
+
+fn wine_to_unix(path: &std::path::Path) -> Option<String> {
+    use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapFree};
+    if let Some(export) = wine_export(b"kernel32.dll\0", b"wine_get_unix_file_name\0") {
+        unsafe {
+            let convert: unsafe extern "system" fn(*const u16) -> *mut c_char = std::mem::transmute(export);
+            let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+            let result = convert(wide.as_ptr());
+            if result.is_null() { return None; }
+            let output = CStr::from_ptr(result).to_string_lossy().into_owned();
+            HeapFree(GetProcessHeap(), 0, result.cast());
+            return output.starts_with('/').then_some(output);
+        }
+    }
+    // The bootstrap already has a Unix path; callers can retain that when the
+    // reverse conversion API does not exist.
+    None
 }
 
 pub fn start() {
     // The feature-enabled binary still retains its Windows path if loaded outside Wine.
-    if std::env::var_os("WINEPREFIX").is_none()
-        && std::env::var_os("STEAM_COMPAT_DATA_PATH").is_none()
-        && std::env::var_os("LARP_LINUX_DATA").is_none()
-    {
+    if !is_wine() {
         return;
     }
     let base = std::env::var("LARP_LINUX_DATA").ok()
@@ -30,9 +85,13 @@ pub fn start() {
     };
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
     let unix_dir = format!("{base}/vi-radio-{}-{nonce}", std::process::id());
-    let wine_dir = unix_to_wine(&unix_dir);
+    let Some(wine_dir) = unix_to_wine(&unix_dir) else {
+        log("Linux bridge: Wine could not map the Linux data directory");
+        return;
+    };
     let result = (|| -> std::io::Result<()> {
         std::fs::create_dir_all(&wine_dir)?;
+        let unix_dir = wine_to_unix(&wine_dir).unwrap_or_else(|| unix_dir.clone());
         let host = wine_dir.join("vi_radio_host");
         std::fs::write(&host, HOST)?;
         // A file created through Wine has no Unix execute bit. Proton's Steam

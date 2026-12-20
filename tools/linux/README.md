@@ -1,129 +1,102 @@
-# Spotify Radio on Proton (experimental)
+# Spotify Radio on Linux / Proton
 
-This branch is based on upstream **v0.3.3**. It still builds a **Windows x64 DLL**
-for the runner. The `linux-proton` build embeds a native Linux helper and starts it
-automatically through Wine when the ASI loads. Under Steam Runtime it uses
-`steam-runtime-launch-client --host` so host PipeWire utilities remain available.
-No Python launcher wrapper or PyGObject is required. The upstream Windows
-release does not include this.
+This branch is based on upstream v0.3.3. It builds a Windows x64 ASI for the
+runner, embedding a native Linux helper. The ASI starts that helper through
+Wine; inside Steam Runtime it uses `steam-runtime-launch-client --host`.
+No Python wrapper, separate Spotify startup script or Spotify API key is needed.
+Keep your normal game launcher and any save/session protections.
 
-The player confirmed **v0.3.3 working in-game on CachyOS/LarpCity** on
-2026-12-19. The session log records the new icon slot, song metadata, cover
-textures and PipeWire audio with nonzero peaks. This is an initial test, not
-validation of every feature or runner. Download `linux-proton-v0.3.3.1`
-for this version; the v0.3.2 preview is retained only as an older fallback.
-See the [local rebase/build report](../../docs/linux-proton-v0.3.3-rebase.md)
-for exact validation commands and conflict decisions.
+## Tested setup
 
-The ASI is still loaded by ViceHook from `Larp/mods`. The game launcher (for
-example LarpCity's `jogar.sh`) still starts LarpCity/Proton and may mount shared
-saves or prevent two game sessions; it no longer has to run a Spotify script.
-If an older launcher wraps the game with `tools/linux/vi_radio.py`, remove only
-that wrapper when switching to the self-starting ASI. Do not run both bridges.
+CachyOS, Proton Experimental, LarpCity v1.3.1-linux, ViceHook, GTA VI Xbox
+Series 1.0.2.1 and native desktop Spotify. Player tests confirmed:
 
-## Install
+- In-car audio, song metadata, station icon and changing covers.
+- Menu/map pause and resume.
+- D-pad left + B/X to skip tracks.
+- No brief desktop audio burst on capture, radio-off handback or Alt+F4.
+- Acceptably short pause delay after leaving a car whose radio stops.
 
-### Prebuilt Linux/Proton release
+This does not validate other runners. VODKA, Larp-More-Better, other
+distributions, Steam Deck and Flatpak Spotify remain unverified. Windows
+reports in the main README are not Linux test results. Long-session, world
+radio, forced-kill and audio-server restart behavior need more testing.
 
-For the historical v0.3.2 preview, download `vi_radio.zip` from this fork's
-[releases](https://github.com/vantajem/GTA-VI-Spotify-Radio-Linux/releases)
-and verify it against `SHA256SUMS.txt`. With the game closed, extract
-`vi_radio.asi` into `Larp/mods` next to ViceHook. Keep only one copy of the mod.
-Keep your existing configuration and launcher. Do not run the old Python bridge.
-The ASI contains the native helper; there is no separate helper to install.
-Install `pipewire-pulse` and `libpulse` on CachyOS (`pactl` and `parec` must
-be available), and use the native Spotify desktop client in the same session.
-See steps 3–4 below for session access and playback details.
+## Install / update
 
-For changing covers, add `album_art = true` to `vi_radio.toml`; it is off
-by default. The release's `vi_radio.dll` is an alternative filename of the
-same binary, **not** a second plugin to install alongside the ASI.
-`vi_radio.pdb` is optional debugging information, not required to play.
-Updates are manual in this build.
+1. Close the game. Download `vi_radio.zip` and `SHA256SUMS.txt` from the
+   [Linux fork's releases](https://github.com/vantajem/GTA-VI-Spotify-Radio-Linux/releases).
+   Check the release notes: older binaries do not contain every change here.
+   Verify the ZIP's SHA-256 before extracting.
+2. Put its `vi_radio.asi` in `Larp/mods` beside ViceHook, replacing the previous
+   ASI. Keep only one copy. The separate DLL is the same binary under another
+   name; do not install both. PDB symbols are optional.
+3. Keep `vi_radio.toml` and your normal game launcher. Remove an old
+   `vi_radio.py` wrapper if present; do not run both bridges.
+4. Install PipeWire with its PulseAudio compatibility service, `pactl` and
+   `parec` (`pipewire-pulse` and `libpulse` on CachyOS). Open native desktop
+   Spotify, load a song, then start the game normally and select Spotify.
 
-The first binary release was built on CachyOS with glibc 2.44. It is not a
-portable, all-distribution Linux build: older glibc versions may require a
-source build. Other runners, Flatpak Spotify and Steam Deck remain unverified.
+The runner must retain access to your desktop session bus and PulseAudio
+socket. The Linux data directory (`LARP_LINUX_DATA`, otherwise
+`$HOME/.local/share/larp`) must be mapped into Wine. The ASI uses Wine's path
+conversion APIs; Z: is a compatibility fallback when that API is unavailable.
+Wine detection also probes `ntdll!wine_get_version`.
 
-### Build from source
+Linux updates are manual. Windows self-update is disabled in this build.
+Do not replace an ASI while the game is running.
 
-1. On x86-64 Linux, from `asi/`, using the project's Rust toolchain and the
-   Windows MSVC SDK, run:
+## Settings and behavior
 
-   ```sh
-   cargo build --locked --release --target x86_64-pc-windows-msvc --features linux-proton
-   ```
+- `album_art = true`: use the current cover; default off. HTTPS PNG/JPEG
+  covers are downloaded asynchronously and cropped to 256×256.
+- `controller_skip = true`: hold d-pad left and tap B/Circle for next,
+  X/Square for previous. XInput, HID and already-open SDL3 controllers are
+  observed without initializing SDL or consuming the game's events. Mirrored
+  input is deduplicated; the game must own the foreground window.
+- `volume_db`: station gain from −20 to +10 dB.
+- `world_radios`: retained upstream setting, not separately validated here.
 
-   This also builds and embeds `tools/linux/host` for x86-64 Linux. Cross-compiling
-   the ASI requires an MSVC-compatible linker and Windows SDK/CRT import
-   libraries. A local build used `lld-link`, `xwin` libraries and
-   `-C target-feature=+crt-static`. The nested native-helper build clears
-   `CARGO_ENCODED_RUSTFLAGS` and `RUSTFLAGS` and explicitly uses
-   `-C target-feature=-crt-static` for Linux: statically linking glibc can crash
-   artwork DNS resolution.
-2. With the game closed, copy `target/x86_64-pc-windows-msvc/release/vi_radio.dll`
-   to `Larp/mods/vi_radio.asi` for LarpCity with ViceHook. Load only one copy.
-   Self-update is disabled in this feature build so a Windows release cannot
-   replace the Linux/Proton ASI.
-3. On the Linux host install PipeWire with its PulseAudio compatibility service,
-   `pactl` and `parec`. On CachyOS these are provided by `pipewire-pulse` and
-   `libpulse`. Start the native Spotify client and load a song, then start the
-   game normally. The ASI starts its embedded host helper itself. The Wine `Z:`
-   drive must see `LARP_LINUX_DATA` (or `$HOME/.local/share/larp` if unset);
-   the runner must preserve access to the session bus and PulseAudio socket.
-   Keep any unrelated save-mount and session-lock rules.
-4. Select **Spotify** on the radio wheel. The helper pauses Spotify on initial
-   connection if the station isn't selected, plays it when tuned in, and pauses
-   it when tuned away after the station grace period.
+Menu/map pause freezes playback the mod owns and retains the capture output.
+Closing a menu does not deliberately resume an observable manual pause.
+A redundant manual Pause while Spotify is already mod-paused cannot be
+distinguished through MPRIS. No sample-exact pause timing is promised.
 
-## How it works
+Leaving a car is not itself a command to pause. While the game still plays
+the station as your radio, audio can continue from the car. Once station
+ownership ends, the Linux controller uses a 300 ms debounce plus polling
+before pausing, rather than the previous five-second silent grace period.
 
-The native helper talks to `org.mpris.MediaPlayer2.spotify` on the session bus.
-It routes Spotify playback streams to a temporary virtual output and reads
-the monitor at 48 kHz, stereo, signed 16-bit PCM. The private `audio` file
-contains a little-endian u32 block counter and 32 circular slots of 960 frames
-each. The host writes a slot before publishing the incremented counter.
-The ASI converts the samples to floats for the existing game mixer and beat
-tracker. The helper restores the previous output on normal shutdown. A stalled
-request stops audio after three seconds; the helper waits up to 30 seconds for
-the ASI to resume before cleaning up. A normal unload stops it immediately.
+Linux does not implement upstream's optional `continuous_playback` mode
+(keep advancing silently after leaving the station), playing handback for
+`pause_on_start = false`, Windows local-file normalization or Windows
+accessibility-based artist enrichment.
 
-Check `vi_radio.log` for `Linux bridge: native helper ready`, `Linux MPRIS`,
-`PipeWire: ready` and a nonzero `peak`. Host errors are appended to
-`vi_radio_host.log` under the Linux data directory.
-If routing fails, the helper tries to return the stream to the desktop.
-If the game or helper is killed abruptly, use the desktop mixer to move Spotify
-back to your speakers. The helper needs no Spotify API key.
+## Audio routing and recovery
 
-### Historical v0.3.2 testing and current limitations
+The helper routes Spotify to a private virtual output and reads its monitor
+at 48 kHz, stereo S16LE. It publishes a counter plus a 32-slot shared PCM ring
+for the ASI's mixer. Captured samples are discarded across menu transitions
+instead of replaying stale buffered sound.
 
-In the v0.3.2 preview, the self-starting native helper and in-car audio were
-confirmed on CachyOS with LarpCity v1.3.1-linux, ViceHook, Proton Experimental and Spotify via
-spotify-launcher. The Linux feature build embeds the built-in icon as RGBA
-pixels at compile time instead of using Proton's unavailable WinRT decoder
-(`0x80040154`). Set `album_art = true` in `Larp/mods/vi_radio.toml` to show the
-current song's cover in the wheel; the default remains `false`. The helper
-obtains `mpris:artUrl` from Spotify, downloads HTTPS PNG/JPEG artwork, and
-publishes a 256×256 image to the ASI. Covers may take a few seconds to appear.
-The v0.3.2 icon and changing covers were confirmed in-game on the tested LarpCity
-setup. Windows local-file normalization and Windows accessibility lookups are
-not ported. Other runners,
-controllers, Flatpak clients and Steam Deck are unverified. The native helper
-is built for x86-64 Linux with the build host's GNU libc; older distributions
-may need a build on that system.
+Startup prepares/protects the route before playback. Handback waits for the
+observed pause and audio tail, restores the route muted, then checks for a
+routing-triggered resume before restoring the previous mute state. Existing
+manual output/mute changes are not intentionally overwritten.
 
-The Linux controller uses the upstream v0.3.3 wheel-based own-radio tracking
-and `volume_db` game-output gain, while keeping the native 48 kHz stereo PCM
-path (Windows capture-session volume compensation and 7.1 capture are not
-needed for that path). Covers still use asynchronous HTTPS fetching and
-token-matched RGBA publications. The new upstream station row and independently
-owned icon slot are retained; no donor row or Vault icon slot is restored.
-`continuous_playback` and `pause_on_start = false` / playing hand-back remain
-Windows-only: the Linux helper retains its pause-on-connect and five-second
-tune-away grace behavior. Self-update remains disabled for `linux-proton`.
+An uncertain restoration fails conservatively: Spotify can remain muted or
+on a retained virtual output rather than burst through the desktop speakers.
+After closing the game, pause Spotify, select your speakers/headphones in the
+desktop mixer, and restore Spotify's mute/volume if necessary. SIGKILL,
+audio-server restart, newly recreated streams and manual route changes are
+not covered by a guarantee of silent recovery.
 
-For broader v0.3.3 validation, manually test ASI/helper startup,
-wheel name/icon and other stations, song/artist updates, tune-in/out and car exit,
-house/world radios, controller skip, in-game audio levels/beat tracking,
-rapid cover changes, save/world reloads, helper failure recovery and normal
-shutdown/output restoration. No game was launched for this source rebase.
+Logs: `vi_radio.log` beside the ASI and `vi_radio_host.log` under the Linux
+data directory. Controller edge/queue logs help distinguish input rejection
+from a failed MPRIS command. Attach relevant logs to a bug report.
+
+## Build
+
+See [BUILD.md](BUILD.md) for the static-musl helper and ASI cross-build.
+The helper does not require the build host's glibc, but still requires the
+host's audio utilities and services.
