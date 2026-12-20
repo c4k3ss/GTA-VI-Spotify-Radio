@@ -8,6 +8,13 @@
 
 <h4 align="center">Your Spotify as a real station on GTA VI's radio wheel, played through the game's own audio</h4>
 
+> **This is a fork of [c4k3ss/GTA-VI-Spotify-Radio](https://github.com/c4k3ss/GTA-VI-Spotify-Radio) v0.3.3** that merges the open pull requests
+> ([#5](https://github.com/c4k3ss/GTA-VI-Spotify-Radio/pull/5) song text on foot, [#15](https://github.com/c4k3ss/GTA-VI-Spotify-Radio/pull/15) Apple Music + controls + audio chain,
+> [#16](https://github.com/c4k3ss/GTA-VI-Spotify-Radio/pull/16) Deezer, [#17](https://github.com/c4k3ss/GTA-VI-Spotify-Radio/pull/17) Spotifast) and adds repeat/shuffle controls with on-screen badges.
+> Credit for those goes to their authors (IsraPerez98, Macovei Tudor, SrCapuchino, iamRJANO) and to c4k3ss for the mod itself.
+> Not tested by upstream; **auto-update is off by default here** (upstream's releases would replace this build), so update by hand.
+> Issues with this fork belong here, not upstream.
+
 <p align="center">
   <a href="#features">Features</a> •
   <a href="#screenshots">Screenshots</a> •
@@ -163,7 +170,7 @@ one has run a minute. If a new version doesn't get going (it rejects your game b
 running a minute), the previous one comes back by itself and that version is skipped. Your own `icon_rgba.bin` is
 never replaced. Two settings in `vi_radio.toml` choose what happens:
 
-* `auto_update = on` (the default) updates by itself, `ask` asks you first in a Yes / No box when the game starts,
+* `auto_update = on` updates by itself (in this fork the default is `off`: the updater only knows upstream's releases), `ask` asks you first in a Yes / No box when the game starts,
   and `off` never checks (`true` / `false` work too).
 * `auto_update_rc = off` (the default) leaves release candidates (test versions before a release) alone; `on` or
   `ask` takes them as well. It is never freer than `auto_update`: with `auto_update = off` nothing updates.

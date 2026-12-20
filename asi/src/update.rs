@@ -85,7 +85,7 @@ fn file_name(me: &Path) -> String { me.file_name().map(|n| n.to_string_lossy().i
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Mode { Off, Ask, On }
 
-/// The update settings in `vi_radio.toml`: `auto_update` (stable releases, default on) and `auto_update_rc`
+/// The update settings in `vi_radio.toml`: `auto_update` (stable releases, default off in this fork) and `auto_update_rc`
 /// (release candidates, default off; never freer than `auto_update`, so `auto_update = off` turns all updates off).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Modes { stable: Mode, rc: Mode }
@@ -97,7 +97,7 @@ impl Modes {
             None => default,
             Some(v) => mode_of(&v).unwrap_or_else(|| { bad.push(format!("{key} = {v}")); default }),
         };
-        let stable = get("auto_update", Mode::On);
+        let stable = get("auto_update", Mode::Off); // fork: upstream's releases would replace this build
         let rc = get("auto_update_rc", Mode::Off).min(stable);
         (Modes { stable, rc }, bad)
     }
@@ -775,9 +775,9 @@ mod tests {
         assert_eq!(modes("# settings\n  auto_update=false   # no updates\n"), m(Off, Off));
         assert_eq!(modes("AUTO_UPDATE = FALSE"), m(Off, Off));
         assert_eq!(modes("auto_update = true\n"), m(On, Off));
-        assert_eq!(modes("# auto_update = false\n"), m(On, Off));
-        // defaults: stable releases on, release candidates off
-        assert_eq!(modes(""), m(On, Off));
+        assert_eq!(modes("# auto_update = false\n"), m(Off, Off));
+        // defaults (this fork): nothing updates by itself
+        assert_eq!(modes(""), m(Off, Off));
         assert_eq!(modes("auto_update = ask"), m(Ask, Off));
         assert_eq!(modes("auto_update = \"ask\""), m(Ask, Off));
         assert_eq!(modes("auto_update = 'off'"), m(Off, Off));
