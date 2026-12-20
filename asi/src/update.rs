@@ -781,7 +781,8 @@ mod tests {
         assert_eq!(modes("auto_update = ask"), m(Ask, Off));
         assert_eq!(modes("auto_update = \"ask\""), m(Ask, Off));
         assert_eq!(modes("auto_update = 'off'"), m(Off, Off));
-        assert_eq!(modes("auto_update_rc = on"), m(On, On));
+        assert_eq!(modes("auto_update_rc = on"), m(Off, Off)); // off by default caps it
+        assert_eq!(modes("auto_update = on\nauto_update_rc = on"), m(On, On));
         assert_eq!(modes("auto_update_rc = ask\nauto_update = on"), m(On, Ask));
         // an RC goes by the stricter of the two: off turns everything off
         assert_eq!(modes("auto_update = ask\nauto_update_rc = on"), m(Ask, Ask));
@@ -789,10 +790,10 @@ mod tests {
         // the last line wins; a value it does not know keeps the default and is reported
         assert_eq!(modes("auto_update = off\nauto_update = on"), m(On, Off));
         let (got, bad) = Modes::parse("auto_update = maybe\nauto_update_rc = yes");
-        assert_eq!(got, m(On, Off));
+        assert_eq!(got, m(Off, Off));
         assert_eq!(bad, vec!["auto_update = maybe".to_string(), "auto_update_rc = yes".to_string()]);
         // another key that starts the same is another setting
-        assert_eq!(modes("auto_update_rc = on\nauto_updates = off"), m(On, On));
+        assert_eq!(modes("auto_update = on\nauto_update_rc = on\nauto_updates = off"), m(On, On));
     }
 
     fn rel(tag: &str, rc: bool) -> Release {
