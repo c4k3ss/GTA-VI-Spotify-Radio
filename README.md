@@ -20,6 +20,20 @@
   <a href="#license">License</a>
 </p>
 
+> **Linux / Proton fork:** the `linux-proton` build embeds and starts its native
+> Spotify bridge from the ASI. It does **not** need `tools/linux/vi_radio.py` or
+> a separate Spotify launcher script; keep your normal game launcher and any
+> save-mount/session-lock rules. Download the [Linux/Proton release](https://github.com/vantajem/GTA-VI-Spotify-Radio-Linux/releases),
+> not the Windows release linked below, or build the opt-in feature from this branch.
+> See [Linux setup and limitations](tools/linux/README.md).
+> This branch rebases the Linux changes onto **v0.3.3**. The player confirmed
+> it working on CachyOS/LarpCity on 2026-12-19; logs show audio, metadata,
+> the new icon slot and album covers. Download the `linux-proton-v0.3.3.1`
+> release for this version.
+> The Linux build embeds the icon as RGBA
+> to bypass Proton's WinRT decoder and supports covers when `album_art = true`.
+> The Windows-specific features described below do not all apply to this build.
+
 ## Features
 
 * **A station on the wheel** - "Spotify", with its own icon, next to the game's stations
@@ -165,8 +179,14 @@ VODKA have been tried.
 with your `vi_radio.log`. A working run helps as much as a broken one. The first report for each runtime or runtime
 version gets a row here, with your GitHub name and a link to your report.
 
-**Linux** (through Wine or Proton): untested, and unlikely to work, since the mod finds Spotify through Windows' own
-media controls and the Windows Spotify app.
+**Linux / Proton (experimental fork):** [Build and install the self-starting MPRIS/PipeWire bridge](tools/linux/README.md).
+In the historical v0.3.2 preview, in-car audio and station controls were confirmed on
+CachyOS with LarpCity v1.3.1-linux, ViceHook, Proton Experimental and the native Spotify
+desktop client. No separate Python
+helper or wrapper is needed; a game launcher may still be needed for LarpCity and shared
+saves. The default build still uses Windows media controls. The wheel icon and
+changing album covers were confirmed on that v0.3.2 LarpCity setup.
+The v0.3.3 Linux rebase has an initial player-confirmed LarpCity test; see the Linux instructions for remaining tests.
 
 ## What It Touches
 

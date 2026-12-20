@@ -7,6 +7,8 @@ license = "MIT"
 repository = "https://github.com/c4k3ss/GTA-VI-Spotify-Radio"
 
 [features]
+# Opt-in host bridge for the Windows DLL running under Proton.
+linux-proton = []
 # research exports for tools/inject.py `call` (memory dumps, text/native logs, watchpoints, the mixer recorder)
 dev = []
 
@@ -34,6 +36,9 @@ windows-core = "0.62"
 # self-update (update.rs): the release JSON and the download's SHA-256
 serde_json = "1"
 sha2 = "0.10"
+
+[build-dependencies]
+png = "0.17"
 
 [profile.release]
 opt-level = 2

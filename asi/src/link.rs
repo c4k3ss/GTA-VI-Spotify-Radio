@@ -151,6 +151,11 @@ impl Link {
 }
 
 fn run() {
+    #[cfg(feature = "linux-proton")]
+    if let Some(dir) = std::env::var_os("LARP_SPOTIFY_BRIDGE") {
+        pipewire(std::path::Path::new(&dir));
+        return;
+    }
     // Core Audio (inject.rs, Spotify's session volume) needs COM on this thread; WinRT works in the same MTA
     unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED); }
     let toml = std::fs::read_to_string(crate::our_dir().join("vi_radio.toml")).unwrap_or_default();
@@ -302,10 +307,107 @@ fn game_plays_us() -> bool {
     plays
 }
 
-/// Our station plays for the player (driver or passenger, or on the headphones) with the radio on, the game goes on
-/// playing it after that (OWN_AT_MS), or (world_radios) the game plays it at any receiver. Same answer as tick() gives;
-/// reads only (and the game's own vehicle -> emitter lookup, see game::player_station).
+#[cfg(feature = "linux-proton")]
+fn pipewire(dir: &std::path::Path) {
+    let config=std::fs::read_to_string(crate::our_dir().join("vi_radio.toml")).unwrap_or_default();
+    let album_art=toml_bool(&config,"album_art").unwrap_or(false);
+    if let Some(db) = volume_db(&config) {
+        crate::inject::set_volume_db(db);
+        log(&format!("link: volume_db = {db:+.1} (Linux game mixer output)"));
+    }
+    WORLD_RADIOS.store(toml_bool(&config,"world_radios").unwrap_or(false), Ordering::Relaxed);
+    if toml_bool(&config,"controller_skip").unwrap_or(true) { crate::pad::start(); }
+    let (mut next,mut prev)=(0u32,0u32);
+    let mut last=String::new();
+    let mut art_seen=0u64;
+    let mut next_art_read=Instant::now();
+    let mut left=None;
+    let mut active=false;
+    let mut last_report=Instant::now();
+    let request=dir.join("request");
+    let tmp=dir.join("request.tmp");
+    log("link: Linux MPRIS controller ready");
+    while !STOP.load(Ordering::SeqCst) {
+        crate::songs::report();
+        let want=check_station(true);
+        if want { left=None; }
+        else if active && left.is_none() {left=Some(Instant::now());}
+        let play=want || left.is_some_and(|t| t.elapsed()<GRACE);
+        let feed=play && crate::inject::installed() && crate::beat::available();
+        crate::inject::pipewire_feed(feed);
+        if want != active {
+            log(&format!("link: Spotify station={want} game_audio={feed}"));
+            active=want;
+        }
+        for (at,k) in crate::pad::take() {
+            if want && crate::pad::fresh(at) {
+                match k {crate::pad::Skip::Next=>next+=1,crate::pad::Skip::Previous=>prev+=1}
+            }
+        }
+        let command=format!("{} {} {next} {prev} {}",play as u8,feed as u8,album_art as u8);
+        if let Err(e)=std::fs::write(&tmp,command).and_then(|_|std::fs::rename(&tmp,&request)) {
+            if last_report.elapsed().as_secs()>5 {log(&format!("MPRIS: {e}"));last_report=Instant::now();}
+        }
+        let state_path=dir.join("state");
+        let fresh=std::fs::metadata(&state_path).and_then(|m| m.modified())
+            .and_then(|t| t.elapsed().map_err(std::io::Error::other))
+            .is_ok_and(|age| age<Duration::from_secs(3));
+        if let Some(state)=fresh.then(|| std::fs::read_to_string(&state_path)).and_then(Result::ok) {
+            let mut lines=state.lines();
+            crate::dance::MUSIC.store(play && lines.next()==Some("1"),Ordering::Relaxed);
+            let title=lines.next().unwrap_or_default();
+            let artist=lines.next().unwrap_or_default();
+            let key=format!("{title} / {artist}");
+            if !title.is_empty() && last!=key {
+                crate::icon::show_art(None);
+                art_seen=0;
+                let song=song_text(title,artist,None);
+                unsafe {songs::set_song(&song.0,&song.1);}
+                log(&format!("link: song text -> {key}"));
+                last=key;
+            }
+            let token=lines.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+            if album_art && (token != art_seen || (token != 0 && crate::icon::art_target() != Some(token)))
+                && Instant::now() >= next_art_read {
+                next_art_read=Instant::now()+Duration::from_millis(500);
+                if token == 0 {
+                    crate::icon::show_art(None);
+                    art_seen=0;
+                } else if let Ok(bytes)=std::fs::read(dir.join("art")) {
+                    if let Some(pixels)=bridge_art(&bytes,token) {
+                        crate::icon::show_art(Some((token,pixels)));
+                        art_seen=token;
+                        log(&format!("link: album cover -> token {token}"));
+                    }
+                }
+            }
+        } else if !last.is_empty() || art_seen != 0 {
+            crate::icon::show_art(None);
+            art_seen=0;
+            last.clear();
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    crate::inject::pipewire_feed(false);
+    let _ = std::fs::write(dir.join("stop"), b"1");
+    let _=std::fs::remove_file(request);
+    crate::pad::stop();
+}
+
+#[cfg(feature = "linux-proton")]
+fn bridge_art(bytes: &[u8], token: u64) -> Option<Vec<u8>> {
+    if token == 0 || bytes.len() != 8 + crate::icon::PIXELS { return None; }
+    if u64::from_le_bytes(bytes[..8].try_into().ok()?) != token { return None; }
+    Some(bytes[8..].to_vec())
+}
+
+/// Read-only check for the Windows controller between ticks.
 fn want_now() -> bool {
+    check_station(false)
+}
+
+/// The Proton controller uses this as its tick and commits own-radio credit.
+fn check_station(commit: bool) -> bool {
     let image = crate::image_base();
     if image == 0 { return false; }
     let r = radio_object(image);
@@ -315,11 +417,21 @@ fn want_now() -> bool {
     let (cur, on) = (unsafe { player_station(image, r) }, radio_on(r));
     let by_radio = on && cur == clone;
     let other = on && cur != 0 && cur != clone;
-    let (wheel_ours, wheel_other) = wheel_since(crate::songs::WHEEL.load(Ordering::Relaxed), WHEEL_TAKEN.load(Ordering::Relaxed));
-    let away = tuned_away(by_radio, wheel_ours, wheel_other, WHEEL_AWAY.load(Ordering::Relaxed))
-        && own_by_wheel(by_radio, wheel_ours, OWN_BY_WHEEL.load(Ordering::Relaxed));
+    // Commit exactly the observation used below. A second WHEEL load could consume a
+    // newer event without ever applying it (the game's script thread publishes it).
+    let w = crate::songs::WHEEL.load(Ordering::Relaxed);
+    let (wheel_ours, wheel_other) = wheel_since(w, WHEEL_TAKEN.load(Ordering::Relaxed));
+    let away = tuned_away(by_radio, wheel_ours, wheel_other, WHEEL_AWAY.load(Ordering::Relaxed));
+    let by_wheel = own_by_wheel(by_radio, wheel_ours, OWN_BY_WHEEL.load(Ordering::Relaxed));
     let (now, prev) = (uptime_ms(), TICK_AT_MS.load(Ordering::Relaxed));
-    let own_at = own_credit(by_radio || wheel_ours, other || away, plays, OWN_AT_MS.load(Ordering::Relaxed), prev, now);
+    let own_at = own_credit(by_radio || wheel_ours, other || (away && by_wheel), plays, OWN_AT_MS.load(Ordering::Relaxed), prev, now);
+    if commit {
+        WHEEL_TAKEN.store(w, Ordering::Relaxed);
+        WHEEL_AWAY.store(away, Ordering::Relaxed);
+        OWN_BY_WHEEL.store(by_wheel, Ordering::Relaxed);
+        OWN_AT_MS.store(own_at,Ordering::Relaxed);
+        TICK_AT_MS.store(now,Ordering::Relaxed);
+    }
     let own = own_alive(own_at, prev, now);
     by_radio || game_counts(plays, own, WORLD_RADIOS.load(Ordering::Relaxed))
 }
@@ -721,6 +833,17 @@ fn toml_value(toml: &str, key: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "linux-proton")]
+    #[test]
+    fn bridge_cover_rejects_stale_or_incomplete_publications() {
+        let mut file = vec![0; 8 + crate::icon::PIXELS];
+        file[..8].copy_from_slice(&7u64.to_le_bytes());
+        file[8] = 42;
+        assert_eq!(bridge_art(&file, 7).unwrap()[0], 42);
+        assert!(bridge_art(&file, 8).is_none());
+        assert!(bridge_art(&file, 0).is_none());
+        assert!(bridge_art(&file[..file.len() - 1], 7).is_none());
+    }
     fn f(s: &str) -> (String, Vec<String>) { split_features(s) }
     fn v(a: &[&str]) -> Vec<String> { a.iter().map(|s| s.to_string()).collect() }
     #[test]

@@ -152,6 +152,23 @@ fn nap(ms: u64) -> bool {
 
 fn run() {
     let _dead = DeadOnPanic;
+    #[cfg(feature = "linux-proton")]
+    if let Some(dir) = std::env::var_os("LARP_SPOTIFY_BRIDGE") {
+        let mut last_err = String::new();
+        while !STOP.load(Ordering::SeqCst) {
+            if let Err(e) = pipewire(std::path::Path::new(&dir)) {
+                let error = e.to_string();
+                if last_err != error {
+                    log(&format!("PipeWire: waiting for host audio: {error}"));
+                    last_err = error;
+                }
+                if !nap(1000) { break; }
+            } else {
+                break;
+            }
+        }
+        return;
+    }
     unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
     let mut dsp = Dsp::new();
     let mut last_err = String::new();
@@ -186,6 +203,62 @@ fn run() {
         }
     }
     unsafe { CoUninitialize(); }
+}
+
+/// Read published stereo blocks from the Linux helper's per-session ring.
+#[cfg(feature = "linux-proton")]
+fn pipewire(dir: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    let audio = std::fs::File::open(dir.join("audio"))?;
+    let _ready = CaptureReady::new(&CAPTURE_READY);
+    let mut dsp = Dsp::new();
+    let mut seq = 0u32;
+    let mut raw = [0u8;3840];
+    let mut stereo = [0f32;1920];
+    let mut mono = [0f32;960];
+    let mut report = now_s();
+    let mut peak = 0f32;
+    let mut check = Instant::now();
+    log("PipeWire: ready, 48 kHz stereo");
+    while !STOP.load(Ordering::SeqCst) {
+        if check.elapsed() >= Duration::from_secs(2) {
+            let live = std::fs::metadata(dir.join("ready"))
+                .and_then(|m| m.modified())
+                .and_then(|t| t.elapsed().map_err(std::io::Error::other))
+                .is_ok_and(|age| age < Duration::from_secs(5));
+            if !live { return Err(std::io::Error::other("host heartbeat stopped")); }
+            check = Instant::now();
+        }
+        let mut head = [0;4];
+        if audio.seek_read(&mut head, 0)? != 4 { break; }
+        let end = u32::from_le_bytes(head);
+        let mut gap = end.wrapping_sub(seq)>12;
+        if gap { seq=end.wrapping_sub(3); }
+        let now = now_s();
+        while seq != end {
+            if audio.seek_read(&mut raw, 4+u64::from(seq%32)*3840)? != raw.len() {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            for (out,bytes) in stereo.iter_mut().zip(raw.chunks_exact(2)) {
+                *out = i16::from_le_bytes([bytes[0],bytes[1]]) as f32/32768.;
+                peak=peak.max(out.abs());
+            }
+            for (out,pair) in mono.iter_mut().zip(stereo.chunks_exact(2)) {
+                *out=(pair[0]+pair[1])*0.5;
+            }
+            crate::inject::push(Some(&stereo),960,now);
+            dsp.push(&mono,now-f64::from(end.wrapping_sub(seq))*0.02,gap);
+            gap=false;
+            seq=seq.wrapping_add(1);
+            if now-report>5. {
+                log(&format!("PipeWire: packets={seq} peak={peak:.3} {}",crate::inject::stats()));
+                report=now;
+                peak=0.;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(7));
+    }
+    Ok(())
 }
 
 /// The Spotify.exe whose parent is not a Spotify.exe (its tree holds the audio).
