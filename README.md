@@ -182,7 +182,9 @@ and tested by [vantajem](../../issues/21). We can't test it ourselves.
   closes.
 * **Spotify's volume in the Windows volume mixer**: while the station plays, Spotify's own output is turned down to
   -80 dB, so you only hear it through the game, and it is put back when you tune away or close the game window. The old
-  volume is kept in `vi_radio_spotify_volume.txt` until then. If the game ends any other way (a crash, "End process", a
+  volume is kept in `vi_radio_spotify_volume.txt` until then. Windows keeps that volume per sound device, so only the
+  device Spotify plays on is turned down, and `vi_radio_spotify_devices.txt` lists it until its volume is back. That
+  works for a headset that was switched off meanwhile too: it has its old volume when it is back. If the game ends any other way (a crash, "End process", a
   restart from the game's own menu), or Spotify has no sound output at that moment, the next game start puts it back (or
   raise Spotify in the volume mixer yourself).
 * **The game window's messages**: it watches the thread that owns the game window for the window being closed
@@ -215,7 +217,7 @@ and tested by [vantajem](../../issues/21). We can't test it ourselves.
 * **A message box**, only with `auto_update = ask` (or `auto_update_rc = ask`) and only when an update is out: it
   asks at game start whether to update, and says when the update is in place.
 * **Files next to the DLL**: `vi_radio.log` (what it did; look here if something is off), `vi_radio_state.json`,
-  `vi_radio_spotify_volume.txt`, `vi_radio_loudness.txt` (local files measured); after an update `vi_radio.asi.old` and `vi_radio_update.txt` for a while.
+  `vi_radio_spotify_volume.txt`, `vi_radio_spotify_devices.txt`, `vi_radio_loudness.txt` (local files measured); after an update `vi_radio.asi.old` and `vi_radio_update.txt` for a while.
 
 ## How It Works
 
