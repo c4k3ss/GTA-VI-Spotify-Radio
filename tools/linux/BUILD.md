@@ -49,7 +49,8 @@ fake pactl responses; they do not control desktop Spotify or prove real
 PipeWire/game behavior. `dbus-daemon` must be available for these tests.
 The same native test command also compiles the ASI's pure pause snapshot
 detector, pause policy and Wine path conversion tests directly from their
-source modules. No game memory or Windows APIs are used by those tests.
+source modules, plus the four-line presentation-state parser. No game memory
+or Windows APIs are used by those tests.
 
 The live pause reader uses `ReadProcessMemory` on the current process and
 rejects failed or partial reads. Startup logs name the failed build identity
@@ -81,4 +82,7 @@ a pre-existing ring. These native tests do not establish Wine mapping behavior.
 Volume-guard tests use private temporary state directories and private D-Bus
 services. They cover durable journals, locking, process identity and explicitly
 requested recovery; they never read or change desktop Spotify's volume.
+MPRIS fixtures also delay volume application across ticks to check both gate
+and restoration confirmations. A Set reply alone never grants Play, and
+pending restoration must not re-mute or tear down the retained route.
 Build/test success does not establish runner or controller compatibility.

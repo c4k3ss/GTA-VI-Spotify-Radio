@@ -84,6 +84,13 @@ observed pause and audio tail, restores the route muted, then checks for a
 routing-triggered resume before restoring the previous mute state. Existing
 manual output/mute changes are not intentionally overwritten.
 
+A successful MPRIS volume write is not an immediate readback confirmation.
+Startup waits across ticks for an observed exact zero before issuing Play.
+If zero is still unconfirmed after three seconds, capture startup is blocked
+until the station is deselected/reselected. Volume restoration is requested
+once, with the journal retained while its readback is pending; that wait does
+not restart capture or suppress metadata/cover publication.
+
 New Spotify inputs are muted before moving them into capture; only mutes
 applied by the helper are released after routing is observed. Detection is
 still polled, so playback before discovery is not covered. Private outputs
