@@ -327,6 +327,9 @@ fn pipewire(dir: &std::path::Path) {
     log(if pause_supported { "link: verified UI-app menu/map pause detector enabled" }
         else { "link: UI-app pause contract unavailable; menu/map freezing disabled" });
     let mut paused=false;
+    let mut invalid_snapshots=0u64;
+    let mut invalid_since=Instant::now();
+    let mut next_invalid_report=None;
     let mut active=false;
     let mut last_report=Instant::now();
     let request=dir.join("request");
@@ -335,7 +338,32 @@ fn pipewire(dir: &std::path::Path) {
     while !STOP.load(Ordering::SeqCst) {
         crate::songs::report();
         let was_paused=paused;
-        if pause_supported { paused=crate::pause::sample().unwrap_or(true); }
+        if pause_supported {
+            let now=Instant::now();
+            match crate::pause::sample() {
+                Some(value) => {
+                    if next_invalid_report.is_some() {
+                        log(&format!("link: UI-app pause snapshot recovered after {invalid_snapshots} invalid sample(s) over {:.1} s",
+                            now.duration_since(invalid_since).as_secs_f32()));
+                    }
+                    invalid_snapshots=0;
+                    next_invalid_report=None;
+                    paused=value;
+                }
+                None => {
+                    if invalid_snapshots == 0 { invalid_since=now; }
+                    invalid_snapshots=invalid_snapshots.saturating_add(1);
+                    // This loop sleeps 150 ms: ignore transient churn and report
+                    // only after 20 consecutive invalid samples (about 3 s).
+                    if invalid_snapshots >= 20 && next_invalid_report.is_none_or(|due| now >= due) {
+                        log(&format!("link: UI-app pause snapshot invalid: streak={invalid_snapshots}, elapsed={:.1} s; holding paused",
+                            now.duration_since(invalid_since).as_secs_f32()));
+                        next_invalid_report=Some(now+Duration::from_secs(30));
+                    }
+                    paused=true;
+                }
+            }
+        }
         if paused != was_paused { log(&format!("link: game menu/map paused={paused}")); }
         let now=Instant::now();
         let observed=check_station_paused(true, paused);

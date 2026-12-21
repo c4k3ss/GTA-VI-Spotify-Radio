@@ -25,6 +25,14 @@ use zbus::{
 #[path = "../../../../asi/src/linux_pause.rs"]
 mod pause_policy;
 use pause_policy::{Action, Playback};
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../../../asi/src/pause_snapshot.rs"]
+mod pause_snapshot;
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../../../asi/src/linux_paths.rs"]
+mod linux_paths;
 mod handoff;
 use handoff::{Handoff, Step};
 
