@@ -84,12 +84,49 @@ observed pause and audio tail, restores the route muted, then checks for a
 routing-triggered resume before restoring the previous mute state. Existing
 manual output/mute changes are not intentionally overwritten.
 
+New Spotify inputs are muted before moving them into capture; only mutes
+applied by the helper are released after routing is observed. Detection is
+still polled, so playback before discovery is not covered. Private outputs
+from another helper are never accepted as a desktop restoration target.
+Unsettled handback Pause retries back off to at most once every 30 seconds;
+the deadline still never grants permission to release audio.
+
 An uncertain restoration fails conservatively: Spotify can remain muted or
 on a retained virtual output rather than burst through the desktop speakers.
 After closing the game, pause Spotify, select your speakers/headphones in the
 desktop mixer, and restore Spotify's mute/volume if necessary. SIGKILL,
 audio-server restart, newly recreated streams and manual route changes are
 not covered by a guarantee of silent recovery.
+
+Before applying the temporary application-volume gate, the helper durably
+saves its previous value under `$XDG_STATE_HOME/vi-radio`, or
+`$HOME/.local/state/vi-radio`. An exclusive lock prevents concurrent helpers
+from sharing this journal. Recovery is tied to Spotify's unique D-Bus owner,
+PID, process start time and boot ID; a restarted Spotify is not the same owner.
+
+After an abrupt helper death, volume restoration is **not automatic**: MPRIS
+cannot distinguish the helper's zero from a later manual zero. With the game
+and helper closed, either restore the volume manually in Spotify, or explicitly
+accept that ambiguity using a native helper build:
+
+```sh
+vi_radio_host --recover-volume
+```
+
+From a source checkout, the equivalent is:
+
+```sh
+cargo +1.100.1 run --locked --release --manifest-path tools/linux/host/Cargo.toml -- --recover-volume
+```
+
+The command requires the matching Spotify instance, pauses it and observes it
+paused before restoring the saved volume. It does not move streams or remove
+old sinks. A nonzero volume is left untouched. Restore records are cleared
+after successful recovery or an observed volume override, not on a failed
+restore. A matching unresolved guard blocks a new capture until resolved.
+Journal write/lock failures also block capture before changing volume.
+
+Cover and metadata publication errors are logged without stopping playback.
 
 Logs: `vi_radio.log` beside the ASI and `vi_radio_host.log` under the Linux
 data directory. Controller edge/queue logs help distinguish input rejection

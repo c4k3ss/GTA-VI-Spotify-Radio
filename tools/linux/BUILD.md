@@ -47,6 +47,18 @@ cargo +1.100.1 test --locked --manifest-path tools/linux/host/Cargo.toml --targe
 The routing regression tests start a private D-Bus service with mock MPRIS and
 fake pactl responses; they do not control desktop Spotify or prove real
 PipeWire/game behavior. `dbus-daemon` must be available for these tests.
+The same native test command also compiles the ASI's pure pause snapshot
+detector, pause policy and Wine path conversion tests directly from their
+source modules. No game memory or Windows APIs are used by those tests.
+
+The live pause reader uses `ReadProcessMemory` on the current process and
+rejects failed or partial reads. Startup logs name the failed build identity
+or instruction check (using only this build's existing RVAs). Invalid runtime
+snapshots keep the bridge paused immediately. Only persistent streaks of 20
+consecutive failures (about 3 seconds at the 150 ms tick) are reported, then
+at most once per 30 seconds; recovery reports count and age only for a
+previously reported streak.
+These diagnostics do not establish support for another game build.
 
 From `asi/`, the default Windows path can also be type-checked:
 
@@ -57,4 +69,16 @@ cargo +1.100.1 check --locked --target x86_64-pc-windows-msvc --no-default-featu
 The native helper's protocol remains compatible with older four/five-field
 requests. A sixth request field carries menu pause. Artwork is published
 before its token: an 8-byte LE token plus exactly 262144 RGBA bytes.
+PCM uses coherent shared file mappings on x86-64 little-endian Linux/Wine.
+Both binaries include `asi/src/audio_ring.rs`: counter and PCM words are
+atomic, with release/acquire publication and post-copy reuse validation.
+The layout is still a 4-byte counter plus 32 × 3840-byte slots; only the newest
+31 completed slots are readable. Rejected copies never reach the mixer.
+Do not mix a new atomic peer with an old buffered/non-atomic peer.
+The helper preserves the counter across capture restarts and never truncates
+a pre-existing ring. These native tests do not establish Wine mapping behavior.
+
+Volume-guard tests use private temporary state directories and private D-Bus
+services. They cover durable journals, locking, process identity and explicitly
+requested recovery; they never read or change desktop Spotify's volume.
 Build/test success does not establish runner or controller compatibility.
