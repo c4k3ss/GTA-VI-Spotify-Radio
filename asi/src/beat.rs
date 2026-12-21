@@ -219,6 +219,7 @@ fn pipewire(dir: &std::path::Path) -> std::io::Result<()> {
     let mut report = now_s();
     let mut peak = 0f32;
     let mut check = Instant::now();
+    let mut feeding = false;
     log("PipeWire: ready, 48 kHz stereo");
     while !STOP.load(Ordering::SeqCst) {
         if check.elapsed() >= Duration::from_secs(2) {
@@ -232,6 +233,13 @@ fn pipewire(dir: &std::path::Path) -> std::io::Result<()> {
         let mut head = [0;4];
         if audio.seek_read(&mut head, 0)? != 4 { break; }
         let end = u32::from_le_bytes(head);
+        let feed = crate::inject::feeding();
+        if !feed || !feeding {
+            // Keep consuming the shared ring, but never replay a menu's backlog.
+            seq = end;
+            if feeding != feed { dsp = Dsp::new(); }
+        }
+        feeding = feed;
         let mut gap = end.wrapping_sub(seq)>12;
         if gap { seq=end.wrapping_sub(3); }
         let now = now_s();
