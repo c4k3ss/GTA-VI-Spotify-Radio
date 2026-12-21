@@ -34,6 +34,10 @@ mod pause_snapshot;
 #[allow(dead_code)]
 #[path = "../../../../asi/src/linux_paths.rs"]
 mod linux_paths;
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../../../asi/src/linux_state.rs"]
+mod linux_state;
 mod handoff;
 use handoff::{Handoff, Step};
 mod volume_guard;

@@ -32,6 +32,10 @@ use windows::Media::Control::{
 use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
 use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
+#[cfg(feature = "linux-proton")]
+#[path = "linux_state.rs"]
+mod pipewire_state;
+
 static STOP: AtomicBool = AtomicBool::new(false);
 /// After the player leaves our station Spotify plays on (lowered, inaudible) this long before it is paused. Short: the
 /// song moves on unheard meanwhile (30 s skipped half a minute of a song each time the wheel passed the station).
@@ -392,10 +396,10 @@ fn pipewire(dir: &std::path::Path) {
             .and_then(|t| t.elapsed().map_err(std::io::Error::other))
             .is_ok_and(|age| age<Duration::from_secs(3));
         if let Some(state)=fresh.then(|| std::fs::read_to_string(&state_path)).and_then(Result::ok) {
-            let mut lines=state.lines();
-            crate::dance::MUSIC.store(play && !paused && lines.next()==Some("1"),Ordering::Relaxed);
-            let title=lines.next().unwrap_or_default();
-            let artist=lines.next().unwrap_or_default();
+            let state=pipewire_state::parse(&state);
+            crate::dance::MUSIC.store(play && !paused && state.playing,Ordering::Relaxed);
+            let title=state.title;
+            let artist=state.artist;
             let key=format!("{title} / {artist}");
             if !title.is_empty() && last!=key {
                 crate::icon::show_art(None);
@@ -405,7 +409,7 @@ fn pipewire(dir: &std::path::Path) {
                 log(&format!("link: song text -> {key}"));
                 last=key;
             }
-            let token=lines.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+            let token=state.art;
             if album_art && (token != art_seen || (token != 0 && crate::icon::art_target() != Some(token)))
                 && Instant::now() >= next_art_read {
                 next_art_read=Instant::now()+Duration::from_millis(500);
