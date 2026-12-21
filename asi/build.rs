@@ -2,6 +2,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../tools/linux/host");
     println!("cargo:rerun-if-changed=../tools/linux/host/src/main.rs");
     println!("cargo:rerun-if-changed=src/linux_pause.rs");
+    println!("cargo:rerun-if-changed=src/audio_ring.rs");
     println!("cargo:rerun-if-changed=../assets/icon.png");
     if std::env::var_os("CARGO_FEATURE_LINUX_PROTON").is_none() {
         return;

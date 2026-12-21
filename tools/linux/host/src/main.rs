@@ -13,7 +13,7 @@ use std::{
 };
 
 use image::{imageops::FilterType, DynamicImage, ImageFormat, ImageReader};
-use memmap2::MmapMut;
+use memmap2::MmapRaw;
 use serde_json::Value;
 use url::Url;
 use zbus::{
@@ -35,12 +35,13 @@ mod pause_snapshot;
 mod linux_paths;
 mod handoff;
 use handoff::{Handoff, Step};
+#[path = "../../../../asi/src/audio_ring.rs"]
+mod audio_ring;
+use audio_ring::BLOCK;
 
 const PLAYER: &str = "org.mpris.MediaPlayer2.Player";
 const DEST: &str = "org.mpris.MediaPlayer2.spotify";
 const OBJECT: &str = "/org/mpris/MediaPlayer2";
-const BLOCK: usize = 3840;
-const SLOTS: usize = 32;
 const TICK: Duration = Duration::from_millis(150);
 const HEARTBEAT: Duration = Duration::from_secs(3);
 const EXIT_AFTER_SILENCE: Duration = Duration::from_secs(30);
@@ -356,9 +357,13 @@ impl Audio {
             .read(true)
             .write(true)
             .create(true)
-            .truncate(true)
+            .truncate(false)
             .open(&path)?;
-        file.set_len((4 + SLOTS * BLOCK) as u64)?;
+        match file.metadata()?.len() {
+            0 => file.set_len(audio_ring::BYTES as u64)?,
+            size if size == audio_ring::BYTES as u64 => {}
+            _ => return Err(io::Error::other("existing audio ring has an invalid size")),
+        }
         Ok(Self {
             path,
             name: format!("larp_spotify_{}", std::process::id()),
@@ -428,8 +433,7 @@ impl Audio {
             return Ok(());
         }
         let file = OpenOptions::new().read(true).write(true).open(&self.path)?;
-        let mut ring = unsafe { MmapMut::map_mut(&file)? };
-        let initial_seq = u32::from_le_bytes(ring[..4].try_into().expect("ring counter"));
+        let mapping = MmapRaw::map_raw(&file)?;
         let mut reader = Command::new("parec")
             .args([
                 "--raw",
@@ -455,8 +459,8 @@ impl Audio {
         let noise = Arc::clone(&self.noise);
         let started = self.started;
         self.pump = Some(thread::spawn(move || {
+            let ring = unsafe { audio_ring::Ring::from_raw(mapping.as_ptr()) };
             let mut block = [0; BLOCK];
-            let mut seq = initial_seq;
             while pipe.read_exact(&mut block).is_ok() {
                 if block.iter().any(|byte| *byte != 0) {
                     noise.store(
@@ -464,15 +468,13 @@ impl Audio {
                         Ordering::Relaxed,
                     );
                 }
-                let offset = 4 + (seq as usize % SLOTS) * BLOCK;
-                ring[offset..offset + BLOCK].copy_from_slice(&block);
-                seq = seq.wrapping_add(1);
-                ring[..4].copy_from_slice(&seq.to_le_bytes());
+                unsafe { ring.publish(&block); }
                 last.store(
                     started.elapsed().as_millis().min(u64::MAX as u128) as u64 + 1,
                     Ordering::Relaxed,
                 );
             }
+            drop(mapping);
         }));
         self.reader = Some(reader);
         Ok(())

@@ -205,15 +205,56 @@ fn run() {
     unsafe { CoUninitialize(); }
 }
 
+#[cfg(feature = "linux-proton")]
+#[path = "audio_ring.rs"]
+mod audio_ring;
+
+/// A shared view, not buffered file reads: publication and PCM reuse validation
+/// require atomic loads from the same pages mapped by the native writer.
+#[cfg(feature = "linux-proton")]
+struct AudioView(windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS);
+
+#[cfg(feature = "linux-proton")]
+impl AudioView {
+    fn open(audio: &std::fs::File) -> std::io::Result<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, MapViewOfFile, FILE_MAP_READ, PAGE_READONLY,
+        };
+        if audio.metadata()?.len() != audio_ring::BYTES as u64 {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid audio ring size"));
+        }
+        unsafe {
+            let mapping = CreateFileMappingW(audio.as_raw_handle(), std::ptr::null(),
+                PAGE_READONLY, 0, 0, std::ptr::null());
+            if mapping.is_null() { return Err(std::io::Error::last_os_error()); }
+            let view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, audio_ring::BYTES);
+            let error = std::io::Error::last_os_error();
+            CloseHandle(mapping);
+            if view.Value.is_null() { return Err(error); }
+            Ok(Self(view))
+        }
+    }
+}
+
+#[cfg(feature = "linux-proton")]
+impl Drop for AudioView {
+    fn drop(&mut self) {
+        unsafe { windows_sys::Win32::System::Memory::UnmapViewOfFile(self.0); }
+    }
+}
+
 /// Read published stereo blocks from the Linux helper's per-session ring.
 #[cfg(feature = "linux-proton")]
 fn pipewire(dir: &std::path::Path) -> std::io::Result<()> {
-    use std::os::windows::fs::FileExt;
     let audio = std::fs::File::open(dir.join("audio"))?;
+    let view = AudioView::open(&audio)?;
+    // The view outlives the ring, and the host never truncates a live session.
+    let ring = unsafe { audio_ring::Ring::from_raw(view.0.Value.cast()) };
     let _ready = CaptureReady::new(&CAPTURE_READY);
     let mut dsp = Dsp::new();
     let mut seq = 0u32;
-    let mut raw = [0u8;3840];
+    let mut raw = [0u8;audio_ring::BLOCK];
     let mut stereo = [0f32;1920];
     let mut mono = [0f32;960];
     let mut report = now_s();
@@ -230,9 +271,7 @@ fn pipewire(dir: &std::path::Path) -> std::io::Result<()> {
             if !live { return Err(std::io::Error::other("host heartbeat stopped")); }
             check = Instant::now();
         }
-        let mut head = [0;4];
-        if audio.seek_read(&mut head, 0)? != 4 { break; }
-        let end = u32::from_le_bytes(head);
+        let end = ring.head();
         let feed = crate::inject::feeding();
         if !feed || !feeding {
             // Keep consuming the shared ring, but never replay a menu's backlog.
@@ -244,8 +283,12 @@ fn pipewire(dir: &std::path::Path) -> std::io::Result<()> {
         if gap { seq=end.wrapping_sub(3); }
         let now = now_s();
         while seq != end {
-            if audio.seek_read(&mut raw, 4+u64::from(seq%32)*3840)? != raw.len() {
-                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            if !ring.read(seq, &mut raw) {
+                // The writer lapped this copy. Drop the partial block and
+                // re-anchor on the next poll; never send torn PCM to the mixer.
+                seq = ring.head();
+                dsp = Dsp::new();
+                break;
             }
             for (out,bytes) in stereo.iter_mut().zip(raw.chunks_exact(2)) {
                 *out = i16::from_le_bytes([bytes[0],bytes[1]]) as f32/32768.;
