@@ -15,6 +15,15 @@ use windows::Win32::UI::Accessibility::*;
 /// UIA calls into a busy or hung Spotify give up after this (the defaults are 2 s / 20 s).
 const TIMEOUT_MS: u32 = 1500;
 
+/// Chromium stops updating a covered window's page: with the game in front, Spotify's accessibility tree keeps the
+/// song before while the media session and Spotify's window title move on (seen 2026-12-20). Asking Spotify's player
+/// bar to scroll into view brings the page up to date at once; that bar is fixed at the window's bottom, so nothing
+/// moves (tested 2026-12-20; reading the page's text or a hit test did not help). Asked through the bar's container
+/// (`host`): between two songs Spotify empties the bar, and a catch-up then leaves the page with no song link in it,
+/// which a covered page kept for 30-50 s (2026-12-20; asked through the container, it caught up in about a second).
+/// Once for a new song, then at most this often while the page is behind.
+const POKE_EVERY: Duration = Duration::from_secs(1);
+
 struct Uia {
     uia: IUIAutomation,
     links: IUIAutomationCondition,   // ControlType == Hyperlink
@@ -25,11 +34,22 @@ pub struct Artists {
     uia: Option<Uia>,
     init_failed: Option<Instant>,
     bar: Option<IUIAutomationElement>, // the title link's parent last time (Spotify keeps it across songs)
+    host: Option<IUIAutomationElement>, // the bar's parent, which stays while the bar is empty between songs (poke)
     last_full: Option<Instant>,
     last_local: Option<Instant>,
     last: Option<(String, String, String)>, // the song read last: title, album (media session's), title link's value
     vol: Option<IUIAutomationElement>,       // Spotify's volume slider (volume()), kept while it answers
     last_vol_search: Option<Instant>,
+    last_poke: Option<Instant>, // Spotify's page last asked to catch up (poke)
+    poke_title: String,         // ... for this song
+    poked: bool,                // ... once this session (logged once)
+}
+
+/// The song link in Spotify's player bar, when the bar shows another song (its page is behind).
+struct Shown {
+    link: IUIAutomationElement,
+    name: String,
+    value: String,
 }
 
 struct Link {
@@ -39,7 +59,8 @@ struct Link {
 
 impl Artists {
     pub const fn new() -> Self {
-        Self { uia: None, init_failed: None, bar: None, last_full: None, last_local: None, last: None, vol: None, last_vol_search: None }
+        Self { uia: None, init_failed: None, bar: None, host: None, last_full: None, last_local: None, last: None, vol: None, last_vol_search: None,
+               last_poke: None, poke_title: String::new(), poked: false }
     }
 
     /// UI Automation is up (tried again a minute after a failure).
@@ -63,37 +84,92 @@ impl Artists {
         let u = self.uia.as_ref()?;
         let mut bar_gone = false;
         let mut found: Option<(Vec<String>, String)> = None; // the artists and the title link's value
+        let mut shown: Option<Shown> = None; // the bar's song link, when this song is not found (poke)
         if let Some(bar) = &self.bar {
             match unsafe { bar.FindAllBuildCache(TreeScope_Children, &u.links, &u.cache) } {
                 Ok(arr) => {
                     let links = collect(&arr);
                     found = find(&links, title, first, stale.as_deref()).map(|(i, a)| (a, links[i].value.clone()));
+                    if found.is_none() {
+                        shown = links.iter().position(|l| title_link(&l.value)).and_then(|i| {
+                            unsafe { arr.GetElement(i as i32) }.ok()
+                                .map(|e| Shown { link: e, name: links[i].name.clone(), value: links[i].value.clone() })
+                        });
+                    }
                 }
                 Err(_) => bar_gone = true, // Spotify rebuilt its page
             }
         }
         if bar_gone { self.bar = None; }
-        if found.is_none() {
-            // a full search costs ~140 ms: at most once a second (usually the bar only lags the media session a moment;
-            // Chromium throttles Spotify's page while the game has the focus)
-            if self.last_full.map(|t| t.elapsed() < Duration::from_secs(1)).unwrap_or(false) { return None; }
+        // a full search costs ~140 ms: at most once a second (usually the bar only lags the media session a moment)
+        if found.is_none() && !self.last_full.map(|t| t.elapsed() < Duration::from_secs(1)).unwrap_or(false) {
             self.last_full = Some(Instant::now());
             for hwnd in spotify_windows() {
                 let Ok(root) = (unsafe { u.uia.ElementFromHandle(HWND(hwnd as _)) }) else { continue };
                 let Ok(arr) = (unsafe { root.FindAllBuildCache(TreeScope_Descendants, &u.links, &u.cache) }) else { continue };
                 let links = collect(&arr);
+                // only in the player bar: a playlist row's album link named like the song (a single) is followed by the
+                // next row's artists, and a poke there would scroll the playlist
                 if let Some((i, a)) = find(&links, title, first, stale.as_deref()) {
-                    self.bar = unsafe {
-                        u.uia.RawViewWalker().and_then(|w| arr.GetElement(i as i32).and_then(|e| w.GetParentElement(&e)))
-                    }.ok();
-                    found = Some((a, links[i].value.clone()));
-                    break;
+                    if let Some(parent) = unsafe { bar_parent(&u.uia, &arr, i) } {
+                        self.host = unsafe { parent_of(&u.uia, &parent) };
+                        self.bar = Some(parent);
+                        found = Some((a, links[i].value.clone()));
+                        break;
+                    }
+                }
+                // not there, and no bar known yet (the first song read with Spotify covered): the bar showing another song
+                if shown.is_none() && self.bar.is_none() {
+                    if let Some((e, i, parent)) = unsafe { bar_link(&u.uia, &arr, &links) } {
+                        self.host = unsafe { parent_of(&u.uia, &parent) };
+                        self.bar = Some(parent);
+                        shown = Some(Shown { link: e, name: links[i].name.clone(), value: links[i].value.clone() });
+                    }
                 }
             }
         }
-        let (artists, link) = found?;
+        let Some((artists, link)) = found else {
+            // the bar shows another song, or no song at all (between two songs, or the page kept it that way)
+            match shown {
+                Some(s) if behind(&s.name, &s.value, title, stale.as_deref()) => self.poke(Some(&s.link), title),
+                None => self.poke(None, title),
+                Some(_) => {}
+            }
+            return None;
+        };
         self.last = Some((title.trim().to_string(), album.trim().to_string(), link));
         Some(artists)
+    }
+
+    /// Ask Spotify's page to catch up (see POKE_EVERY): its player bar's container scrolled into view, or, while that
+    /// is not known yet (or gone with a rebuilt page), the song link in the bar (`link`, if the bar has one).
+    fn poke(&mut self, link: Option<&IUIAutomationElement>, title: &str) {
+        if self.poke_title == title && self.last_poke.map(|t| t.elapsed() < POKE_EVERY).unwrap_or(false) { return; }
+        // every try counts, also one that finds nothing to ask through (the UIA calls below are what is limited)
+        self.last_poke = Some(Instant::now());
+        if self.poke_title != title { self.poke_title = title.to_string(); }
+        if self.host.is_none() {
+            // forgotten (gone) while the bar is still known: the bar's parent again
+            if let (Some(u), Some(bar)) = (self.uia.as_ref(), self.bar.as_ref()) { self.host = unsafe { parent_of(&u.uia, bar) }; }
+        }
+        let mut r = None;
+        if let Some(host) = self.host.clone() {
+            let done = unsafe { scroll_into_view(&host) };
+            // gone from the page (Spotify rebuilt it): learned again with the bar; a timeout (Spotify busy) keeps it
+            if done.as_ref().is_err_and(|e| e.code().0 as u32 == UIA_E_ELEMENTNOTAVAILABLE) { self.host = None; }
+            r = Some(done);
+        }
+        if !matches!(r, Some(Ok(()))) {
+            if let Some(link) = link { r = Some(unsafe { scroll_into_view(link) }); }
+        }
+        let Some(r) = r else { return }; // nothing known to ask through yet
+        if self.poked { return; }
+        self.poked = true;
+        match r {
+            Ok(()) => log("artists: Spotify's page is behind the song (Chromium stops updating a covered window), so it is \
+                           asked to catch up: its player bar is scrolled into view, where it already is"),
+            Err(e) => log(&format!("artists: Spotify's page is behind the song, and asking it to catch up failed: {e}")),
+        }
     }
 
     /// Spotify plays a local file: its now-playing bar shows the title and artists as text, not links (a local file
@@ -206,7 +282,7 @@ fn find(links: &[Link], title: &str, first: &str, stale: Option<&str>) -> Option
     let title = title.trim();
     let first = first.trim();
     for (i, l) in links.iter().enumerate() {
-        if !(l.value.contains("/album/") || l.value.contains("/track/")) || l.name.trim() != title { continue; }
+        if !title_link(&l.value) || l.name.trim() != title { continue; }
         if stale == Some(l.value.as_str()) { continue; }
         let mut seen: Vec<&str> = Vec::new();
         let artists: Vec<String> = links[i + 1..].iter()
@@ -222,6 +298,46 @@ fn find(links: &[Link], title: &str, first: &str, stale: Option<&str>) -> Option
         if first.is_empty() || artists.iter().any(|a| a == first) || first.starts_with(a0.as_str()) { return Some((i, artists)); }
     }
     None
+}
+
+/// A song's title link: to its album (.../album/<id>) or its own page (.../track/<id>).
+fn title_link(value: &str) -> bool { value.contains("/album/") || value.contains("/track/") }
+
+/// The bar's song link (`name`, `value`) shows another song than `title`, or this title's other version (`stale`).
+fn behind(name: &str, value: &str, title: &str, stale: Option<&str>) -> bool {
+    name.trim() != title.trim() || stale == Some(value)
+}
+
+/// The song link in Spotify's player bar, from a search of its page: the first title link directly followed by an
+/// artist link whose parent is a group (a playlist row's links sit in a row item; the bar comes first in page order).
+/// With its index in `links` and that parent (the bar).
+unsafe fn bar_link(uia: &IUIAutomation, arr: &IUIAutomationElementArray, links: &[Link])
+    -> Option<(IUIAutomationElement, usize, IUIAutomationElement)> {
+    let candidates = (0..links.len().saturating_sub(1))
+        .filter(|&i| title_link(&links[i].value) && artist_page(&links[i + 1].value))
+        .take(3); // the bar is the first; rows follow
+    for i in candidates {
+        let Ok(e) = arr.GetElement(i as i32) else { continue };
+        if let Some(parent) = bar_parent(uia, arr, i) { return Some((e, i, parent)); }
+    }
+    None
+}
+
+/// The element `e` sits in.
+unsafe fn parent_of(uia: &IUIAutomation, e: &IUIAutomationElement) -> Option<IUIAutomationElement> {
+    uia.RawViewWalker().and_then(|w| w.GetParentElement(e)).ok()
+}
+
+/// Scrolls `e` into view (UIA ScrollItem): see POKE_EVERY.
+unsafe fn scroll_into_view(e: &IUIAutomationElement) -> windows::core::Result<()> {
+    e.GetCurrentPatternAs::<IUIAutomationScrollItemPattern>(UIA_ScrollItemPatternId).and_then(|p| p.ScrollIntoView())
+}
+
+/// The parent of the link at `i` of a page search, if it is a group: a link in Spotify's player bar. A playlist row's
+/// links sit in a row item (UIA DataItem; seen 2026-12-20).
+unsafe fn bar_parent(uia: &IUIAutomation, arr: &IUIAutomationElementArray, i: usize) -> Option<IUIAutomationElement> {
+    let parent = uia.RawViewWalker().and_then(|w| arr.GetElement(i as i32).and_then(|e| w.GetParentElement(&e))).ok()?;
+    (parent.CurrentControlType().ok() == Some(UIA_GroupControlTypeId)).then_some(parent)
 }
 
 /// An artist's own page (.../artist/<id>), not a page under it: the Now Playing view's "See discography" is a link
@@ -273,6 +389,18 @@ pub fn join(artists: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn behind_spots_a_page_left_on_another_song() {
+        // the bar still on the song before (Spotify covered by the game, 2026-12-20)
+        assert!(behind("keep steady", "https://xpui.app.spotify.com/album/a", "prove it", None));
+        // up to date (the artists did not match for another reason: no need to ask again)
+        assert!(!behind(" prove it ", "https://xpui.app.spotify.com/album/b", "prove it", None));
+        // the same title, but the version read before (a remix next)
+        assert!(behind("prove it", "https://xpui.app.spotify.com/album/b", "prove it", Some("https://xpui.app.spotify.com/album/b")));
+        assert!(title_link("https://xpui.app.spotify.com/album/b") && title_link("https://xpui.app.spotify.com/track/c"));
+        assert!(!title_link("https://xpui.app.spotify.com/artist/d") && !title_link("https://xpui.app.spotify.com/playlist/e"));
+    }
     fn l(name: &str, value: &str) -> Link { Link { name: name.into(), value: value.into() } }
     const AL: &str = "https://xpui.app.spotify.com/album/2AyMtdDF0mmc6bI4ljSIaN";
     const AR: &str = "https://xpui.app.spotify.com/artist/3qiHUAX7zY4Qnjx8TNUzVx";

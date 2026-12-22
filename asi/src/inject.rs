@@ -671,9 +671,10 @@ impl SpotifyVolume {
         if crate::close::closing() { return; }
         let sess = spotify_outputs();
         if sess.is_empty() { return; }
-        let seen: Vec<Seen> = sess.iter().map(|s| Seen {
-            dev: &s.dev, active: s.active,
-            vol: s.v.GetMasterVolume().ok(), muted: s.v.GetMute().map(|b| b.as_bool()).unwrap_or(false),
+        let seen: Vec<Seen> = sess.iter().map(|s| {
+            let muted = s.v.GetMute().map(|b| b.as_bool()).ok();
+            Seen { dev: &s.dev, active: s.active,
+                vol: muted.and_then(|_| s.v.GetMasterVolume().ok()), muted: muted.unwrap_or(false) }
         }).collect();
         let todo = plan(&seen);
         keep(&sess, &todo);
@@ -862,6 +863,8 @@ fn parse_saved(t: &str) -> (f32, bool) {
 #[cfg(test)]
 mod tests {
     use super::{parse_saved, saved_hand_back, saved_owner};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use windows::Win32::Media::Audio::{ISimpleAudioVolume, ISimpleAudioVolume_Impl};
 
     #[test]
     fn overlap_episodes_are_logged() {
@@ -1178,6 +1181,8 @@ mod tests {
         assert_eq!(note(vec![], 0.6, false, true), (true, o(0.6, false)));
         assert_eq!(note(vec![], V_LOW, false, true), (true, o(1.0, false)), "left low by an earlier game: nothing says what it was");
         assert_eq!(note(vec![], V_LOW, true, true), (true, o(1.0, true)));
+        assert_eq!(note(vec![], 0.0, true, true), (true, o(0.0, true)), "a muted zero is the user's own volume");
+        assert_eq!(note(o(0.5, false), 0.0, true, true), (true, o(0.0, true)));
         assert_eq!(note(o(0.5, false), 0.8, false, true), (true, o(0.8, false)), "raised by the user since");
         assert_eq!(note(o(0.5, false), V_LOW, false, true), (false, o(0.5, false)), "still low: the line knows");
         assert_eq!(note(o(0.5, false), 0.8, false, false), (false, o(0.5, false)), "raised while the station plays: lowered again");
@@ -1197,6 +1202,85 @@ mod tests {
         assert_eq!(still_owed(&owed, &[], &[]), owed);
         assert_eq!(still_owed(&owed, &["{0.0.0.00000000}.{bb}"], &["{0.0.0.00000000}.{bb}"]), owed, "one of its sessions failed");
         assert_eq!(still_owed(&owed[..1], &["{0.0.0.00000000}.{aa}"], &[]), []);
+    }
+
+    #[windows::core::implement(ISimpleAudioVolume)]
+    struct TestVolume { vol: AtomicU32, muted: AtomicBool, fail: AtomicBool }
+    impl ISimpleAudioVolume_Impl for TestVolume_Impl {
+        fn SetMasterVolume(&self, v: f32, _: *const windows::core::GUID) -> windows::core::Result<()> {
+            if self.fail.load(Ordering::SeqCst) { return Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x80004005u32 as i32))); }
+            self.vol.store(v.to_bits(), Ordering::SeqCst); Ok(())
+        }
+        fn GetMasterVolume(&self) -> windows::core::Result<f32> { Ok(f32::from_bits(self.vol.load(Ordering::SeqCst))) }
+        fn SetMute(&self, m: windows::core::BOOL, _: *const windows::core::GUID) -> windows::core::Result<()> {
+            self.muted.store(m.as_bool(), Ordering::SeqCst); Ok(())
+        }
+        fn GetMute(&self) -> windows::core::Result<windows::core::BOOL> { Ok(self.muted.load(Ordering::SeqCst).into()) }
+    }
+
+    #[test]
+    fn recovery_failures_keep_the_journal_and_volume_control() {
+        use super::*;
+        let _ops = vol_ops();
+        let _lock = FileLock::take().expect("volume file lock");
+        let tmp = dev_file().with_extension("tmp");
+        assert!(!dev_file().exists() && !tmp.exists(), "test output directory must have no recovery journal");
+        struct Cleanup;
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(dev_file()).or_else(|_| std::fs::remove_dir(dev_file()));
+                let _ = std::fs::remove_dir(dev_file().with_extension("tmp"));
+                kept().clear();
+            }
+        }
+        let _cleanup = Cleanup;
+        let fake = windows::core::ComObject::new(TestVolume { vol: AtomicU32::new(V_LOW.to_bits()),
+            muted: AtomicBool::new(false), fail: AtomicBool::new(true) });
+        let sess = [Sess { dev: "headset".into(), active: false, v: fake.to_interface() }];
+        let owed = vec![Owed { dev: "headset".into(), vol: 0.4, muted: true },
+            Owed { dev: "speakers".into(), vol: 0.7, muted: false }];
+        write_devices(&owed).unwrap();
+        keep(&sess, &[Act::Lower]);
+        keep(&sess, &[Act::Raise]);
+        unsafe {
+            assert!(!put_back(&sess, (0.9, false)));
+            assert_eq!(kept().len(), 1, "failed restore must retain the headset control");
+            fake.fail.store(false, Ordering::SeqCst);
+            put_back_gone(&[]);
+            assert_eq!(sess[0].v.GetMasterVolume().unwrap(), 0.4);
+            assert!(sess[0].v.GetMute().unwrap().as_bool());
+            assert!(kept().is_empty());
+
+            // An unreadable journal: a device that is gone keeps its control for a later try (no volume is known for
+            // it), one that is there gets the saved volume (never left at -80 dB), and the journal stays as it is.
+            sess[0].v.SetMasterVolume(V_LOW, std::ptr::null()).unwrap();
+            keep(&sess, &[Act::Lower]);
+            std::fs::remove_file(dev_file()).unwrap();
+            std::fs::create_dir(dev_file()).unwrap();
+            put_back_gone(&[]);
+            assert_eq!(sess[0].v.GetMasterVolume().unwrap(), V_LOW);
+            assert_eq!(kept().len(), 1);
+            assert!(put_back(&sess, (0.9, false)));
+            assert_eq!(sess[0].v.GetMasterVolume().unwrap(), 0.9);
+            assert!(kept().is_empty());
+            assert!(dev_file().is_dir());
+            std::fs::remove_dir(dev_file()).unwrap();
+            write_devices(&owed).unwrap();
+
+            // A failed journal replacement keeps both lines, including the absent speakers (the restore itself counts).
+            sess[0].v.SetMasterVolume(V_LOW, std::ptr::null()).unwrap();
+            std::fs::create_dir(&tmp).unwrap();
+            assert!(put_back(&sess, (0.9, false)));
+            assert_eq!(sess[0].v.GetMasterVolume().unwrap(), 0.4);
+            assert_eq!(read_devices().unwrap(), owed);
+            std::fs::remove_dir(&tmp).unwrap();
+            assert!(put_back(&sess, (0.9, false)));
+            assert_eq!(read_devices().unwrap(), owed[1..]);
+
+            fake.vol.store(0.0f32.to_bits(), Ordering::SeqCst);
+            assert!(put_back(&sess, (0.9, false)));
+            assert_eq!(sess[0].v.GetMasterVolume().unwrap(), 0.0, "an unlisted zero must stay silent");
+        }
     }
 
     #[test]
@@ -1272,14 +1356,25 @@ fn write_devices(owed: &[Owed]) -> std::io::Result<()> {
     if owed.is_empty() {
         return match std::fs::remove_file(dev_file()) { Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e), _ => Ok(()) };
     }
-    std::fs::write(dev_file(), device_lines(owed))
+    // Never truncate the live journal: a failed write must not erase devices still lowered on other outputs.
+    use std::io::Write;
+    let tmp = dev_file().with_extension("tmp");
+    let result = (|| {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(device_lines(owed).as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, dev_file())
+    })();
+    if result.is_err() { let _ = std::fs::remove_file(&tmp); }
+    result
 }
 
 /// Device `dev` is about to be lowered (or is already low, left so by an earlier game): its line. One it has stays while
 /// the station plays; at the `first` lowering a volume that is up is the user's newer one and replaces it. A low one says
 /// nothing: without a line it counts as 1. True = `owed` changed.
 fn note_device(owed: &mut Vec<Owed>, dev: &str, cur: f32, muted: bool, first: bool) -> bool {
-    let up = cur > V_LOW * 1.5;
+    let up = cur == 0.0 || cur > V_LOW * 1.5;
     match owed.iter_mut().find(|o| o.dev == dev) {
         Some(o) if first && up && (o.vol, o.muted) != (cur, muted) => { o.vol = cur; o.muted = muted; true }
         Some(_) => false,
@@ -1303,7 +1398,10 @@ unsafe fn put_back<'a>(sess: impl IntoIterator<Item = &'a Sess>, saved: (f32, bo
         let line = owed.iter().find(|o| o.dev == s.dev);
         let (v, muted) = line.map_or(saved, |o| (o.vol, o.muted));
         let set = || -> windows::core::Result<()> {
-            let low = s.v.GetMasterVolume()? <= V_LOW * 1.5;
+            let cur = s.v.GetMasterVolume()?;
+            // An unlisted zero is the user's silence, not a session we lowered (including legacy recovery).
+            if cur == 0.0 && line.is_none() { return Ok(()); }
+            let low = cur <= V_LOW * 1.5;
             if muted && (low || line.is_some()) { s.v.SetMute(true, std::ptr::null())?; }
             if low { s.v.SetMasterVolume(v, std::ptr::null())?; }
             Ok(())
@@ -1314,6 +1412,7 @@ unsafe fn put_back<'a>(sess: impl IntoIterator<Item = &'a Sess>, saved: (f32, bo
         let left = still_owed(&owed, &done, &failed);
         if left.len() != owed.len() { let _ = write_devices(&left); }
     }
+    kept().retain(|k| !done.contains(&k.dev.as_str()) || failed.contains(&k.dev.as_str()));
     failed.is_empty()
 }
 
@@ -1330,14 +1429,15 @@ fn kept() -> std::sync::MutexGuard<'static, Vec<Kept>> { KEPT.lock().unwrap_or_e
 /// Before lowering: the controls of the devices that are there are taken anew, those of a device that is gone stay.
 fn keep(sess: &[Sess], todo: &[Act]) {
     let mut k = kept();
-    k.retain(|o| !sess.iter().any(|s| s.dev == o.dev));
+    // A device being raised keeps its old control until put_back actually succeeds.
+    k.retain(|o| !sess.iter().zip(todo).any(|(s, a)| s.dev == o.dev && *a == Act::Lower));
     k.extend(sess.iter().zip(todo).filter(|(_, a)| **a == Act::Lower).map(|(s, _)| Kept { dev: s.dev.clone(), v: s.v.clone() }));
 }
 
 /// The listed devices Spotify has no session on now (`sess`: those it has) get their volume and mute through the kept
 /// controls (FileLock held). They stay in the device file until a session there is seen with its volume back.
 unsafe fn put_back_gone(sess: &[Sess]) {
-    let owed = read_devices().unwrap_or_default();
+    let Ok(owed) = read_devices() else { return };
     let mut n = 0;
     kept().retain(|k| {
         if sess.iter().any(|s| s.dev == k.dev) { return true; }
@@ -1350,7 +1450,10 @@ unsafe fn put_back_gone(sess: &[Sess]) {
         };
         match set() {
             Ok(done) => { n += done as u32; false }
-            Err(e) => { log(&format!("inject: Spotify's volume on a device that is gone could not be set ({e})")); true }
+            Err(e) => {
+                if !GONE_WARNED.swap(true, Ordering::Relaxed) { log(&format!("inject: Spotify's volume on a device that is gone could not be set ({e}); tried again later")); }
+                true
+            }
         }
     });
     if n > 0 { log(&format!("inject: volume back on a device that is gone ({n} sessions); it counts once the device is there again")); }
@@ -1368,6 +1471,7 @@ unsafe fn settle_locked() {
     let Ok(owed) = read_devices() else { return };
     if owed.is_empty() { return; }
     let sess = spotify_outputs();
+    put_back_gone(&sess);
     let back: Vec<&Sess> = sess.iter().filter(|s| owed.iter().any(|o| o.dev == s.dev)).collect();
     if back.is_empty() { return; }
     if put_back(back, (1.0, false)) {
@@ -1383,6 +1487,7 @@ unsafe fn settle_locked() {
 // What that cannot cover is left to the volume file (saved_line).
 
 static WRITE_WARNED: AtomicBool = AtomicBool::new(false);
+static GONE_WARNED: AtomicBool = AtomicBool::new(false);
 
 /// Lowering, each put-back and the restore at a close, one at a time (the link thread and close.rs's thread).
 static VOL_OPS: std::sync::Mutex<()> = std::sync::Mutex::new(());

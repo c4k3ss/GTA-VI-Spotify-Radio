@@ -377,9 +377,9 @@ pub unsafe fn keep(image: usize) {
 fn load_pixels(path: &std::path::Path) -> Result<Vec<u8>, String> {
     match std::fs::read(path) {
         Ok(data) if data.len() == PIXELS => return Ok(data),
-        Ok(data) => log(&format!("icon: {} has {} bytes, want {PIXELS}; using built-in icon", path.display(), data.len())),
+        Ok(data) => log(&format!("icon: {} has {} bytes, want {PIXELS}; using built-in icon", crate::log_path(path), data.len())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
-        Err(e) => log(&format!("icon: {}: {e}; using built-in icon", path.display())),
+        Err(e) => log(&format!("icon: {}: {e}; using built-in icon", crate::log_path(path))),
     }
     crate::art::decode_icon(include_bytes!("../../assets/icon.png"))
         .map_err(|e| format!("built-in icon: {e}"))?

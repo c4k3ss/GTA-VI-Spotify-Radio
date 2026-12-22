@@ -225,7 +225,7 @@ fn roll_back(dir: &Path, me: &Path, mut st: State, why: &str) -> bool {
         match std::fs::rename(&bad, me) {
             Ok(()) => log(&format!("update: {ver} {why}, but the previous version cannot be put back ({e}); {ver} keeps running")),
             Err(e2) => { let n = file_name(me); log(&format!("update: ROLLBACK FAILED ({e}; {e2}): rename {n}.old (or {n}.bad) in \
-                                     {} back to {n} by hand", dir.display())) }
+                                     {} back to {n} by hand", crate::log_path(dir))) }
         }
         return false;
     }
@@ -593,7 +593,7 @@ fn message_box(dll: &Path, text: &str, style: u32) -> i32 {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
     // rundll32 would show an error box of its own for a missing file
-    if !dll.is_file() { log(&format!("update: the box could not be shown ({} is missing)", dll.display())); return 0; }
+    if !dll.is_file() { log(&format!("update: the box could not be shown ({} is missing)", crate::log_path(&dll))); return 0; }
     let rundll = PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())).join("System32").join("rundll32.exe");
     let args = format!("\"{}\",vi_box {} {style} {}", dll.display(), std::process::id(), hex(text));
     let mut child = match Command::new(&rundll).raw_arg(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
@@ -664,7 +664,7 @@ fn install(dir: &Path, me: &Path, tag: &str, data: &[u8]) -> Result<(), String> 
     if before.installed.is_some() {
         return Err("an update is still pending confirmation; not applied".into());
     }
-    std::fs::write(&fresh, data).map_err(|e| format!("cannot write {}: {e}", fresh.display()))?;
+    std::fs::write(&fresh, data).map_err(|e| format!("cannot write {}: {e}", crate::log_path(&fresh)))?;
     let mut st = before.clone();
     st.installed = Some(tag.to_string());
     st.starts = 0;
@@ -684,7 +684,7 @@ fn install(dir: &Path, me: &Path, tag: &str, data: &[u8]) -> Result<(), String> 
         if let Err(e2) = std::fs::rename(&old, me) {
             let n = file_name(me);
             return undo(format!("cannot put the new DLL in place ({e}) nor this one back ({e2}): rename {n}.old \
-                                 in {} back to {n} by hand", dir.display()));
+                                 in {} back to {n} by hand", crate::log_path(dir)));
         }
         return undo(format!("cannot put the new DLL in place: {e}"));
     }
