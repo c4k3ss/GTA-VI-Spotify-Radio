@@ -31,6 +31,18 @@ struct Mixer {
     events: Vec<String>,
     ignore_volume: bool,
     fail_mute_reply: bool,
+    orphan_sink: bool,
+    fail_private_move: bool,
+    lose_private_move_reply: bool,
+    startup_volume_gate: bool,
+    fail_input_list: bool,
+    unknown_input_sink: bool,
+    journal_path: Option<PathBuf>,
+    volume_delay_reads: usize,
+    pending_volume: Option<(f64, usize)>,
+    volume_roundoff: f64,
+    refuse_volume: bool,
+    metadata_title: String,
 }
 
 impl Default for Mixer {
@@ -63,6 +75,18 @@ impl Default for Mixer {
             events: Vec::new(),
             ignore_volume: false,
             fail_mute_reply: false,
+            orphan_sink: false,
+            fail_private_move: false,
+            lose_private_move_reply: false,
+            startup_volume_gate: true,
+            fail_input_list: false,
+            unknown_input_sink: false,
+            journal_path: None,
+            volume_delay_reads: 0,
+            pending_volume: None,
+            volume_roundoff: 0.0,
+            refuse_volume: false,
+            metadata_title: String::new(),
         }
     }
 }
@@ -78,6 +102,9 @@ pub(super) fn mock_pactl(args: &[&str]) -> Option<io::Result<String>> {
         s.events.push(args.join(" "));
         Some(match args {
             ["-f", "json", "list", "sink-inputs"] => {
+                if s.fail_input_list {
+                    return Some(Err(io::Error::other("mock input list unavailable")));
+                }
                 let value = |n: u32| if s.string_indices { Value::String(n.to_string()) } else { Value::from(n) };
                 let mut inputs = vec![serde_json::json!({
                     "index": 1177, "sink": 1, "mute": false, "corked": false,
@@ -97,6 +124,11 @@ pub(super) fn mock_pactl(args: &[&str]) -> Option<io::Result<String>> {
                         "properties": { "application.name": "Unrelated application" }
                     }));
                 }
+                if s.unknown_input_sink {
+                    inputs.push(serde_json::json!({
+                        "index": 201, "properties": { "application.name": "Unknown output" }
+                    }));
+                }
                 Ok(Value::Array(inputs).to_string())
             }
             ["-f", "json", "list", "source-outputs"] => Ok(if s.monitor {
@@ -105,12 +137,23 @@ pub(super) fn mock_pactl(args: &[&str]) -> Option<io::Result<String>> {
                     "media.category": "Capture"
                 }}]).to_string()
             } else { "[]".into() }),
-            ["-f", "json", "list", "sinks"] => Ok(serde_json::json!([
-                {"index": 1, "name": "desktop", "monitor_source": "desktop.monitor"},
-                {"index": if s.string_indices { Value::from("9") } else { Value::from(9) },
-                 "name": format!("larp_spotify_{}", std::process::id()),
-                 "owner_module": 536870916u32, "monitor_source": format!("larp_spotify_{}.monitor", std::process::id())}
-            ]).to_string()),
+            ["-f", "json", "list", "sinks"] => {
+                let mut sinks = vec![
+                    serde_json::json!({"index": 1, "name": "desktop", "monitor_source": "desktop.monitor"}),
+                    serde_json::json!({
+                        "index": if s.string_indices { Value::from("9") } else { Value::from(9) },
+                        "name": format!("larp_spotify_{}", std::process::id()),
+                        "owner_module": 77,
+                        "monitor_source": format!("larp_spotify_{}.monitor", std::process::id())
+                    }),
+                ];
+                if s.orphan_sink {
+                    sinks.push(serde_json::json!({
+                        "index": 8, "name": "larp_spotify_orphan", "monitor_source": "larp_spotify_orphan.monitor"
+                    }));
+                }
+                Ok(Value::Array(sinks).to_string())
+            }
             ["get-default-sink"] => Ok("desktop".into()),
             ["load-module", "module-null-sink", ..] => {
                 assert!(!s.module_loaded, "must reuse a retained module");
@@ -145,10 +188,18 @@ pub(super) fn mock_pactl(args: &[&str]) -> Option<io::Result<String>> {
                 }
             }
             ["move-sink-input", at, "9"] if at.parse::<u32>().ok() == Some(s.input_index) => {
-                assert!(s.muted, "startup must mute before routing");
-                assert_eq!(s.volume, 0.0, "application gate must precede route changes");
+                assert!(s.muted, "must mute before routing");
+                if s.startup_volume_gate {
+                    assert_eq!(s.volume, 0.0, "application gate must precede startup route changes");
+                }
+                if s.fail_private_move {
+                    return Some(Err(io::Error::other("mock private move failure")));
+                }
                 if !s.delay_move { s.sink = 9; }
-                Ok(String::new())
+                if s.lose_private_move_reply {
+                    s.lose_private_move_reply = false;
+                    Err(io::Error::other("private move applied but reply lost"))
+                } else { Ok(String::new()) }
             }
             ["unload-module", "77"] => {
                 assert!(
@@ -254,27 +305,68 @@ impl MockPlayer {
 
     #[zbus(property)]
     fn metadata(&self) -> HashMap<String, OwnedValue> {
-        HashMap::new()
+        let s = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        HashMap::from([(
+            "xesam:title".into(),
+            OwnedValue::from(zbus::zvariant::Str::from(s.metadata_title.as_str())),
+        )])
     }
 
-    #[zbus(property)]
+    #[zbus(property(emits_changed_signal = "false"))]
     fn volume(&self) -> f64 {
-        self.0.lock().unwrap_or_else(|p| p.into_inner()).volume
+        let mut s = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((target, left)) = s.pending_volume {
+            if left == 0 {
+                s.volume = target;
+                s.pending_volume = None;
+            } else {
+                s.pending_volume = Some((target, left - 1));
+            }
+        }
+        s.volume
     }
 
     #[zbus(property)]
-    fn set_volume(&mut self, volume: f64) {
+    fn set_volume(&mut self, volume: f64) -> zbus::fdo::Result<()> {
         let mut s = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if volume == 0.0 {
+            let path = s
+                .journal_path
+                .as_ref()
+                .expect("private fixture journal path");
+            let record: Value = serde_json::from_slice(
+                &fs::read(path.join("volume.json"))
+                    .expect("startup must persist recovery evidence before Volume=0"),
+            )
+            .unwrap();
+            if s.volume != 0.0 {
+                assert_eq!(
+                    record["volume"].as_f64(),
+                    Some(s.volume),
+                    "journal must contain the pre-mute baseline"
+                );
+            }
+        }
         if volume != 0.0 {
             assert!(
                 !s.playing || !s.present || s.sink == 9,
                 "volume restore must not expose desktop audio"
             );
         }
+        if s.refuse_volume {
+            return Err(zbus::fdo::Error::Failed("mock Volume setter refused".into()));
+        }
         if !s.ignore_volume {
-            s.volume = volume;
+            let target = volume + if volume == 0.0 { 0.0 } else { s.volume_roundoff };
+            if s.volume_delay_reads == 0 {
+                s.volume = target;
+                s.pending_volume = None;
+            } else {
+                s.pending_volume = Some((target, s.volume_delay_reads));
+            }
         }
         s.events.push(format!("Volume={volume}"));
+        Ok(())
     }
 }
 
@@ -312,9 +404,10 @@ impl Fixture {
             .method_timeout(Duration::from_millis(200))
             .build()
             .unwrap();
-        let folder = std::env::temp_dir()
-            .join(format!("vi-handoff-{}-{label}", std::process::id()));
+        let folder =
+            std::env::temp_dir().join(format!("vi-handoff-{}-{label}", std::process::id()));
         fs::create_dir_all(&folder).unwrap();
+        mixer.lock().unwrap().journal_path = Some(folder.join("volume-state"));
         MIXER.with(|s| *s.borrow_mut() = Some(mixer.clone()));
         Self {
             mixer,
@@ -343,6 +436,10 @@ impl Fixture {
             playback,
             suspended: false,
             startup: None,
+            greeted: true,
+            presentation_error: None,
+            journal: volume_guard::VolumeJournal::open(self.folder.join("volume-state")).unwrap(),
+            volume_blocked: false,
         }
     }
 
@@ -368,9 +465,10 @@ impl Drop for Fixture {
         let _ = self.daemon.kill();
         let _ = self.daemon.wait();
         // Only the known files created by this fixture.
-        for name in ["audio", "request", "state", "state.tmp"] {
+        for name in ["audio", "request", "state", "state.tmp", "art", "art.tmp"] {
             let _ = fs::remove_file(self.folder.join(name));
         }
+        let _ = fs::remove_dir_all(self.folder.join("volume-state"));
         let _ = fs::remove_dir(&self.folder);
     }
 }
@@ -379,7 +477,11 @@ fn advance(radio: &mut Radio, ms: u64) {
     radio.audio.started -= Duration::from_millis(ms);
     if let Some(startup) = radio.startup.as_mut() {
         startup.began -= Duration::from_millis(ms);
+        startup.gate_since -= Duration::from_millis(ms);
         if let Some(since) = startup.routed_since.as_mut() {
+            *since -= Duration::from_millis(ms);
+        }
+        if let Some(since) = startup.restore_since.as_mut() {
             *since -= Duration::from_millis(ms);
         }
     }
@@ -577,6 +679,489 @@ fn settle_startup(r: &mut Radio) {
     advance(r, 500);
     r.tick().unwrap();
     assert!(r.startup.is_none());
+}
+
+#[test]
+fn delayed_volume_gate_waits_for_observed_zero_without_play_or_handback() {
+    for reads in 1..=3 {
+        let f = Fixture::new(&format!("delayed-gate-{reads}"));
+        let mut r = f.cold_radio();
+        let identity = fixture_identity(&f);
+        f.mixer.lock().unwrap().volume_delay_reads = reads;
+        select(&f);
+        for tick in 0..reads {
+            publish_waiting_tick(&f, &mut r, &format!("gate pending {tick}"));
+            assert!(r.audio.handoff.is_none());
+            assert_eq!(r.journal.pending_volume(&identity).unwrap(), Some(0.7));
+            let s = f.mixer.lock().unwrap();
+            assert_eq!((s.volume, s.plays, s.moves, s.unloads), (0.7, 0, 0, 0));
+            assert_eq!(s.events.iter().filter(|e| *e == "Volume=0").count(), 1);
+        }
+        r.tick().unwrap();
+        assert_eq!(f.mixer.lock().unwrap().plays, 1);
+        f.mixer.lock().unwrap().volume_delay_reads = 0;
+        settle_startup(&mut r);
+    }
+}
+
+fn publish_waiting_tick(f: &Fixture, r: &mut Radio, title: &str) {
+    f.mixer.lock().unwrap().metadata_title = title.into();
+    fs::write(f.folder.join("request"), "1 1 0 0 1 0").unwrap();
+    let identity = ArtIdentity {
+        track: String::new(),
+        title: title.into(),
+        artists: String::new(),
+        url: None,
+    };
+    r.art.current = Some(identity.clone());
+    r.art.shared.0.lock().unwrap().completed = Some(ArtResult {
+        identity,
+        pixels: Ok(vec![1, 2, 3, 4]),
+    });
+    let token = r.art.next_token + 1;
+    r.tick().expect("waiting must keep publishing metadata and art");
+    let state = fs::read_to_string(f.folder.join("state")).unwrap();
+    assert_eq!(state.lines().nth(1), Some(title));
+    assert_eq!(state.lines().nth(3), Some(token.to_string().as_str()));
+    let art = fs::read(f.folder.join("art")).unwrap();
+    assert_eq!(&art[..8], &token.to_le_bytes());
+    assert_eq!(&art[8..], &[1, 2, 3, 4]);
+}
+
+fn mutations(s: &Mixer) -> Vec<String> {
+    s.events
+        .iter()
+        .filter(|e| {
+            e.starts_with("set-sink-input-")
+                || e.starts_with("move-sink-input")
+                || e.starts_with("Volume=")
+                || *e == "Play"
+        })
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn delayed_volume_restore_preserves_routing_and_publication_including_menu_resume() {
+    for menu in [false, true] {
+        let f = Fixture::new(if menu { "delayed-menu-restore" } else { "delayed-restore" });
+        let mut r = f.cold_radio();
+        let identity = fixture_identity(&f);
+        select(&f);
+        r.tick().unwrap();
+        if menu {
+            settle_startup(&mut r);
+            fs::write(f.folder.join("request"), "1 1 0 0 0 1").unwrap();
+            r.tick().unwrap();
+            r.tick().unwrap();
+            assert!(r.playback.owns());
+            select(&f);
+            r.retry_at = Instant::now();
+            r.tick().unwrap();
+            assert_eq!(f.mixer.lock().unwrap().plays, 2);
+        }
+        r.tick().unwrap(); // First isolated Playing observation.
+        advance(&mut r, 500);
+        f.mixer.lock().unwrap().volume_delay_reads = 3;
+        publish_waiting_tick(&f, &mut r, "restore pending 1");
+        let (before, pauses) = {
+            let s = f.mixer.lock().unwrap();
+            assert_eq!(s.volume, 0.0);
+            assert!(!s.muted && s.playing && s.monitor);
+            (mutations(&s), s.pauses)
+        };
+        for tick in 2..=3 {
+            assert!(r.startup.is_some());
+            assert_eq!(r.journal.pending_volume(&identity).unwrap(), Some(0.7));
+            advance(&mut r, 150);
+            publish_waiting_tick(&f, &mut r, &format!("restore pending {tick}"));
+            assert!(r.audio.handoff.is_none());
+            let s = f.mixer.lock().unwrap();
+            assert_eq!(mutations(&s), before, "waiting must not remute, move, Play or repeat Set");
+            assert_eq!((s.pauses, s.moves, s.unloads), (pauses, 0, 0));
+            assert!(!s.muted && s.playing && s.monitor);
+        }
+        assert!(r.startup.is_some());
+        assert_eq!(r.journal.pending_volume(&identity).unwrap(), Some(0.7));
+        publish_waiting_tick(&f, &mut r, "restore confirmed");
+        assert!(r.startup.is_none());
+        assert_eq!(r.journal.pending_volume(&identity).unwrap(), None);
+        let s = f.mixer.lock().unwrap();
+        assert_eq!(s.volume, 0.7);
+        assert_eq!(mutations(&s), before);
+    }
+}
+
+#[test]
+fn restored_volume_roundoff_is_accepted_without_repeating_the_write() {
+    let f = Fixture::new("restore-roundoff");
+    let mut r = f.cold_radio();
+    let identity = fixture_identity(&f);
+    select(&f);
+    r.tick().unwrap();
+    f.mixer.lock().unwrap().volume_roundoff = 0.00000001;
+    settle_startup(&mut r);
+    assert_eq!(r.journal.pending_volume(&identity).unwrap(), None);
+    let s = f.mixer.lock().unwrap();
+    assert!((s.volume - 0.70000001).abs() < 1e-12);
+    assert_eq!(s.events.iter().filter(|e| *e == "Volume=0.7").count(), 1);
+}
+
+#[test]
+fn refused_volume_gate_fails_closed_and_keeps_the_original_baseline() {
+    let f = Fixture::new("refused-gate");
+    let mut r = f.cold_radio();
+    let identity = fixture_identity(&f);
+    f.mixer.lock().unwrap().refuse_volume = true;
+    select(&f);
+    assert!(r.tick().is_err());
+    assert_eq!(r.journal.pending_volume(&identity).unwrap(), Some(0.7));
+    {
+        let s = f.mixer.lock().unwrap();
+        assert_eq!((s.volume, s.plays, s.moves, s.unloads), (0.7, 0, 0, 0));
+        assert!(!s.events.iter().any(|e| e.starts_with("move-sink-input")));
+    }
+    f.mixer.lock().unwrap().refuse_volume = false;
+}
+
+#[test]
+fn startup_gate_requires_exact_zero_even_with_restore_roundoff_tolerance() {
+    let f = Fixture::new("gate-not-nearly-zero");
+    let mut r = f.cold_radio();
+    let identity = fixture_identity(&f);
+    f.mixer.lock().unwrap().volume_delay_reads = 3;
+    select(&f);
+    r.tick().unwrap();
+    {
+        let mut s = f.mixer.lock().unwrap();
+        s.pending_volume = None;
+        s.volume = 0.00000001;
+    }
+    r.tick().unwrap();
+    assert_eq!(f.mixer.lock().unwrap().plays, 0);
+    assert_eq!(r.journal.pending_volume(&identity).unwrap(), Some(0.7));
+    f.mixer.lock().unwrap().volume = 0.0;
+    r.tick().unwrap();
+    assert_eq!(f.mixer.lock().unwrap().plays, 1);
+    f.mixer.lock().unwrap().volume_delay_reads = 0;
+    settle_startup(&mut r);
+    assert_eq!(f.mixer.lock().unwrap().volume, 0.7);
+}
+
+#[test]
+fn abort_before_gate_confirmation_supersedes_pending_zero_with_saved_baseline() {
+    let f = Fixture::new("abort-pending-gate");
+    let mut r = f.cold_radio();
+    let identity = fixture_identity(&f);
+    f.mixer.lock().unwrap().volume_delay_reads = 3;
+    select(&f);
+    r.tick().unwrap();
+    assert_eq!(r.journal.pending_volume(&identity).unwrap(), Some(0.7));
+    let bus = f.bus.clone();
+    let p = player(&bus).unwrap();
+    assert!(r.release_volume(&p).unwrap());
+    assert_eq!(r.journal.pending_volume(&identity).unwrap(), None);
+    assert!(r.startup.is_none());
+    for _ in 0..4 {
+        assert_eq!(p.get_property::<f64>("Volume").unwrap(), 0.7);
+    }
+    let s = f.mixer.lock().unwrap();
+    assert_eq!((s.volume, s.plays), (0.7, 0));
+    assert_eq!(s.events.iter().filter(|e| *e == "Volume=0").count(), 1);
+    assert_eq!(s.events.iter().filter(|e| *e == "Volume=0.7").count(), 1);
+}
+
+#[test]
+fn unconfirmed_volume_restore_keeps_journal_and_capture_even_past_deadline() {
+    let f = Fixture::new("restore-never-confirmed");
+    let mut r = f.cold_radio();
+    let identity = fixture_identity(&f);
+    select(&f);
+    r.tick().unwrap();
+    r.tick().unwrap();
+    advance(&mut r, 500);
+    f.mixer.lock().unwrap().ignore_volume = true;
+    r.tick().unwrap();
+    let before = mutations(&f.mixer.lock().unwrap());
+    for tick in 0..3 {
+        advance(&mut r, 3100);
+        publish_waiting_tick(&f, &mut r, &format!("still unconfirmed {tick}"));
+        assert_eq!(r.journal.pending_volume(&identity).unwrap(), Some(0.7));
+        assert!(r.startup.is_some() && r.audio.handoff.is_none());
+        let s = f.mixer.lock().unwrap();
+        assert_eq!(mutations(&s), before);
+        assert_eq!((s.volume, s.pauses, s.moves, s.unloads), (0.0, 0, 0, 0));
+        assert!(s.playing && s.monitor && !s.muted);
+    }
+    // Settle explicitly so Drop need not spend five real seconds polling.
+    f.mixer.lock().unwrap().volume = 0.7;
+    r.tick().unwrap();
+    assert_eq!(r.journal.pending_volume(&identity).unwrap(), None);
+}
+
+#[test]
+fn genuine_manual_nonzero_during_pending_restore_is_preserved() {
+    let f = Fixture::new("restore-manual-override");
+    let mut r = f.cold_radio();
+    let identity = fixture_identity(&f);
+    select(&f);
+    r.tick().unwrap();
+    r.tick().unwrap();
+    advance(&mut r, 500);
+    f.mixer.lock().unwrap().volume_delay_reads = 3;
+    r.tick().unwrap();
+    assert_eq!(r.journal.pending_volume(&identity).unwrap(), Some(0.7));
+    let before = mutations(&f.mixer.lock().unwrap());
+    {
+        let mut s = f.mixer.lock().unwrap();
+        s.pending_volume = None;
+        s.volume = 0.35;
+    }
+    r.tick().unwrap();
+    assert!(r.startup.is_none());
+    assert_eq!(r.journal.pending_volume(&identity).unwrap(), None);
+    let s = f.mixer.lock().unwrap();
+    assert_eq!(s.volume, 0.35);
+    assert_eq!(mutations(&s), before);
+    assert_eq!((s.pauses, s.moves, s.unloads), (0, 0, 0));
+}
+
+#[test]
+fn fresh_reselection_advances_pending_restore_before_rearming_the_gate() {
+    let f = Fixture::new("reselect-pending-restore");
+    let mut r = f.cold_radio();
+    let identity = fixture_identity(&f);
+    select(&f);
+    r.tick().unwrap();
+    r.tick().unwrap();
+    advance(&mut r, 500);
+    f.mixer.lock().unwrap().volume_delay_reads = 3;
+    r.tick().unwrap(); // Restore accepted, first read still reports zero.
+    assert!(r.startup.as_ref().unwrap().restore_since.is_some());
+    fs::write(f.folder.join("request"), "0 0 0 0 0 0").unwrap();
+    r.tick().unwrap();
+    assert!(r.audio.handoff.is_some());
+    assert_eq!(r.requested, Some(false));
+    f.mixer.lock().unwrap().volume_delay_reads = 0; // The next gate is immediate.
+    let before = mutations(&f.mixer.lock().unwrap());
+    let pauses = f.mixer.lock().unwrap().pauses;
+    select(&f);
+    r.retry_at = Instant::now();
+    for _ in 0..2 {
+        r.tick().unwrap();
+        assert!(r.audio.handoff.is_some());
+        assert_eq!(r.journal.pending_volume(&identity).unwrap(), Some(0.7));
+        let s = f.mixer.lock().unwrap();
+        assert_eq!(mutations(&s), before);
+        assert_eq!((s.plays, s.pauses), (1, pauses));
+    }
+    r.tick().unwrap(); // Restore confirms; fresh gate and Play can now progress.
+    assert!(r.audio.handoff.is_none());
+    assert_eq!(f.mixer.lock().unwrap().plays, 2);
+    assert_eq!(r.journal.pending_volume(&identity).unwrap(), Some(0.7));
+    settle_startup(&mut r);
+    assert_eq!(r.journal.pending_volume(&identity).unwrap(), None);
+    let s = f.mixer.lock().unwrap();
+    assert_eq!((s.volume, s.sink), (0.7, 9));
+    assert_eq!(s.events.iter().filter(|e| *e == "Volume=0").count(), 2);
+    assert_eq!(s.events.iter().filter(|e| *e == "Volume=0.7").count(), 2);
+}
+
+#[test]
+fn pending_gate_interrupted_by_menu_or_off_does_not_leave_a_late_zero_after_drop() {
+    for menu in [false, true] {
+        let f = Fixture::new(if menu { "pending-gate-menu-drop" } else { "pending-gate-off-drop" });
+        let identity = fixture_identity(&f);
+        let mut r = f.cold_radio();
+        f.mixer.lock().unwrap().volume_delay_reads = 3;
+        select(&f);
+        r.tick().unwrap();
+        assert_eq!(r.journal.pending_volume(&identity).unwrap(), Some(0.7));
+        fs::write(
+            f.folder.join("request"),
+            if menu { "1 1 0 0 0 1" } else { "0 0 0 0 0 0" },
+        ).unwrap();
+        r.tick().unwrap();
+        if menu {
+            r.tick().unwrap();
+            assert_eq!(r.journal.pending_volume(&identity).unwrap(), Some(0.7));
+        }
+        if let Some(saved) = r.journal.pending_volume(&identity).unwrap() {
+            assert_eq!(saved, 0.7);
+        }
+        assert_eq!(f.mixer.lock().unwrap().plays, 0);
+        drop(r);
+        let p = player(&f.bus).unwrap();
+        for _ in 0..6 {
+            assert_eq!(p.get_property::<f64>("Volume").unwrap(), 0.7);
+        }
+        let s = f.mixer.lock().unwrap();
+        assert_eq!((s.volume, s.plays), (0.7, 0));
+        assert!(s.pending_volume.is_none());
+        assert_eq!(s.events.iter().filter(|e| *e == "Volume=0").count(), 1);
+        assert_eq!(s.events.iter().filter(|e| *e == "Volume=0.7").count(), 1);
+        assert!(!f.folder.join("volume-state/volume.json").exists());
+    }
+}
+
+#[test]
+fn gate_timeout_stays_latched_until_explicit_off_then_on() {
+    let f = Fixture::new("gate-timeout-latch");
+    let mut r = f.cold_radio();
+    select(&f);
+    f.mixer.lock().unwrap().ignore_volume = true;
+    r.tick().unwrap();
+    advance(&mut r, 3100);
+    assert!(r.tick().is_err());
+    assert!(r.volume_blocked);
+    r.stop(); // Main's error path must not implicitly grant a fresh startup.
+    f.mixer.lock().unwrap().ignore_volume = false;
+    let before = mutations(&f.mixer.lock().unwrap());
+    for _ in 0..4 {
+        r.tick().unwrap();
+        advance(&mut r, 1000);
+        assert!(r.volume_blocked);
+        assert_eq!(f.mixer.lock().unwrap().plays, 0);
+    }
+    {
+        let s = f.mixer.lock().unwrap();
+        let mut expected = before;
+        expected.push("Volume=0.7".into()); // Abort supersedes a possibly pending zero.
+        assert_eq!(mutations(&s), expected);
+    }
+    let after_abort = mutations(&f.mixer.lock().unwrap());
+    for _ in 0..3 {
+        r.tick().unwrap();
+        assert_eq!(mutations(&f.mixer.lock().unwrap()), after_abort);
+        assert_eq!(f.mixer.lock().unwrap().plays, 0);
+    }
+    fs::write(f.folder.join("request"), "0 0 0 0 0 0").unwrap();
+    r.tick().unwrap();
+    assert!(!r.volume_blocked);
+    select(&f);
+    r.retry_at = Instant::now();
+    r.tick().unwrap();
+    assert_eq!(f.mixer.lock().unwrap().plays, 1);
+    settle_startup(&mut r);
+    assert_eq!(f.mixer.lock().unwrap().volume, 0.7);
+}
+
+#[test]
+fn pending_restore_supervises_recreated_desktop_stream_without_throttle_or_repeat_set() {
+    let f = Fixture::new("restore-recreated-stream");
+    let mut r = f.cold_radio();
+    select(&f);
+    r.tick().unwrap();
+    r.tick().unwrap();
+    advance(&mut r, 500);
+    f.mixer.lock().unwrap().volume_delay_reads = 3;
+    r.tick().unwrap();
+    assert!(r.startup.as_ref().unwrap().restore_since.is_some());
+    {
+        let mut s = f.mixer.lock().unwrap();
+        s.input_index = 175;
+        s.sink = 1;
+        s.muted = false;
+    }
+    r.audio.check = Instant::now() + Duration::from_millis(800);
+    r.tick().unwrap(); // Must supervise now, not after the normal stream-check throttle.
+    assert_eq!(r.audio.routes.get(&175), Some(&1));
+    {
+        let s = f.mixer.lock().unwrap();
+        let at = |event: &str| s.events.iter().position(|e| e == event).unwrap();
+        assert!(at("set-sink-input-mute 175 1") < at("move-sink-input 175 9"));
+        assert_eq!((s.sink, s.volume), (9, 0.0));
+        assert_eq!(s.events.iter().filter(|e| *e == "Volume=0.7").count(), 1);
+        assert_eq!(s.plays, 1);
+    }
+    r.tick().unwrap();
+    assert!(r.startup.is_some());
+    r.tick().unwrap();
+    assert!(r.startup.is_none());
+    let s = f.mixer.lock().unwrap();
+    assert_eq!((s.sink, s.volume), (9, 0.7));
+    assert_eq!(s.events.iter().filter(|e| *e == "Volume=0.7").count(), 1);
+    assert_eq!(s.events.iter().filter(|e| *e == "Volume=0").count(), 1);
+}
+
+#[test]
+fn pending_restore_can_finish_when_manually_paused_with_no_input() {
+    let f = Fixture::new("restore-paused-absent");
+    let mut r = f.cold_radio();
+    let identity = fixture_identity(&f);
+    select(&f);
+    r.tick().unwrap();
+    r.tick().unwrap();
+    advance(&mut r, 500);
+    f.mixer.lock().unwrap().volume_delay_reads = 3;
+    r.tick().unwrap();
+    {
+        let mut s = f.mixer.lock().unwrap();
+        s.present = false;
+        s.playing = false;
+    }
+    for _ in 0..3 {
+        r.tick().unwrap();
+    }
+    assert!(r.startup.is_none());
+    assert_eq!(r.journal.pending_volume(&identity).unwrap(), None);
+    let s = f.mixer.lock().unwrap();
+    assert_eq!(s.volume, 0.7);
+    assert_eq!(s.plays, 1);
+    assert_eq!(s.events.iter().filter(|e| *e == "Volume=0.7").count(), 1);
+}
+
+#[test]
+fn long_menu_during_fresh_reselection_does_not_expire_the_pending_gate() {
+    let f = Fixture::new("reselect-pending-gate-long-menu");
+    let mut r = f.radio();
+    let identity = fixture_identity(&f);
+    {
+        let mut s = f.mixer.lock().unwrap();
+        s.delay_move = true;
+        s.resume_on_move = false;
+    }
+    fs::write(f.folder.join("request"), "0 0 0 0 0 0").unwrap();
+    r.tick().unwrap();
+    r.tick().unwrap();
+    advance(&mut r, 1000);
+    r.tick().unwrap(); // Handback's move is accepted but never observed.
+    assert!(r.audio.handoff.is_some());
+    assert_eq!(f.mixer.lock().unwrap().sink, 9);
+    f.mixer.lock().unwrap().volume_delay_reads = 3;
+    select(&f);
+    r.tick().unwrap(); // Fresh reselection waits for its application gate.
+    assert!(r.audio.handoff.is_some());
+    assert_eq!(r.journal.pending_volume(&identity).unwrap(), Some(0.7));
+    fs::write(f.folder.join("request"), "1 1 0 0 0 1").unwrap();
+    r.tick().unwrap();
+    assert!(r.suspended);
+    advance(&mut r, 4100);
+    r.tick().unwrap();
+    assert!(r.suspended && !r.volume_blocked);
+    {
+        let mut s = f.mixer.lock().unwrap();
+        assert_eq!((s.volume, s.plays), (0.7, 0));
+        s.delay_move = false;
+        s.volume_delay_reads = 0; // Only the already-pending gate remains delayed.
+    }
+    select(&f);
+    r.retry_at = Instant::now();
+    for _ in 0..2 {
+        r.tick().expect("menu time must not consume the gate confirmation deadline");
+        assert!(!r.suspended && !r.volume_blocked);
+        assert!(r.audio.handoff.is_some());
+        assert_eq!(r.journal.pending_volume(&identity).unwrap(), Some(0.7));
+        let s = f.mixer.lock().unwrap();
+        assert_eq!((s.volume, s.plays), (0.7, 0));
+        assert_eq!(s.events.iter().filter(|e| *e == "Volume=0").count(), 1);
+    }
+    r.tick().unwrap(); // Zero is finally observed; retained handback can be cancelled.
+    assert!(!r.volume_blocked && r.audio.handoff.is_none());
+    assert_eq!(f.mixer.lock().unwrap().plays, 1);
+    settle_startup(&mut r);
+    assert_eq!(r.journal.pending_volume(&identity).unwrap(), None);
+    assert_eq!(f.mixer.lock().unwrap().volume, 0.7);
 }
 
 #[test]
@@ -804,8 +1389,12 @@ fn unsupported_volume_guard_never_issues_play() {
     let mut r = f.cold_radio();
     f.mixer.lock().unwrap().ignore_volume = true;
     select(&f);
+    r.tick().unwrap();
+    assert!(r.audio.handoff.is_none());
+    advance(&mut r, 3100);
     assert!(r.tick().is_err());
     assert_eq!(f.mixer.lock().unwrap().plays, 0);
+    assert_eq!(r.journal.pending_volume(&fixture_identity(&f)).unwrap(), Some(0.7));
     drop(r);
 }
 
@@ -963,4 +1552,509 @@ fn second_routing_observation_cannot_silently_discard_mute_ownership() {
     assert!(r.audio.routes.contains_key(&42));
     assert!(f.mixer.lock().unwrap().monitor);
     drop(r);
+}
+
+#[test]
+fn missing_thread_local_fixture_never_falls_back_to_desktop_processes() {
+    let f = Fixture::new("no-fixture");
+    MIXER.with(|slot| *slot.borrow_mut() = None);
+    assert!(pactl(&["get-default-sink"]).is_err());
+    let mut audio = Audio::new(&f.folder).unwrap();
+    assert!(audio.start_capture().is_err());
+    assert!(audio.reader.is_none() && audio.pump.is_none());
+    drop(audio);
+    MIXER.with(|slot| *slot.borrow_mut() = Some(f.mixer.clone()));
+
+    // The fixture is intentionally thread-local: workers must fail closed too.
+    let folder = f.folder.clone();
+    thread::spawn(move || {
+        assert!(pactl(&["get-default-sink"]).is_err());
+        let mut audio = Audio::new(&folder).unwrap();
+        assert!(audio.start_capture().is_err());
+        assert!(audio.reader.is_none() && audio.pump.is_none());
+    })
+    .join()
+    .unwrap();
+    assert!(f.mixer.lock().unwrap().events.is_empty());
+}
+
+#[test]
+fn pause_on_connect_is_not_rearmed_by_stop_or_requested_reset() {
+    let f = Fixture::new("greeting");
+    let mut r = f.cold_radio();
+    r.greeted = false;
+    r.requested = None;
+    f.mixer.lock().unwrap().playing = true;
+    fs::write(f.folder.join("request"), "0 0 0 0 0 0").unwrap();
+    r.tick().unwrap();
+    assert!(r.greeted);
+    assert_eq!(f.mixer.lock().unwrap().pauses, 1);
+    for _ in 0..3 {
+        r.stop();
+        r.requested = None;
+        f.mixer.lock().unwrap().playing = true;
+        r.tick().unwrap();
+    }
+    assert_eq!(f.mixer.lock().unwrap().pauses, 1);
+}
+
+#[test]
+fn failed_connect_pause_is_still_only_attempted_once() {
+    let f = Fixture::new("greeting-error");
+    let mut r = f.cold_radio();
+    r.greeted = false;
+    r.requested = None;
+    {
+        let mut s = f.mixer.lock().unwrap();
+        s.playing = true;
+        s.fail_pause = true;
+    }
+    fs::write(f.folder.join("request"), "0 0 0 0 0 0").unwrap();
+    assert!(r.tick().is_err());
+    r.stop(); // Same recovery used by main.
+    r.requested = None;
+    r.tick().unwrap();
+    assert!(r.greeted);
+    assert_eq!(f.mixer.lock().unwrap().pauses, 1);
+}
+
+#[test]
+fn handback_pause_retries_back_off_and_observed_pause_resets_backoff() {
+    let f = Fixture::new("pause-backoff");
+    let mut r = f.radio();
+    f.mixer.lock().unwrap().fail_pause = true;
+    for expected in [2, 4, 8, 16, 30, 30] {
+        r.audio.pause_retry = Instant::now();
+        r.stop();
+        assert_eq!(r.audio.pause_backoff, Duration::from_secs(expected));
+        let pauses = f.mixer.lock().unwrap().pauses;
+        r.stop();
+        assert_eq!(f.mixer.lock().unwrap().pauses, pauses);
+    }
+    {
+        let mut s = f.mixer.lock().unwrap();
+        s.playing = false;
+        s.fail_pause = false;
+    }
+    r.stop();
+    assert_eq!(r.audio.pause_backoff, Duration::from_secs(1));
+}
+
+#[test]
+fn orphan_private_sink_cannot_be_recorded_as_startup_origin() {
+    let f = Fixture::new("orphan-startup");
+    let mut r = f.cold_radio();
+    {
+        let mut s = f.mixer.lock().unwrap();
+        s.orphan_sink = true;
+        s.sink = 8;
+    }
+    select(&f);
+    assert!(r.tick().is_err());
+    assert!(r.audio.routes.is_empty());
+    assert!(r.audio.last_output.is_none());
+    let s = f.mixer.lock().unwrap();
+    assert_eq!((s.sink, s.plays), (8, 0));
+    assert!(!s.events.iter().any(|e| e.starts_with("move-sink-input")));
+    drop(s);
+    drop(r);
+}
+
+fn recreate_stream(f: &Fixture) {
+    let mut s = f.mixer.lock().unwrap();
+    s.input_index = 175;
+    s.sink = 1;
+    s.muted = false;
+    // Ordinary stream recreation is not a new application startup transaction.
+    s.startup_volume_gate = false;
+    s.events.clear();
+}
+
+#[test]
+fn recreated_stream_is_muted_before_routing_then_only_helper_mute_is_released() {
+    let f = Fixture::new("recreate");
+    let mut r = f.radio();
+    recreate_stream(&f);
+    assert!(r.audio.update(true));
+    assert_eq!(r.audio.routes.get(&175), Some(&1));
+    let s = f.mixer.lock().unwrap();
+    let at = |event: &str| s.events.iter().position(|e| e == event).unwrap();
+    assert!(at("set-sink-input-mute 175 1") < at("move-sink-input 175 9"));
+    assert!(at("move-sink-input 175 9") < at("set-sink-input-mute 175 0"));
+    assert_eq!(s.sink, 9);
+    assert!(!s.muted);
+    assert_eq!(s.volume, 0.7);
+    drop(s);
+    drop(r);
+}
+
+#[test]
+fn recreated_stream_preserves_preexisting_manual_mute() {
+    let f = Fixture::new("recreate-muted");
+    let mut r = f.radio();
+    recreate_stream(&f);
+    f.mixer.lock().unwrap().muted = true;
+    assert!(r.audio.update(true));
+    let s = f.mixer.lock().unwrap();
+    assert_eq!(s.sink, 9);
+    assert!(s.muted);
+    assert_eq!(s.unmutes, 0);
+    drop(s);
+    drop(r);
+    assert!(f.mixer.lock().unwrap().muted);
+}
+
+#[test]
+fn recreated_stream_move_failure_keeps_route_and_mute_ownership() {
+    for applied in [false, true] {
+        let f = Fixture::new(if applied {
+            "recreate-lost-reply"
+        } else {
+            "recreate-failed-move"
+        });
+        let mut r = f.radio();
+        recreate_stream(&f);
+        {
+            let mut s = f.mixer.lock().unwrap();
+            s.fail_private_move = !applied;
+            s.lose_private_move_reply = applied;
+        }
+        assert!(!r.audio.update(true));
+        assert_eq!(r.audio.routes.get(&175), Some(&1));
+        assert!(r.audio.startup_mutes.contains_key(&175));
+        {
+            let s = f.mixer.lock().unwrap();
+            assert!(s.muted);
+            assert_eq!(s.sink, if applied { 9 } else { 1 });
+            assert_eq!(s.unmutes, 0);
+        }
+        drop(r); // Lost replies must not strand an unowned private input.
+        let s = f.mixer.lock().unwrap();
+        assert!(!s.playing);
+        assert_eq!(s.sink, 1);
+        assert!(!s.muted);
+    }
+}
+
+#[test]
+fn orphan_private_sink_cannot_be_recorded_as_recreated_stream_origin() {
+    let f = Fixture::new("orphan-recreate");
+    let mut r = f.radio();
+    recreate_stream(&f);
+    {
+        let mut s = f.mixer.lock().unwrap();
+        s.orphan_sink = true;
+        s.sink = 8;
+    }
+    assert!(!r.audio.update(true));
+    assert!(!r.audio.routes.contains_key(&175));
+    assert_ne!(r.audio.last_output, Some(8));
+    assert_eq!(f.mixer.lock().unwrap().sink, 8);
+    drop(r);
+}
+
+#[test]
+fn final_drop_rechecks_throttled_close_when_sink_has_become_empty() {
+    let f = Fixture::new("final-retry");
+    let mut r = f.radio();
+    r.audio.routes.clear();
+    f.mixer.lock().unwrap().foreign_input = true;
+    assert!(!r.audio.close());
+    {
+        let mut s = f.mixer.lock().unwrap();
+        s.foreign_input = false;
+        s.present = false;
+    }
+    assert!(!r.audio.close()); // Still throttled.
+    drop(r);
+    assert_eq!(f.mixer.lock().unwrap().unloads, 1);
+}
+
+#[test]
+fn final_drop_never_unloads_occupied_or_unverifiable_sink() {
+    for mode in 0..3 {
+        let f = Fixture::new(&format!("final-unsafe-{mode}"));
+        let mut r = f.radio();
+        r.audio.routes.clear();
+        {
+            let mut s = f.mixer.lock().unwrap();
+            s.present = false;
+            s.foreign_input = mode == 0;
+            s.fail_input_list = mode == 1;
+            s.unknown_input_sink = mode == 2;
+        }
+        assert!(!r.audio.close());
+        drop(r);
+        assert_eq!(f.mixer.lock().unwrap().unloads, 0);
+    }
+}
+
+#[test]
+fn state_write_failure_does_not_abort_a_playing_tick_or_stop_capture() {
+    let f = Fixture::new("state-error");
+    let mut r = f.radio();
+    select(&f);
+    fs::create_dir(f.folder.join("state.tmp")).unwrap();
+    assert!(r.tick().is_ok());
+    assert!(r.tick().is_ok());
+    let s = f.mixer.lock().unwrap();
+    assert!(s.playing && s.monitor);
+    assert_eq!((s.pauses, s.unloads), (0, 0));
+    drop(s);
+    fs::remove_dir(f.folder.join("state.tmp")).unwrap();
+    drop(r);
+}
+
+#[test]
+fn completed_art_write_failure_is_nonfatal_through_tick() {
+    let f = Fixture::new("art-error");
+    let mut r = f.radio();
+    fs::write(f.folder.join("request"), "1 1 0 0 1 0").unwrap();
+    // Empty metadata creates this identity without issuing any network request.
+    let identity = ArtIdentity {
+        track: String::new(),
+        title: String::new(),
+        artists: String::new(),
+        url: None,
+    };
+    r.art.current = Some(identity.clone());
+    r.art.shared.0.lock().unwrap().completed = Some(ArtResult {
+        identity,
+        pixels: Ok(vec![0; 4]),
+    });
+    fs::create_dir(f.folder.join("art.tmp")).unwrap();
+    assert!(r.tick().is_ok());
+    assert!(r.tick().is_ok());
+    let s = f.mixer.lock().unwrap();
+    assert!(s.playing && s.monitor);
+    assert_eq!((s.pauses, s.unloads), (0, 0));
+    drop(s);
+    fs::remove_dir(f.folder.join("art.tmp")).unwrap();
+    drop(r);
+}
+
+#[test]
+fn recreated_stream_unconfirmed_move_cannot_release_safety_mute() {
+    let f = Fixture::new("recreate-unconfirmed");
+    let mut r = f.radio();
+    recreate_stream(&f);
+    f.mixer.lock().unwrap().delay_move = true;
+    assert!(!r.audio.update(true));
+    assert_eq!(r.audio.routes.get(&175), Some(&1));
+    assert!(r.audio.startup_mutes.contains_key(&175));
+    let s = f.mixer.lock().unwrap();
+    assert_eq!(s.sink, 1);
+    assert!(s.muted);
+    assert_eq!(s.unmutes, 0);
+    drop(s);
+    drop(r);
+}
+
+#[test]
+fn recreated_stream_lost_mute_reply_retains_restore_credit_before_move() {
+    let f = Fixture::new("recreate-mute-reply");
+    let mut r = f.radio();
+    recreate_stream(&f);
+    f.mixer.lock().unwrap().fail_mute_reply = true;
+    assert!(!r.audio.update(true));
+    assert_eq!(r.audio.routes.get(&175), Some(&1));
+    assert!(r.audio.startup_mutes.contains_key(&175));
+    let s = f.mixer.lock().unwrap();
+    assert!(s.muted);
+    assert!(!s.events.iter().any(|e| e == "move-sink-input 175 9"));
+    drop(s);
+    drop(r);
+    assert!(!f.mixer.lock().unwrap().muted);
+}
+
+#[test]
+fn final_drop_resolves_loaded_module_when_initial_sink_discovery_was_missing() {
+    let f = Fixture::new("final-resolve");
+    let mut r = f.radio();
+    r.audio.routes.clear();
+    r.audio.sink = None;
+    f.mixer.lock().unwrap().present = false;
+    r.audio.close_retry = Instant::now() + Duration::from_secs(30);
+    drop(r);
+    let s = f.mixer.lock().unwrap();
+    assert_eq!(s.unloads, 1);
+    assert!(!s.monitor && !s.module_loaded);
+}
+
+fn fixture_identity(f: &Fixture) -> volume_guard::Identity {
+    volume_guard::Identity::from_process(
+        std::process::id(),
+        f._server.unique_name().unwrap().as_str(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn startup_persists_volume_baseline_before_mute_and_clears_after_completion() {
+    let f = Fixture::new("journal-startup");
+    let mut r = f.cold_radio();
+    let identity = fixture_identity(&f);
+    select(&f);
+    r.tick().unwrap(); // Mock setter verifies the record already exists at Volume=0.
+    assert_eq!(r.journal.pending_volume(&identity).unwrap(), Some(0.7));
+    assert_eq!(f.mixer.lock().unwrap().volume, 0.0);
+    settle_startup(&mut r);
+    assert_eq!(f.mixer.lock().unwrap().volume, 0.7);
+    assert_eq!(r.journal.pending_volume(&identity).unwrap(), None);
+    assert!(!f.folder.join("volume-state/volume.json").exists());
+    drop(r);
+}
+
+#[test]
+fn manual_nonzero_volume_during_startup_clears_journal_without_restoring_baseline() {
+    let f = Fixture::new("journal-manual");
+    let mut r = f.cold_radio();
+    let identity = fixture_identity(&f);
+    select(&f);
+    r.tick().unwrap();
+    assert_eq!(r.journal.pending_volume(&identity).unwrap(), Some(0.7));
+    {
+        let mut s = f.mixer.lock().unwrap();
+        s.volume = 0.35;
+        s.events.clear();
+    }
+    settle_startup(&mut r);
+    assert_eq!(r.journal.pending_volume(&identity).unwrap(), None);
+    let s = f.mixer.lock().unwrap();
+    assert_eq!(s.volume, 0.35);
+    assert!(!s.events.iter().any(|e| e.starts_with("Volume=")));
+    drop(s);
+    drop(r);
+}
+
+#[test]
+fn unresolved_matching_volume_journal_blocks_automatic_startup_and_survives_restart() {
+    let f = Fixture::new("journal-pending");
+    let identity = fixture_identity(&f);
+    {
+        let mut r = f.cold_radio();
+        r.journal.save(&identity, 0.7).unwrap();
+        f.mixer.lock().unwrap().volume = 0.0;
+        select(&f);
+        assert!(r.tick().is_err());
+        assert_eq!(r.journal.pending_volume(&identity).unwrap(), Some(0.7));
+        assert_eq!(f.mixer.lock().unwrap().plays, 0);
+    }
+    // Reconstruct the helper on the same private bus/process identity. Neither
+    // normal startup nor Drop may silently treat an old zero as a new baseline.
+    let mut r = f.cold_radio();
+    assert_eq!(r.journal.pending_volume(&identity).unwrap(), Some(0.7));
+    select(&f);
+    assert!(r.tick().is_err());
+    let s = f.mixer.lock().unwrap();
+    assert_eq!((s.volume, s.plays), (0.0, 0));
+    assert!(!s.events.iter().any(|e| e.starts_with("Volume=")));
+    drop(s);
+    drop(r);
+}
+
+#[test]
+fn reconstructed_helper_requires_explicit_recovery_policy_and_observed_pause() {
+    use volume_guard::RecoveryPolicy;
+    let f = Fixture::new("journal-recovery-policy");
+    let identity = fixture_identity(&f);
+    {
+        let mut r = f.cold_radio();
+        r.journal.save(&identity, 0.7).unwrap();
+        f.mixer.lock().unwrap().volume = 0.0;
+    }
+    let r = f.cold_radio();
+    for (paused, policy, expected) in [
+        (true, RecoveryPolicy::default(), None),
+        (false, RecoveryPolicy::RestoreJournaledMute, None),
+        (true, RecoveryPolicy::RestoreJournaledMute, Some(0.7)),
+    ] {
+        assert_eq!(
+            r.journal
+                .recover_candidate(&identity, 0.0, paused, policy)
+                .unwrap(),
+            expected
+        );
+    }
+    let s = f.mixer.lock().unwrap();
+    assert_eq!((s.volume, s.plays), (0.0, 0));
+    assert!(!s.events.iter().any(|e| e.starts_with("Volume=")));
+    drop(s);
+    drop(r);
+}
+
+#[test]
+fn explicit_volume_recovery_pauses_then_restores_and_clears_record() {
+    let f = Fixture::new("explicit-recovery");
+    let identity = fixture_identity(&f);
+    let mut journal = volume_guard::VolumeJournal::open(f.folder.join("volume-state")).unwrap();
+    journal.save(&identity, 0.7).unwrap();
+    {
+        let mut s = f.mixer.lock().unwrap();
+        s.volume = 0.0;
+        s.sink = 1; // Recovery must also be safe on the normal desktop output.
+        s.playing = true;
+    }
+    recover_volume_on_bus(&f.bus, &mut journal).unwrap();
+    assert_eq!(journal.pending_volume(&identity).unwrap(), None);
+    assert!(!f.folder.join("volume-state/volume.json").exists());
+    let s = f.mixer.lock().unwrap();
+    assert_eq!(s.volume, 0.7);
+    assert!(!s.playing);
+    assert_eq!((s.pauses, s.plays, s.moves, s.unloads), (1, 0, 0, 0));
+    assert_eq!(s.sink, 1);
+    assert_eq!(
+        s.events
+            .iter()
+            .map(String::as_str)
+            .filter(|e| e.starts_with("Volume="))
+            .collect::<Vec<_>>(),
+        vec!["Volume=0.7"]
+    );
+    assert!(!s.events.iter().any(|e| e.starts_with("move-sink-input")));
+}
+
+#[test]
+fn explicit_volume_recovery_preserves_nonzero_manual_volume_and_clears_record() {
+    let f = Fixture::new("explicit-recovery-manual");
+    let identity = fixture_identity(&f);
+    let mut journal = volume_guard::VolumeJournal::open(f.folder.join("volume-state")).unwrap();
+    journal.save(&identity, 0.7).unwrap();
+    f.mixer.lock().unwrap().volume = 0.35;
+    recover_volume_on_bus(&f.bus, &mut journal).unwrap();
+    assert_eq!(journal.pending_volume(&identity).unwrap(), None);
+    assert!(!f.folder.join("volume-state/volume.json").exists());
+    let s = f.mixer.lock().unwrap();
+    assert_eq!(s.volume, 0.35);
+    assert!(s.playing);
+    assert_eq!((s.pauses, s.plays, s.moves, s.unloads), (0, 0, 0, 0));
+    assert!(s.events.is_empty());
+}
+
+#[test]
+fn explicit_volume_recovery_without_matching_record_never_pauses() {
+    for mismatched in [false, true] {
+        let f = Fixture::new(if mismatched {
+            "explicit-recovery-mismatch"
+        } else {
+            "explicit-recovery-missing"
+        });
+        let mut journal = volume_guard::VolumeJournal::open(f.folder.join("volume-state")).unwrap();
+        let mut identity = fixture_identity(&f);
+        identity.start_time_ticks += 1;
+        if mismatched {
+            journal.save(&identity, 0.7).unwrap();
+        }
+        f.mixer.lock().unwrap().volume = 0.0;
+        assert!(recover_volume_on_bus(&f.bus, &mut journal).is_err());
+        assert_eq!(
+            journal.pending_volume(&identity).unwrap(),
+            mismatched.then_some(0.7)
+        );
+        let s = f.mixer.lock().unwrap();
+        assert_eq!(s.volume, 0.0);
+        assert!(s.playing);
+        assert_eq!((s.pauses, s.plays, s.moves, s.unloads), (0, 0, 0, 0));
+        assert!(s.events.is_empty());
+    }
 }

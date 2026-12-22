@@ -32,6 +32,10 @@ use windows::Media::Control::{
 use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
 use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
+#[cfg(feature = "linux-proton")]
+#[path = "linux_state.rs"]
+mod pipewire_state;
+
 static STOP: AtomicBool = AtomicBool::new(false);
 /// After the player leaves our station Spotify plays on (lowered, inaudible) this long before it is paused. Short: the
 /// song moves on unheard meanwhile (30 s skipped half a minute of a song each time the wheel passed the station).
@@ -327,6 +331,9 @@ fn pipewire(dir: &std::path::Path) {
     log(if pause_supported { "link: verified UI-app menu/map pause detector enabled" }
         else { "link: UI-app pause contract unavailable; menu/map freezing disabled" });
     let mut paused=false;
+    let mut invalid_snapshots=0u64;
+    let mut invalid_since=Instant::now();
+    let mut next_invalid_report=None;
     let mut active=false;
     let mut last_report=Instant::now();
     let request=dir.join("request");
@@ -335,7 +342,32 @@ fn pipewire(dir: &std::path::Path) {
     while !STOP.load(Ordering::SeqCst) {
         crate::songs::report();
         let was_paused=paused;
-        if pause_supported { paused=crate::pause::sample().unwrap_or(true); }
+        if pause_supported {
+            let now=Instant::now();
+            match crate::pause::sample() {
+                Some(value) => {
+                    if next_invalid_report.is_some() {
+                        log(&format!("link: UI-app pause snapshot recovered after {invalid_snapshots} invalid sample(s) over {:.1} s",
+                            now.duration_since(invalid_since).as_secs_f32()));
+                    }
+                    invalid_snapshots=0;
+                    next_invalid_report=None;
+                    paused=value;
+                }
+                None => {
+                    if invalid_snapshots == 0 { invalid_since=now; }
+                    invalid_snapshots=invalid_snapshots.saturating_add(1);
+                    // This loop sleeps 150 ms: ignore transient churn and report
+                    // only after 20 consecutive invalid samples (about 3 s).
+                    if invalid_snapshots >= 20 && next_invalid_report.is_none_or(|due| now >= due) {
+                        log(&format!("link: UI-app pause snapshot invalid: streak={invalid_snapshots}, elapsed={:.1} s; holding paused",
+                            now.duration_since(invalid_since).as_secs_f32()));
+                        next_invalid_report=Some(now+Duration::from_secs(30));
+                    }
+                    paused=true;
+                }
+            }
+        }
         if paused != was_paused { log(&format!("link: game menu/map paused={paused}")); }
         let now=Instant::now();
         let observed=check_station_paused(true, paused);
@@ -364,10 +396,10 @@ fn pipewire(dir: &std::path::Path) {
             .and_then(|t| t.elapsed().map_err(std::io::Error::other))
             .is_ok_and(|age| age<Duration::from_secs(3));
         if let Some(state)=fresh.then(|| std::fs::read_to_string(&state_path)).and_then(Result::ok) {
-            let mut lines=state.lines();
-            crate::dance::MUSIC.store(play && !paused && lines.next()==Some("1"),Ordering::Relaxed);
-            let title=lines.next().unwrap_or_default();
-            let artist=lines.next().unwrap_or_default();
+            let state=pipewire_state::parse(&state);
+            crate::dance::MUSIC.store(play && !paused && state.playing,Ordering::Relaxed);
+            let title=state.title;
+            let artist=state.artist;
             let key=format!("{title} / {artist}");
             if !title.is_empty() && last!=key {
                 crate::icon::show_art(None);
@@ -377,7 +409,7 @@ fn pipewire(dir: &std::path::Path) {
                 log(&format!("link: song text -> {key}"));
                 last=key;
             }
-            let token=lines.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+            let token=state.art;
             if album_art && (token != art_seen || (token != 0 && crate::icon::art_target() != Some(token)))
                 && Instant::now() >= next_art_read {
                 next_art_read=Instant::now()+Duration::from_millis(500);
