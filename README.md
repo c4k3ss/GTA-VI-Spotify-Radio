@@ -29,9 +29,10 @@
 > This Linux branch is based on **v0.3.3**. Audio, metadata, icons, covers,
 > menu/map pause, controller skips and clean audio handback have been tested on
 > CachyOS with Proton Experimental, LarpCity v1.3.1-linux and ViceHook.
-> Other Linux runners and distributions are unverified. Download
+> Other Linux runners and distributions are unverified. The latest published binary is
 > [`linux-proton-v0.3.3.2`](https://github.com/vantajem/GTA-VI-Spotify-Radio-Linux/releases/tag/linux-proton-v0.3.3.2)
-> for these changes; older releases remain available for rollback.
+> and predates this branch's playback-reliability fixes. Build from source to test
+> those fixes; older releases remain available for rollback.
 > The Linux build embeds the icon as RGBA
 > to bypass Proton's WinRT decoder and supports covers when `album_art = true`.
 > The Windows-specific features described below do not all apply to this build.
