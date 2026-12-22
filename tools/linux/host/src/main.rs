@@ -962,7 +962,6 @@ struct Startup {
     muted: bool,
     gate_since: Instant,
     restore_since: Option<Instant>,
-    restore_warned: bool,
 }
 
 fn player(bus: &Connection) -> zbus::Result<Proxy<'_>> {
@@ -1371,7 +1370,6 @@ impl Radio {
                 muted: false,
                 gate_since: Instant::now(),
                 restore_since: None,
-                restore_warned: false,
             });
             player.set_property("Volume", 0.0f64)?;
             self.audio.failed = false;
@@ -1436,25 +1434,35 @@ impl Radio {
                 if !current.is_finite() || current < 0.0 {
                     return Err(zbus::Error::Failure("invalid Spotify Volume".into()));
                 }
-                if let Some(since) = startup.restore_since {
+                let write = if let Some(since) = startup.restore_since {
                     if current == 0.0 && startup.volume != 0.0 {
-                        if since.elapsed() >= VOLUME_CONFIRM_TIMEOUT && !startup.restore_warned {
-                            eprintln!("Spotify: awaiting restored Volume={} after {} ms (observed=0); \
-                                keeping journal and route, not restarting capture", startup.volume, since.elapsed().as_millis());
-                            startup.restore_warned = true;
+                        if since.elapsed() < VOLUME_CONFIRM_TIMEOUT {
+                            return Ok(false);
                         }
-                        return Ok(false);
+                        eprintln!("Spotify: retrying Volume={} after {} ms (observed=0); keeping journal and route",
+                            startup.volume, since.elapsed().as_millis());
+                        true
+                    } else {
+                        if !volume_matches(current, startup.volume) {
+                            eprintln!("Spotify: volume changed during restore (observed={current}, requested={}); \
+                                preserving manual override", startup.volume);
+                        }
+                        false
                     }
-                    if !volume_matches(current, startup.volume) {
-                        eprintln!("Spotify: volume changed during restore (observed={current}, requested={}); \
-                            preserving manual override", startup.volume);
-                    }
-                } else if current == 0.0 || !startup.muted && volume_matches(current, startup.volume) {
-                    // Mark before Set: a lost reply must not provoke repeated writes.
+                } else {
+                    current == 0.0 || !startup.muted && volume_matches(current, startup.volume)
+                };
+                if write {
+                    // Mark before Set, including failed replies: retry only after
+                    // another timeout and a fresh zero-volume observation.
                     // On abort before gate confirmation, supersede the pending
                     // zero with the saved baseline on the same bound owner.
                     startup.restore_since = Some(Instant::now());
-                    player.set_property("Volume", startup.volume)?;
+                    if let Err(error) = player.set_property("Volume", startup.volume) {
+                        eprintln!("Spotify: Volume={} restore failed; keeping journal and route for retry: {error}",
+                            startup.volume);
+                        return Ok(false);
+                    }
                     let restored: f64 = player.get_property("Volume")?;
                     if !restored.is_finite() || restored < 0.0 {
                         return Err(zbus::Error::Failure("invalid Spotify restored Volume".into()));
