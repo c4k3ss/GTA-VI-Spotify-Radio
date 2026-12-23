@@ -42,6 +42,9 @@ struct Mixer {
     pending_volume: Option<(f64, usize)>,
     volume_roundoff: f64,
     refuse_volume: bool,
+    restore_failures: usize,
+    restore_lost_reply: bool,
+    restore_attempts: usize,
     metadata_title: String,
 }
 
@@ -86,6 +89,9 @@ impl Default for Mixer {
             pending_volume: None,
             volume_roundoff: 0.0,
             refuse_volume: false,
+            restore_failures: 0,
+            restore_lost_reply: false,
+            restore_attempts: 0,
             metadata_title: String::new(),
         }
     }
@@ -352,6 +358,11 @@ impl MockPlayer {
                 !s.playing || !s.present || s.sink == 9,
                 "volume restore must not expose desktop audio"
             );
+            s.restore_attempts += 1;
+            if s.restore_failures != 0 {
+                s.restore_failures -= 1;
+                return Err(zbus::fdo::Error::Failed("restore not applied".into()));
+            }
         }
         if s.refuse_volume {
             return Err(zbus::fdo::Error::Failed("mock Volume setter refused".into()));
@@ -366,6 +377,10 @@ impl MockPlayer {
             }
         }
         s.events.push(format!("Volume={volume}"));
+        if volume != 0.0 && s.restore_lost_reply {
+            s.restore_lost_reply = false;
+            return Err(zbus::fdo::Error::Failed("restore applied but reply lost".into()));
+        }
         Ok(())
     }
 }
@@ -793,6 +808,100 @@ fn delayed_volume_restore_preserves_routing_and_publication_including_menu_resum
 }
 
 #[test]
+fn volume_restore_retry_recovers_unapplied_write_without_handback() {
+    let f = Fixture::new("restore-retry");
+    let mut r = failed_restore(&f, 1, false);
+    let identity = fixture_identity(&f);
+    let routing = |s: &Mixer| (s.moves, s.unloads, s.starts, s.plays, s.pauses);
+    let before = routing(&f.mixer.lock().unwrap());
+    for ms in [0, 0, 2000] {
+        advance(&mut r, ms);
+        r.tick().unwrap();
+        assert_eq!(f.mixer.lock().unwrap().restore_attempts, 1);
+        assert_eq!(r.journal.pending_volume(&identity).unwrap(), Some(0.7));
+        assert!(r.audio.handoff.is_none());
+    }
+    advance(&mut r, 1100);
+    r.tick().unwrap();
+    assert!(r.startup.is_none());
+    assert_eq!(r.journal.pending_volume(&identity).unwrap(), None);
+    let s = f.mixer.lock().unwrap();
+    assert_eq!((s.restore_attempts, s.volume, s.sink), (2, 0.7, 9));
+    assert_eq!(routing(&s), before);
+    assert!(s.monitor && !s.muted);
+}
+
+fn failed_restore(f: &Fixture, failures: usize, lost_reply: bool) -> Radio {
+    let mut r = f.cold_radio();
+    select(f);
+    r.tick().unwrap();
+    r.tick().unwrap();
+    advance(&mut r, 500);
+    {
+        let mut s = f.mixer.lock().unwrap();
+        s.restore_failures = failures;
+        s.restore_lost_reply = lost_reply;
+    }
+    r.tick().unwrap();
+    assert!(r.startup.as_ref().unwrap().restore_since.is_some());
+    assert!(r.audio.handoff.is_none());
+    r
+}
+
+#[test]
+fn volume_restore_retry_observes_applied_write_with_lost_reply() {
+    let f = Fixture::new("restore-lost-reply");
+    let mut r = failed_restore(&f, 0, true);
+    r.tick().unwrap();
+    assert!(r.startup.is_none());
+    assert_eq!(r.journal.pending_volume(&fixture_identity(&f)).unwrap(), None);
+    let s = f.mixer.lock().unwrap();
+    assert_eq!((s.restore_attempts, s.volume), (1, 0.7));
+}
+
+#[test]
+fn volume_restore_retry_spaces_persistent_failures() {
+    let f = Fixture::new("restore-persistent-failure");
+    let mut r = failed_restore(&f, 3, false);
+    for attempts in 1..=3 {
+        for ms in [0, 0, 2000] {
+            advance(&mut r, ms);
+            r.tick().unwrap();
+            assert_eq!(f.mixer.lock().unwrap().restore_attempts, attempts);
+            assert!(r.audio.handoff.is_none());
+        }
+        advance(&mut r, 1100);
+        r.tick().unwrap();
+        assert_eq!(f.mixer.lock().unwrap().restore_attempts, attempts + 1);
+    }
+    assert!(r.startup.is_none());
+    assert_eq!(f.mixer.lock().unwrap().volume, 0.7);
+}
+
+#[test]
+fn volume_restore_retry_preserves_manual_positive_volume() {
+    let f = Fixture::new("restore-manual-positive");
+    let mut r = failed_restore(&f, 1, false);
+    f.mixer.lock().unwrap().volume = 0.42;
+    advance(&mut r, 3100);
+    r.tick().unwrap();
+    assert!(r.startup.is_none());
+    let s = f.mixer.lock().unwrap();
+    assert_eq!((s.restore_attempts, s.volume), (1, 0.42));
+}
+
+#[test]
+fn volume_restore_retry_does_not_write_to_a_different_identity() {
+    let f = Fixture::new("restore-different-owner");
+    let mut r = failed_restore(&f, 1, false);
+    r.startup.as_mut().unwrap().identity.bus_owner = ":1.999999".into();
+    advance(&mut r, 3100);
+    r.tick().unwrap();
+    assert!(r.startup.is_none());
+    assert_eq!(f.mixer.lock().unwrap().restore_attempts, 1);
+}
+
+#[test]
 fn restored_volume_roundoff_is_accepted_without_repeating_the_write() {
     let f = Fixture::new("restore-roundoff");
     let mut r = f.cold_radio();
@@ -882,14 +991,16 @@ fn unconfirmed_volume_restore_keeps_journal_and_capture_even_past_deadline() {
     advance(&mut r, 500);
     f.mixer.lock().unwrap().ignore_volume = true;
     r.tick().unwrap();
-    let before = mutations(&f.mixer.lock().unwrap());
+    let mut expected = mutations(&f.mixer.lock().unwrap());
     for tick in 0..3 {
         advance(&mut r, 3100);
         publish_waiting_tick(&f, &mut r, &format!("still unconfirmed {tick}"));
         assert_eq!(r.journal.pending_volume(&identity).unwrap(), Some(0.7));
         assert!(r.startup.is_some() && r.audio.handoff.is_none());
         let s = f.mixer.lock().unwrap();
-        assert_eq!(mutations(&s), before);
+        expected.push("Volume=0.7".into());
+        assert_eq!(mutations(&s), expected);
+        assert_eq!(s.restore_attempts, tick + 2);
         assert_eq!((s.volume, s.pauses, s.moves, s.unloads), (0.0, 0, 0, 0));
         assert!(s.playing && s.monitor && !s.muted);
     }
