@@ -162,6 +162,7 @@ VODKA and YOTIKZ have been tried.
 | --- | --- | --- | --- | --- |
 | larp | 1.3.0 | v0.3.2 | Works (short session) | c4k3ss (maintainer) |
 | larp | 1.3.0 | v0.3.1 | Works; can crash the game after a long session (fixed in v0.3.2-rc.1) | c4k3ss (maintainer) |
+| Larp-More-Better | 0.8.1 | v0.3.3 | Works | [hoeangg](../../issues/41) |
 | Larp-More-Better | 0.6.2 | v0.3.3-rc.2 | Works; boomboxes and portable radios showed the wrong song name (should be fixed in v0.3.3-rc.3) | [A6uh](../../issues/26) |
 | VODKA | 0.9.0 | v0.3.4-rc.2 | Works | c4k3ss (maintainer) |
 | VODKA | 0.8.1 | v0.3.4-rc.1 | Works | c4k3ss (maintainer) |
