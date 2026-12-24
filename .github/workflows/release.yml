@@ -92,3 +92,42 @@ jobs:
             dist/vi_radio.dll
             dist/vi_radio.pdb
             SHA256SUMS.txt
+
+      # Post the release in Discord: a stable one in #announcements pinging Radio pings, a pre-release (a tag with
+      # '-') in #testing pinging Tester. The webhook URLs are repo secrets and the role ids repo variables; without a
+      # secret this skips, and a Discord problem never fails the release (it is already published above).
+      - name: Announce on Discord
+        continue-on-error: true
+        timeout-minutes: 1
+        shell: pwsh
+        env:
+          STABLE_WEBHOOK: ${{ secrets.DISCORD_RELEASES_WEBHOOK }}
+          BETA_WEBHOOK: ${{ secrets.DISCORD_BETA_WEBHOOK }}
+          STABLE_ROLE: ${{ vars.DISCORD_RELEASE_ROLE_ID }}
+          BETA_ROLE: ${{ vars.DISCORD_TESTER_ROLE_ID }}
+          NOTES: ${{ steps.notes.outputs.path }}
+          TITLE: GTA VI Spotify Radio
+          COLOR: "3066993"
+        run: |
+          $rc = $env:GITHUB_REF_NAME.Contains("-")
+          $hook = if ($rc) { $env:BETA_WEBHOOK } else { $env:STABLE_WEBHOOK }
+          $role = if ($rc) { $env:BETA_ROLE } else { $env:STABLE_ROLE }
+          if (-not $hook) { "no Discord webhook secret for this kind of release, skipping"; exit 0 }
+          $url = "https://github.com/$env:GITHUB_REPOSITORY/releases/tag/$env:GITHUB_REF_NAME"
+          $notes = if ($env:NOTES -and (Test-Path -LiteralPath $env:NOTES)) {
+            (Get-Content -Raw -Encoding UTF8 -LiteralPath $env:NOTES).Trim()
+          } else { "See the release page for what changed." }
+          # an embed's text holds 4,096 characters: cut long notes at a line break and link the rest
+          if ($notes.Length -gt 3800) {
+            $cut = $notes.LastIndexOf("`n", 3800)
+            if ($cut -lt 2000) { $cut = 3800 }
+            $notes = $notes.Substring(0, $cut).TrimEnd() + "`n`n**[Full notes on GitHub]($url)**"
+          }
+          $title = "$env:TITLE $env:GITHUB_REF_NAME" + $(if ($rc) { " (pre-release)" } else { "" })
+          $msg = @{ embeds = @(@{ title = $title; url = $url; description = $notes; color = [int]$env:COLOR })
+                    allowed_mentions = @{ parse = @() } }
+          if ($role) { $msg.content = "<@&$role>"; $msg.allowed_mentions = @{ roles = @($role) } }
+          $json = $msg | ConvertTo-Json -Depth 6
+          $sent = Invoke-RestMethod -Method Post -Uri "${hook}?wait=true" -ContentType "application/json; charset=utf-8" `
+            -Body ([Text.Encoding]::UTF8.GetBytes($json))
+          "posted message $($sent.id) in channel $($sent.channel_id)"
