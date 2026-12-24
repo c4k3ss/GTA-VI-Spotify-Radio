@@ -41,7 +41,12 @@ const API_PATH: &str = "/repos/c4k3ss/GTA-VI-Spotify-Radio/releases/latest";
 /// Newest first, prereleases included (drafts are not shown without a token). Ten is a few RCs and stables back.
 const API_LIST_PATH: &str = "/repos/c4k3ss/GTA-VI-Spotify-Radio/releases?per_page=10";
 const DL_HOST: &str = "github.com";
-/// Release assets are only fetched from here: `<DL_PREFIX><tag>/<asset>`.
+/// Release assets are only fetched from a repository of this account: `/c4k3ss/<repo>/releases/download/<tag>/<asset>`.
+/// Any repo name, so a renamed repository keeps updating: GitHub redirects the API paths above to it, and its release
+/// JSON then names the new download path.
+const DL_OWNER: &str = "/c4k3ss/";
+/// This repository's release downloads under its current name: `<DL_PREFIX><tag>/<asset>`.
+#[cfg(test)]
 const DL_PREFIX: &str = "/c4k3ss/GTA-VI-Spotify-Radio/releases/download/";
 /// The release's copies of the DLL: `.asi` for .asi loaders, `.dll` for copies installed as vi_radio.dll (before 0.3).
 const ASSET_ASI: &str = "vi_radio.asi";
@@ -414,13 +419,22 @@ fn release_of(v: &serde_json::Value, asset: &str) -> Result<Option<Release>, Str
     let rc = v["prerelease"].as_bool() == Some(true) || matches!(version.3, Stage::Rc(_));
     let Some(a) = v["assets"].as_array().and_then(|a| a.iter().find(|x| x["name"].as_str() == Some(asset))) else { return Ok(None) };
     let url = a["browser_download_url"].as_str().ok_or("asset without a URL")?;
-    // only this repository's own release download for this very tag
-    let want = format!("https://{DL_HOST}{DL_PREFIX}{tag}/{asset}");
-    if url != want { return Err(format!("unexpected asset URL {url}")); }
+    // only a release download of this account's repository (renamed or not) for this very tag
+    let path = asset_path(url, &tag, asset).ok_or_else(|| format!("unexpected asset URL {url}"))?;
     let size = a["size"].as_u64().ok_or("asset without a size")?;
     let sha256 = a["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")).ok_or("asset without a SHA-256 digest")?;
     if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) { return Err("bad SHA-256 digest".into()); }
-    Ok(Some(Release { path: want[8 + DL_HOST.len()..].to_string(), tag, size, sha256: sha256.to_ascii_lowercase(), rc }))
+    Ok(Some(Release { path, tag, size, sha256: sha256.to_ascii_lowercase(), rc }))
+}
+
+/// The download path of `url` when it is `https://github.com/c4k3ss/<repo>/releases/download/<tag>/<asset>` with a plain
+/// GitHub repo name (letters, digits, `-`, `_`, `.`; not `.` or `..`). None for anything else.
+fn asset_path(url: &str, tag: &str, asset: &str) -> Option<String> {
+    let path = url.strip_prefix("https://")?.strip_prefix(DL_HOST)?;
+    let (repo, rest) = path.strip_prefix(DL_OWNER)?.split_once('/')?;
+    let plain = !repo.is_empty() && repo.len() <= 100 && repo != "." && repo != ".."
+        && repo.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    (plain && rest == format!("releases/download/{tag}/{asset}")).then(|| path.to_string())
 }
 
 /// The download must match GitHub's size and SHA-256 and be an x64 DLL.
@@ -923,6 +937,26 @@ mod tests {
         assert!(parse_release_dll(&release_json("v0.2.0", "https://github.com/c4k3ss/GTA-VI-Spotify-Radio/releases/download/v0.2.0/vi_radio.dll", "")).is_err());
         assert!(parse_release_dll(&release_json("v0.2.0", "https://github.com/c4k3ss/GTA-VI-Spotify-Radio/releases/download/v0.2.0/vi_radio.dll", "sha256:zz")).is_err());
         assert!(parse_release_dll(br#"{"tag_name":"v0.2.0","assets":[]}"#).unwrap().is_none());
+        // a renamed repository of this account is followed (GitHub redirects the API to it, its JSON names the new path)
+        let renamed = release_json("v0.4.0", "https://github.com/c4k3ss/Some-New.Name_2/releases/download/v0.4.0/vi_radio.dll", &d);
+        assert_eq!(parse_release_dll(&renamed).unwrap().unwrap().path, "/c4k3ss/Some-New.Name_2/releases/download/v0.4.0/vi_radio.dll");
+        // other accounts, path and host tricks, plain HTTP, extra query: never a release to fetch
+        for url in ["https://github.com/c4k3ssx/y/releases/download/v0.4.0/vi_radio.dll",
+                    "https://github.com/c4k3ss/../else/releases/download/v0.4.0/vi_radio.dll",
+                    "https://github.com/c4k3ss/./releases/download/v0.4.0/vi_radio.dll",
+                    "https://github.com/c4k3ss//releases/download/v0.4.0/vi_radio.dll",
+                    "https://github.com/c4k3ss/a/b/releases/download/v0.4.0/vi_radio.dll",
+                    "https://github.com/c4k3ss/x%2F..%2Fy/releases/download/v0.4.0/vi_radio.dll",
+                    "https://github.com.evil.example/c4k3ss/x/releases/download/v0.4.0/vi_radio.dll",
+                    "https://github.com@evil.example/c4k3ss/x/releases/download/v0.4.0/vi_radio.dll",
+                    "https://github.com:8443/c4k3ss/x/releases/download/v0.4.0/vi_radio.dll",
+                    "http://github.com/c4k3ss/x/releases/download/v0.4.0/vi_radio.dll",
+                    "https://github.com/c4k3ss/x/releases/download/v0.3.9/vi_radio.dll",
+                    "https://github.com/c4k3ss/x/releases/download/v0.4.0/vi_radio.dll?x=1"] {
+            assert!(!matches!(parse_release_dll(&release_json("v0.4.0", url, &d)), Ok(Some(_))), "{url}");
+        }
+        assert_eq!(asset_path("https://github.com/c4k3ss/x/releases/download/v0.4.0/vi_radio.dll?x=1", "v0.4.0", ASSET_DLL), None);
+        assert_eq!(asset_path(&format!("https://github.com/c4k3ss/{}/releases/download/v1.0.0/vi_radio.asi", "a".repeat(101)), "v1.0.0", ASSET_ASI), None);
     }
 
     fn fake_dll(n: usize) -> Vec<u8> {
