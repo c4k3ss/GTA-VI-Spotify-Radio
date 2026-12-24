@@ -1,10 +1,36 @@
 # Spotify Radio on Linux / Proton
 
-This branch is based on upstream v0.3.3. It builds a Windows x64 ASI for the
-runner, embedding a native Linux helper. The ASI starts that helper through
-Wine; inside Steam Runtime it uses `steam-runtime-launch-client --host`.
-No Python wrapper, separate Spotify startup script or Spotify API key is needed.
-Keep your normal game launcher and any save/session protections.
+This branch is based on upstream v0.3.3 with the Linux fixes from upstream
+#42 and #43 plus a selective v0.3.4 logger port. It builds a Windows x64 ASI
+for the runner, embedding a native Linux helper. The ASI starts that helper
+through Wine; inside Steam Runtime it uses
+`steam-runtime-launch-client --host`. No Python wrapper, separate Spotify
+startup script or Spotify API key is needed. Keep your normal game launcher
+and any save/session protections.
+
+## Upstream integration
+
+Included from upstream v0.3.4 (`1831eed`):
+
+- Logged paths replace the Windows profile with `%USERPROFILE%` and the
+  account/profile component with `<user>`; native Linux logs use `$HOME` and
+  `<user>`. Redaction changes log output only, never real paths, routing,
+  recovery, hooks or state files.
+- Each ASI log line is appended in one write so concurrent threads cannot mix
+  fragments.
+
+Excluded:
+
+- Windows-only v0.3.4 changes: exit guard, UI Automation artist catch-up, COM
+  MTA changes, per-device Spotify volume journal and updater changes. Linux
+  auto-update stays off.
+- The v0.3.4 peak-gate change (`65ec96f`): its reported failures come from
+  Windows 7.1 WASAPI capture amplified by `1/V_LOW`. The Linux helper captures
+  PipeWire S16LE at gain 1, so pre-gain samples remain within [-1, 1] and do
+  not trip the existing +6 dB gate.
+
+The published `linux-proton-v0.3.3.2` release predates #42/#43 and this
+selective integration; build from source for these changes.
 
 ## Tested setup
 
@@ -137,8 +163,10 @@ Journal write/lock failures also block capture before changing volume.
 Cover and metadata publication errors are logged without stopping playback.
 
 Logs: `vi_radio.log` beside the ASI and `vi_radio_host.log` under the Linux
-data directory. Controller edge/queue logs help distinguish input rejection
-from a failed MPRIS command. Attach relevant logs to a bug report.
+data directory. Logged paths hide personal home/profile prefixes and user-name
+components; actual paths on disk are unchanged. Controller edge/queue logs
+help distinguish input rejection from a failed MPRIS command. Attach relevant
+logs to a bug report.
 
 ## Build
 

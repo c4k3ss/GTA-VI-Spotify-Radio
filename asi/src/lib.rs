@@ -6,7 +6,6 @@
 //! runtime calls it, and at start-up waits (reads only) until the game has everything it patches.
 #![allow(clippy::missing_safety_doc)]
 use std::fmt::Write as _;
-use std::io::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows_sys::Win32::Foundation::{CloseHandle, FreeLibrary, GetLastError, BOOL, ERROR_ALREADY_EXISTS, HANDLE, HMODULE, HINSTANCE, TRUE};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleExW, GetModuleHandleW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS};
@@ -46,6 +45,8 @@ pub mod update;
 pub mod pad;
 mod hidpad;
 mod sdlpad;
+mod log_support;
+pub use log_support::log_path;
 
 /// The game build every address in this DLL is for: the Xbox Series master build 1.0.2.1 (larp maps it as
 /// larp-image-b99f876b74d4a77f.dll; other runtimes as <runtime>-image-<hash>.dll). Its PE header says this; it is only
@@ -77,7 +78,8 @@ pub fn log(msg: &str) {
     let path = our_dir().join("vi_radio.log");
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        let _ = writeln!(f, "{:>6} {}", t % 100000, msg);
+        // One complete line per append write: concurrent writers cannot mix fragments.
+        let _ = log_support::append_line(&mut f, t, msg);
     }
 }
 
@@ -253,7 +255,7 @@ unsafe extern "system" fn main_thread(_: *mut core::ffi::c_void) -> u32 {
 }
 
 fn start_up() -> u32 { unsafe {
-    log(&format!("vi_radio loaded from {}", our_dir().display()));
+    log(&format!("vi_radio loaded from {}", log_path(&our_dir())));
     // one active copy per game process
     let name: Vec<u16> = format!("Local\\vi_radio_{}", std::process::id()).encode_utf16().chain(Some(0)).collect();
     let h = CreateMutexW(std::ptr::null(), 0, name.as_ptr());

@@ -114,9 +114,9 @@ pub fn start() {
             std::thread::sleep(Duration::from_millis(100));
         }
         if wine_dir.join("ready").exists() {
-            log(&format!("Linux bridge: native helper ready in {unix_dir}"));
+            log(&format!("Linux bridge: native helper ready in {}", crate::log_path(std::path::Path::new(&unix_dir))));
         } else {
-            log(&format!("Linux bridge: helper not ready after 8s; see {host_log}"));
+            log(&format!("Linux bridge: helper not ready after 8s; see {}", crate::log_path(std::path::Path::new(&host_log))));
         }
         Ok(())
     })();
