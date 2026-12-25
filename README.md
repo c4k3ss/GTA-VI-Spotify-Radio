@@ -155,11 +155,12 @@ next game start, so no box comes up while you play.
 ## Tested Layers
 
 The runtimes (the compatibility layers that run the Xbox game on PC) all run the same game build, and the mod finds the
-game by its code, so it should work on any of them. Only a real run shows it does, and so far only larp, Larp-More-Better,
-VODKA and YOTIKZ have been tried.
+game by its code, so it should work on any of them. Only a real run shows it does, and so far only Darner, larp,
+Larp-More-Better, VODKA and YOTIKZ have been tried.
 
 | Runtime | Runtime version | Mod version | Result | Report |
 | --- | --- | --- | --- | --- |
+| Darner | 2026.12.24.02 Native | v0.3.4 | Works; controller skips tested with a DualShock 4 over Bluetooth | [A6uh](../../issues/46) |
 | larp | 1.3.0 | v0.3.2 | Works (short session) | c4k3ss (maintainer) |
 | larp | 1.3.0 | v0.3.1 | Works; can crash the game after a long session (fixed in v0.3.2-rc.1) | c4k3ss (maintainer) |
 | Larp-More-Better | 0.8.1 | v0.3.3 | Works | [hoeangg](../../issues/41) |
