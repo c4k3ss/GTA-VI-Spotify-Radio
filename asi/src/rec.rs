@@ -96,7 +96,7 @@ fn stop(o: Out, why: &str) {
     let _ = file.flush();
     let list: Vec<String> = songs.iter().map(|(wp, sid)| format!("{sid:#x}/{wp:#x}")).collect();
     log(&format!("rec: stopped ({why}): {blocks} blocks ({:.1} s), {drops} dropped, {} -> {}; songs (sound id/wave player): {}",
-        blocks as f64 * FRAMES as f64 / 48000.0, path.display(), file_len(&path), list.join(" ")));
+        blocks as f64 * FRAMES as f64 / 48000.0, crate::log_path(&path), file_len(&path), list.join(" ")));
 }
 
 fn file_len(p: &std::path::Path) -> String {
@@ -119,12 +119,12 @@ pub fn drain() {
                 let mut freq = 0i64;
                 unsafe { windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut freq); }
                 let _ = file.write_all(b"VIRF").and_then(|_| file.write_all(&1u32.to_le_bytes())).and_then(|_| file.write_all(&(freq as u64).to_le_bytes()));
-                log(&format!("rec: recording {req} s -> {}", path.display()));
+                log(&format!("rec: recording {req} s -> {}", crate::log_path(&path)));
                 *g = Some(Out { file, path, until: std::time::Instant::now() + std::time::Duration::from_secs(req), ri: WI.load(Ordering::SeqCst),
                                 blocks: 0, drops: 0, songs: Vec::new() });
                 ON.store(true, Ordering::SeqCst);
             }
-            Err(e) => log(&format!("rec: cannot create {}: {e}", path.display())),
+            Err(e) => log(&format!("rec: cannot create {}: {e}", crate::log_path(&path))),
         }
     }
     let Some(o) = g.as_mut() else { return };

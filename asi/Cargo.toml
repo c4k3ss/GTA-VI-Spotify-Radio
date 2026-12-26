@@ -1,6 +1,6 @@
 [package]
 name = "vi_radio"
-version = "0.3.3"
+version = "0.3.4"
 edition = "2021"
 description = "A Spotify station on GTA VI's radio wheel (Xbox build 1.0.2.1 under larp), played through the game's own audio"
 license = "MIT"
@@ -24,6 +24,8 @@ windows-sys = { version = "0.59", features = [
   "Win32_Devices_HumanInterfaceDevice", "Win32_UI_Input", "Win32_Storage_FileSystem", "Win32_System_IO",
   # Windows' call ducking setting, for issue #11's diagnostics (diag.rs)
   "Win32_System_Registry",
+  # the console closed or Ctrl+C in it: Spotify's volume back first (close.rs)
+  "Win32_System_Console",
 ] }
 # WinRT media session API (the Spotify link, link.rs); 0.62 is the cached version
 # + WASAPI process loopback (beat.rs: Spotify's audio for the dance tempo); the implement macro needs windows-core

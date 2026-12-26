@@ -153,6 +153,11 @@ fn nap(ms: u64) -> bool {
 fn run() {
     let _dead = DeadOnPanic;
     #[cfg(feature = "linux-proton")]
+    if std::env::var_os("LARP_SPOTIFY_BRIDGE").is_none() {
+        log("PipeWire: no Linux bridge; Windows WASAPI fallback is disabled");
+        return;
+    }
+    #[cfg(feature = "linux-proton")]
     if let Some(dir) = std::env::var_os("LARP_SPOTIFY_BRIDGE") {
         let mut last_err = String::new();
         while !STOP.load(Ordering::SeqCst) {

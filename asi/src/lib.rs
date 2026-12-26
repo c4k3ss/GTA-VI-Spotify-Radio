@@ -6,7 +6,6 @@
 //! runtime calls it, and at start-up waits (reads only) until the game has everything it patches.
 #![allow(clippy::missing_safety_doc)]
 use std::fmt::Write as _;
-use std::io::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows_sys::Win32::Foundation::{CloseHandle, FreeLibrary, GetLastError, BOOL, ERROR_ALREADY_EXISTS, HANDLE, HMODULE, HINSTANCE, TRUE};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleExW, GetModuleHandleW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS};
@@ -43,9 +42,17 @@ pub mod diag;
 pub mod files;
 pub mod art;
 pub mod update;
+#[cfg(not(feature = "linux-proton"))]
+pub mod close;
+// Linux recovery belongs to the native helper, not Windows window/console hooks.
+#[cfg(feature = "linux-proton")]
+#[path = "linux_close.rs"]
+pub mod close;
 pub mod pad;
 mod hidpad;
 mod sdlpad;
+mod log_support;
+pub use log_support::log_path;
 
 /// The game build every address in this DLL is for: the Xbox Series master build 1.0.2.1 (larp maps it as
 /// larp-image-b99f876b74d4a77f.dll; other runtimes as <runtime>-image-<hash>.dll). Its PE header says this; it is only
@@ -77,13 +84,22 @@ pub fn log(msg: &str) {
     let path = our_dir().join("vi_radio.log");
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        let _ = writeln!(f, "{:>6} {}", t % 100000, msg);
+        // Serialize the complete buffered line, including retries after short writes.
+        let _ = log_support::append_line(&mut f, t, msg);
     }
 }
 
 pub fn our_dir() -> std::path::PathBuf {
     let p = our_path();
     p.parent().map(|d| d.to_path_buf()).unwrap_or_else(|| std::path::PathBuf::from("."))
+}
+
+// Retain the upstream fixtures against our shared Windows/Wine/Linux redactor.
+#[cfg(test)]
+fn hide_user(p: &std::path::Path, home: Option<&std::path::Path>, user: Option<&str>) -> String {
+    let home = home.map(|p| p.to_string_lossy().into_owned());
+    let users: Vec<&str> = user.into_iter().collect();
+    log_support::Redactor::with_profile_home(home.as_deref(), None, &users).path(p)
 }
 
 /// Full path of this DLL.
@@ -93,8 +109,8 @@ pub fn our_path() -> std::path::PathBuf {
     std::path::PathBuf::from(String::from_utf16_lossy(&buf[..n]))
 }
 
-/// The process we are loaded into is rundll32 (the exit guard of inject.rs or the updater's box helper, which only need
-/// the vi_guard / vi_box export and must not start anything). Any other host is a game runtime (larp.exe, or whatever loads .asi files).
+/// The process we are loaded into is rundll32 (the updater's box helper, which only needs the vi_box export and must not
+/// start anything). Any other host is a game runtime (larp.exe, or whatever loads .asi files).
 fn host_is_rundll32() -> bool {
     let mut buf = [0u16; 1024];
     let n = unsafe { GetModuleFileNameW(std::ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
@@ -230,7 +246,7 @@ fn retry<T>(what: &str, tries: u32, secs: u64, mut f: impl FnMut() -> Result<T, 
 }
 
 /// A bug of ours that panics is logged, and ends only the thread it happened on: the background threads (std threads:
-/// link, files, update) and the start-up thread (main_thread catches it) stop, the game goes on; the beat capture
+/// link, files, update, close) and the start-up thread (main_thread catches it) stop, the game goes on; the beat capture
 /// restarts a few times first (beat.rs run), and the link thread puts Spotify's volume back (inject.rs). Release builds
 /// unwind for this (Cargo.toml); with panic = "abort" up to v0.3.1 any such slip ended the whole game, without a larp
 /// crash report (v0.3.1: the beat thread, after a long session). A panic inside a game hook still ends the game: it
@@ -253,7 +269,7 @@ unsafe extern "system" fn main_thread(_: *mut core::ffi::c_void) -> u32 {
 }
 
 fn start_up() -> u32 { unsafe {
-    log(&format!("vi_radio loaded from {}", our_dir().display()));
+    log(&format!("vi_radio loaded from {}", log_path(&our_dir())));
     // one active copy per game process
     let name: Vec<u16> = format!("Local\\vi_radio_{}", std::process::id()).encode_utf16().chain(Some(0)).collect();
     let h = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
@@ -358,6 +374,8 @@ fn start_up() -> u32 { unsafe {
     // step 5: the Spotify link (play/pause by station, song text, dance gate), in-process. Also without the song text:
     // before v0.3.2-rc.4 a failed songs::install (another mod's hook in the way, issues #8/#10) left the station silent
     link::start();
+    // Spotify's volume back when the game window is closed (close.rs)
+    close::start();
     // self-update from GitHub releases (installed copies only, see update.rs)
     update::start();
     // from here on: our icon slot (made once the game's station icons are loaded) and the covers in it, until an unload
@@ -426,5 +444,43 @@ mod live_signature {
             println!("{p}: size {size:#x} timestamp {:#x} signature {}/{} game={}", unsafe { super::pe_timestamp(base) }, sig.0, sig.1, super::is_game(sig));
             unsafe { FreeLibrary(h) };
         }
+    }
+}
+
+#[cfg(test)]
+mod log_path_tests {
+    use super::hide_user;
+    use std::path::Path;
+    #[test]
+    fn the_user_name_stays_out_of_the_log() {
+        let home = Some(Path::new(r"C:\Users\Bob"));
+        let cases = [
+            (r"C:\Users\Bob\AppData\Local\AmericasLauncher\plugins", home, r"%USERPROFILE%\AppData\Local\AmericasLauncher\plugins"),
+            (r"c:\users\BOB\mods", home, r"%USERPROFILE%\mods"),
+            (r"C:\Users\Bob", home, "%USERPROFILE%"),
+            (r"\\?\C:\Users\Bob\Games\mods", home, r"%USERPROFILE%\Games\mods"),
+            (r"\\?\D:\Profiles\Bob\Games\mods", Some(Path::new(r"D:\Profiles\Bob\")), r"%USERPROFILE%\Games\mods"),
+            (r"\\?\UNC\server\share\Bob\mods", Some(Path::new(r"\\server\share\Bob")), r"%USERPROFILE%\mods"),
+            (r"C:\Users\Bobby\mods", home, r"C:\Users\<user>\mods"),
+            (r"\\?\C:\Users\Alice\mods", home, r"\\?\C:\Users\<user>\mods"),
+            (r"C:\Users\Alice\Games\mods", None, r"C:\Users\<user>\Games\mods"),
+            (r"D:\Games\bob\mods", home, r"D:\Games\<user>\mods"),
+            (r"\\server\Bob\Games\mods", home, r"\\server\<user>\Games\mods"),
+            (r"\\?\UNC\nas\Bob\mods", home, r"\\nas\<user>\mods"),
+            (r"\\server\share\mods", home, r"\\server\share\mods"),
+            (r"Z:\home\deck\.wine\drive_c\users\deck\Games\mods", Some(Path::new(r"C:\users\deck")),
+             r"Z:\home\<user>\.wine\drive_c\users\<user>\Games\mods"),
+            (r"D:\Portfolio\vodka-release\v0.5.5\mods", home, r"D:\Portfolio\vodka-release\v0.5.5\mods"),
+            (r"D:\Games\Users\mods", home, r"D:\Games\Users\mods"),
+            (r"C:\Users\Bob\mods", Some(Path::new(r"C:\")), r"C:\Users\<user>\mods"),
+            (r"C:\Users\Bob\mods", Some(Path::new("")), r"C:\Users\<user>\mods"),
+        ];
+        for (p, h, want) in cases { assert_eq!(hide_user(Path::new(p), h, None), want, "{p}"); }
+        // the account name, when the profile folder is named otherwise
+        let pc = Some(Path::new(r"C:\Users\Bob.PC"));
+        assert_eq!(hide_user(Path::new(r"D:\Music\Bob\broken.flac"), pc, Some("Bob")), r"D:\Music\<user>\broken.flac");
+        assert_eq!(hide_user(Path::new(r"C:\Users\Bob.PC\mods"), pc, Some("Bob")), r"%USERPROFILE%\mods");
+        assert_eq!(hide_user(Path::new(r"\\bob\share\mods"), None, Some("Bob")), r"\\<user>\share\mods");
+        assert_eq!(hide_user(Path::new(r"D:\Games\mods"), None, Some("")), r"D:\Games\mods");
     }
 }
