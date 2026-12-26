@@ -55,15 +55,36 @@ install from the same v1.2.5 mirror archive used previously:
 `https://codeload.github.com/ifduyue/musl/tar.gz/refs/tags/v1.2.5`,
 SHA-256 `83ff394502d1c334b040ea9bc66ec48bba453585e25b05f4bde3741d8245d883`.
 
-Full ASI linking still requires the MSVC static CRT/SDK libraries previously
-used via xwin. That cache is absent. No MinGW/dynamic CRT substitutions,
-custom startup stubs, entry-point overrides or panic/ABI changes are used.
-No newly linked ASI or in-game validation is claimed.
+The missing cross-link cache has now been restored using xwin 0.10.0:
+MSVC CRT 14.44 and Windows SDK 10.0.26100, x86-64 desktop only, without debug
+runtime/symbol packages. The xwin release archive was verified against
+SHA-256 `d870eb4b2f390878af6da1ccd3cf321d22fcb72720984853b4be732ae597fc88`.
+No MinGW/dynamic CRT substitutions, custom ASI startup stubs, entry-point
+overrides or panic/ABI changes are used.
+
+The `linux-proton` release ASI built successfully from integration commit
+`0960da8747e4d8e3000c8483ff469d30e9343818`, with static MSVC CRT:
+SHA-256 `eb07167f204132f5754810a0ba76da05792ac2a5f887c422013316285b979caa`.
+Linker warnings about unavailable Microsoft CRT debug PDBs are expected; they
+do not mean a missing runtime dependency.
+
+A loader smoke test passed under Proton Experimental in an isolated temporary
+prefix: LoadLibrary, seven expected exports and FreeLibrary. The harness used
+the DLL's existing idle-host guard; no game hooks or native helper were started.
+This is not in-game testing and does not establish gameplay compatibility.
 
 The native embedded-helper payload did build as static PIE (no ELF interpreter
 or NEEDED entries), SHA-256
 `3e973f3e6af8fc4581e453eec32a2d85be6733fa8ca88efaa091cb665c856efc`.
-It is not a linked ASI and is not installed separately.
+It matches the payload embedded in the ASI and is not installed separately.
 
-No install, push, PR, release, ZIP, updater activation or account change.
-The previously installed ASI and rollback artifacts are not modified.
+With game/helpers closed, only the ASI was installed in the existing LarpCity
+mods location, after backing up the previous ASI outside the mods directory.
+The installed checksum matches the artifact. Configuration, saves, launcher,
+shader cache and Spotify were not modified. Local build details and the
+backup/rollback receipt are in the ignored
+`artifacts/upstream-refresh-0960da8/` directory.
+
+No push, PR, release, ZIP, updater activation or account change. PR and future
+fork-release text are prepared locally; release publication must wait for the
+upstream merge and final artifact verification. Gameplay testing is pending.
