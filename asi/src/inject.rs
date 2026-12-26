@@ -531,10 +531,8 @@ static STAND_IN: AtomicU32 = AtomicU32::new(0);
 
 /// The processes of the app the station follows whose audio sessions are lowered (player.rs: its sound rule).
 pub(crate) fn player_pids() -> Vec<u32> { pids_of(crate::player::active()) }
-/// Spotify's own processes, for the Spotify-only extras (artists.rs: its window, diag.rs: its sessions).
+/// Spotify's own processes, for the Spotify-only extras (artists.rs: its window).
 pub(crate) fn spotify_pids() -> Vec<u32> { pids_of(&crate::player::SPOTIFY) }
-/// The followed app's processes whose audio sessions are lowered (diag.rs).
-pub(crate) fn active_pids() -> Vec<u32> { pids_of(crate::player::active()) }
 fn pids_of(p: &crate::player::Player) -> Vec<u32> {
     #[cfg(test)]
     if STAND_IN.load(Ordering::SeqCst) != 0 { return vec![STAND_IN.load(Ordering::SeqCst)]; }

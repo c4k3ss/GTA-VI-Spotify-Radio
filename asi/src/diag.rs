@@ -79,7 +79,7 @@ fn state_name(s: AudioSessionState) -> &'static str {
 /// apps playing on it), then one per session (process, state, volume, mute, per-channel volumes).
 pub(crate) unsafe fn sessions() -> Vec<String> {
     let mut out = Vec::new();
-    let pids = crate::inject::active_pids();
+    let pids = crate::inject::player_pids();
     let app = crate::player::name();
     let Ok(en) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else {
         out.push("no device enumerator".into());

@@ -38,6 +38,10 @@ static STOP: AtomicBool = AtomicBool::new(false);
 const GRACE: Duration = Duration::from_secs(5);
 /// Same, for a Spotify handed back playing (pause_on_start = false): shorter, or leaving the car would be GRACE of silence.
 const HANDBACK_GRACE: Duration = Duration::from_secs(2);
+/// The app gone from Windows' media controls this long at most while its processes run is taken for a song change, not
+/// for the app leaving them: it stays lowered and the game stays fed. Deezer drops out at every song change (seen
+/// 2026-12-26: from under a second to about two); past 600 ms without it, its volume went back and came down again.
+const SESSION_GAP: Duration = Duration::from_secs(3);
 /// Our station on this long with Spotify running but not in Windows' media controls: the log says why it does not play.
 const NO_SESSION_TELL: Duration = Duration::from_secs(20);
 /// pause_on_start: only a Spotify seen playing this soon after the link starts (the world just loaded) is paused.
@@ -126,6 +130,7 @@ struct Link {
     start_check: Option<Instant>,   // pause_on_start: the one look at Spotify at game start is still due (until then)
     was_playing: bool,              // Spotify was already playing when our station took it
     session: bool,                  // Spotify was in Windows' media controls at the last look (only then is it lowered)
+    session_at: Option<Instant>,    // when it was last seen there (SESSION_GAP)
     no_session_told: bool,          // the log said once that Spotify runs without a media session
     no_session_since: Option<Instant>, // our station on and no media session of Spotify since then
     loud: crate::loud::Loud,        // local files at the loudness of streamed songs
@@ -174,7 +179,7 @@ fn run() {
                        artists: crate::artists::Artists::new(), raw: (String::new(), String::new(), String::new(), -2), all: None, read_since: None,
                        next_read: Instant::now(), last_early: 0,
                        last_carrier: f32::NAN.to_bits(), last_sid: 0x10000, pause_on_start: true, continuous: false, start_check: None,
-                       was_playing: false, session: false, no_session_told: false, no_session_since: None, loud, local: None, local_until: None,
+                       was_playing: false, session: false, session_at: None, no_session_told: false, no_session_since: None, loud, local: None, local_until: None,
                        art: crate::art::Art::new(toml_bool(&toml, "album_art").unwrap_or(false)), diag: crate::diag::Diag::new(),
                        apps: crate::player::Apps::new() };
     // local files measured before they play (only an app with a local-file index of ours, player.rs)
@@ -405,7 +410,9 @@ impl Link {
         // just left our station: Spotify plays on, lowered (only through the game; without the hook it would be heard)
         let grace_len = if self.was_playing && !self.pause_on_start { HANDBACK_GRACE } else { GRACE };
         // continuous_playback: the grace never ends (only a capture that can no longer feed the game, !inj, ends it)
-        let grace = inj && self.session && !crate::close::closing() && !want && self.ours_playing
+        // in the media controls, or gone from them only for a song change (SESSION_GAP)
+        let session = session_counts(self.session, self.session_at.map(|t| t.elapsed()), || !crate::inject::player_pids().is_empty());
+        let grace = inj && session && !crate::close::closing() && !want && self.ours_playing
             && (self.continuous || self.left_at.map(|t| t.elapsed() < grace_len).unwrap_or(false));
         self.last_want = want;
         // item 3: Spotify through the game while our station plays (lowers / restores Spotify's own output)
@@ -413,7 +420,7 @@ impl Link {
         let hand_back = !self.pause_on_start && if want && !self.ours_playing { self.last_playing } else { self.was_playing };
         // only with Spotify in the media controls (#30): without them nothing can play it for the station, and lowered it
         // would only be silent on the PC too
-        self.vol.tick(want && inj && self.session, grace, self.last_playing, hand_back);
+        self.vol.tick(want && inj && session, grace, self.last_playing, hand_back);
         self.loud.file_measured(crate::files::take_done()); // local files measured from their files (files.rs)
         let early = songs::EARLY.load(Ordering::Relaxed);
         if early != self.last_early {
@@ -452,7 +459,7 @@ impl Link {
         }
         let appeared = !self.session && spotify.is_some();
         self.session = spotify.is_some();
-        if self.session { self.no_session_since = None; }
+        if self.session { self.no_session_since = None; self.session_at = Some(Instant::now()); }
         // This tick's volume step ran without the newly appeared session. Keep controller presses queued until the
         // next tick lowers it before any play or skip request. Wanting the station also finishes the startup check.
         if appeared && want { self.start_check = None; return Ok(()); }
@@ -767,9 +774,27 @@ fn toml_value(toml: &str, key: &str) -> Option<String> {
     })
 }
 
+/// The followed app counts as in Windows' media controls: it was at the last look, or `since_seen` (when it was last
+/// there) is within SESSION_GAP and its processes still run (`running`, looked up only then).
+fn session_counts(seen: bool, since_seen: Option<Duration>, running: impl FnOnce() -> bool) -> bool {
+    seen || (since_seen.is_some_and(|d| d < SESSION_GAP) && running())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_short_gap_in_the_media_controls_is_a_song_change() {
+        let never = || -> bool { panic!("the processes are looked up only within SESSION_GAP") };
+        assert!(session_counts(true, None, never));
+        assert!(!session_counts(false, None, never));
+        // gone a moment, still running: still there; not running: gone
+        assert!(session_counts(false, Some(Duration::from_millis(900)), || true));
+        assert!(!session_counts(false, Some(Duration::from_millis(900)), || false));
+        // gone longer: gone, whatever runs
+        assert!(!session_counts(false, Some(SESSION_GAP), never));
+    }
     fn f(s: &str) -> (String, Vec<String>) { split_features(s) }
     fn v(a: &[&str]) -> Vec<String> { a.iter().map(|s| s.to_string()).collect() }
     #[test]
