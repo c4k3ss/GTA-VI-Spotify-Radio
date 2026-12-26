@@ -225,7 +225,11 @@ impl Loud {
         let path = crate::our_dir().join("vi_radio_loudness.txt");
         let kept = std::fs::read_to_string(&path).map(|t| parse(&t)).unwrap_or_default();
         let mut on = on;
-        if !on {
+        if !crate::player::active().local_files {
+            // an app with no local files of ours (player.rs): its songs are measured for the log only, never changed
+            on = false;
+            log(&format!("loud: {app}'s songs are measured for the log and play as {app} gives them", app = crate::player::name()));
+        } else if !on {
             log("loud: normalize_local_files = false: local files play as Spotify gives them");
         } else {
             let prefs = spotify_prefs().unwrap_or_default();

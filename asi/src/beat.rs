@@ -158,11 +158,11 @@ fn run() {
     let mut restarts = 0u32;
     while !STOP.load(Ordering::SeqCst) {
         let Some(pid) = crate::player::active().root() else {
-            if announced != 1 { log("beat: Spotify is not running; waiting"); announced = 1; }
+            if announced != 1 { log(&format!("beat: {app} is not running; waiting", app = crate::player::name())); announced = 1; }
             if !nap(2000) { break; }
             continue;
         };
-        if announced != pid { log(&format!("beat: capturing Spotify's audio (process tree of pid {pid})")); announced = pid; }
+        if announced != pid { log(&format!("beat: capturing {app}'s audio (process tree of pid {pid})", app = crate::player::name())); announced = pid; }
         // a panic in here (logged by the hook) drops the capture's COM objects on the way out; the tracker it left
         // half-updated is replaced
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { capture(pid, &mut dsp) })) {
@@ -175,7 +175,8 @@ fn run() {
                 restarts += 1;
                 if restarts > RESTARTS {
                     DEAD.store(true, Ordering::SeqCst);
-                    log("beat: capture stopped after repeated bugs; Spotify is heard from the desktop, not through the game");
+                    log(&format!("beat: capture stopped after repeated bugs; {app} is heard from the desktop, not through the game",
+                                 app = crate::player::name()));
                     break;
                 }
                 log(&format!("beat: capture restarted after the bug above ({restarts} of {RESTARTS})"));
@@ -541,7 +542,7 @@ unsafe fn capture_with(pid: u32, proc_h: usize, ev: usize, dsp: &mut Dsp) -> Res
     let mut levels = ChannelLevels::new(ch);
     let mut center_said = false;
     while !STOP.load(Ordering::SeqCst) {
-        if WaitForSingleObject(proc_h as _, 0) == WAIT_OBJECT_0 { log("beat: Spotify exited"); break; }
+        if WaitForSingleObject(proc_h as _, 0) == WAIT_OBJECT_0 { log(&format!("beat: {app} exited", app = crate::player::name())); break; }
         WaitForSingleObject(ev as _, 100);
         loop {
             let n = match cap.GetNextPacketSize() { Ok(n) => n, Err(e) => { res = Err(format!("GetNextPacketSize: {e}")); break; } };
@@ -572,7 +573,8 @@ unsafe fn capture_with(pid: u32, proc_h: usize, ev: usize, dsp: &mut Dsp) -> Res
             if let Some(l) = level_line { log(&l); }
             if center && !center_said {
                 center_said = true;
-                log("beat: Spotify's audio has nothing in front left/right but has a center channel (a mono device?): the center goes to both sides");
+                log(&format!("beat: {app}'s audio has nothing in front left/right but has a center channel (a mono device?): the center goes \
+                              to both sides", app = crate::player::name()));
             }
             dsp.push(&mono, qpc as f64 * 1e-7, flags & (AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32) != 0);
             timing.work = timing.work.max(t_packet.elapsed());
@@ -661,9 +663,9 @@ impl Around {
         let heard = |v: &[f32], gain: f32| if v.is_empty() { "not measured".to_string() } else {
             mean(v).map_or("silent".to_string(), |m| format!("{:.1} dBFS", m + 20.0 * (gain as f64).log10()))
         };
-        format!("capture: Spotify's volume or the capture session's changed (capture gain x{from} -> x{to}): raw dBFS per second before [{}] after [{}] \
+        format!("capture: {app}'s volume or the capture session's changed (capture gain x{from} -> x{to}): raw dBFS per second before [{}] after [{}] \
             (the first after = the ramp); as heard: before {}, after {}; {change}", list(before), list(after),
-            heard(before, *from), heard(tail, *to))
+            heard(before, *from), heard(tail, *to), app = crate::player::name())
     }
 }
 
@@ -709,7 +711,8 @@ impl ChannelLevels {
             let db = if ms > 0.0 { 10.0 * ms.log10() } else { f64::NEG_INFINITY };
             if db <= SILENT_DB as f64 { format!("{n} silent") } else { format!("{n} {db:.1} dBFS") }
         }).collect();
-        Some(format!("beat: Spotify's audio per channel over its first {LEVELS_S} s of sound (as heard): {}", list.join(", ")))
+        Some(format!("beat: {app}'s audio per channel over its first {LEVELS_S} s of sound (as heard): {}", list.join(", "),
+                     app = crate::player::name()))
     }
 }
 

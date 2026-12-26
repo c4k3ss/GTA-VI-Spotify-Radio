@@ -30,16 +30,20 @@ impl Diag {
 
     /// After every link tick, so after inject.rs's volume step (link thread, COM up).
     pub fn tick(&mut self, artists: &mut crate::artists::Artists) {
+        // the app's own settings file and volume slider: Spotify's (player.rs `diagnostics`)
+        let own = crate::player::active().diagnostics;
         if let Some(lowered) = crate::inject::take_volume_event() {
-            log(if lowered { "diag: Spotify lowered; its audio sessions now:" } else { "diag: Spotify's volume put back; its audio sessions now:" });
+            let app = crate::player::name();
+            log(&if lowered { format!("diag: {app} lowered; its audio sessions now:") } else { format!("diag: {app}'s volume put back; its audio sessions now:") });
             for l in unsafe { sessions() } { log(&format!("diag:   {l}")); }
             log(&format!("diag: Windows' call ducking: {}", ducking()));
+            if !own { return; }
             if !self.prefs_logged {
                 self.prefs_logged = true;
                 log(&format!("diag: Spotify's audio settings: {}", audio_prefs()));
             }
             self.read_slider(artists, true);
-        } else if crate::inject::feeding() && self.last_slider.map(|t| t.elapsed() >= SLIDER_EVERY).unwrap_or(true) {
+        } else if own && crate::inject::feeding() && self.last_slider.map(|t| t.elapsed() >= SLIDER_EVERY).unwrap_or(true) {
             self.read_slider(artists, false);
         }
     }
@@ -71,11 +75,12 @@ fn state_name(s: AudioSessionState) -> &'static str {
     }
 }
 
-/// One line per output device with a Spotify session (name, default roles, mix format, spatial sound, other apps
-/// playing on it), then one per session (process, state, volume, mute, per-channel volumes).
+/// One line per output device with a session of the followed app (name, default roles, mix format, spatial sound, other
+/// apps playing on it), then one per session (process, state, volume, mute, per-channel volumes).
 pub(crate) unsafe fn sessions() -> Vec<String> {
     let mut out = Vec::new();
-    let pids = crate::inject::spotify_pids();
+    let pids = crate::inject::active_pids();
+    let app = crate::player::name();
     let Ok(en) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else {
         out.push("no device enumerator".into());
         return out;
@@ -113,7 +118,7 @@ pub(crate) unsafe fn sessions() -> Vec<String> {
                     .map(|k| cv.GetChannelVolume(k).map_or("?".into(), |x| format!("{x:.2}")))
                     .collect::<Vec<String>>().join(" ")
             });
-            ours.push(format!("session of Spotify pid {pid}, {}: volume {master}, muted {mute}, channel volumes [{ch}]", state_name(state)));
+            ours.push(format!("session of {app} pid {pid}, {}: volume {master}, muted {mute}, channel volumes [{ch}]", state_name(state)));
         }
         if ours.is_empty() { continue; }
         let id = id_of(&dev);
@@ -126,7 +131,7 @@ pub(crate) unsafe fn sessions() -> Vec<String> {
             friendly_name(&dev).unwrap_or_else(|| "?".into()), mix_format(&dev), spatial(&dev)));
         out.extend(ours.into_iter().map(|o| format!("  {o}")));
     }
-    if out.is_empty() { out.push(format!("no Spotify session on any output device ({} Spotify processes)", pids.len())); }
+    if out.is_empty() { out.push(format!("no {app} session on any output device ({} {app} processes)", pids.len())); }
     out
 }
 

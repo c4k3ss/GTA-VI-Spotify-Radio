@@ -236,7 +236,7 @@ unsafe fn art(image: usize) {
     a.at = Some(Instant::now());
     let Some((hash, px)) = want else {
         a.shown = None;
-        if TEX.swap(icon, Ordering::SeqCst) != icon { log("icon: no cover: the Spotify icon again"); }
+        if TEX.swap(icon, Ordering::SeqCst) != icon { log(&format!("icon: no cover: the {} icon again", crate::player::name())); }
         return;
     };
     a.uses += 1;

@@ -180,22 +180,25 @@ fn run() {
     // local files measured before they play (only an app with a local-file index of ours, player.rs)
     if l.loud.is_on() && crate::player::active().local_files { crate::files::start(l.loud.file_keys()); }
     l.pause_on_start = toml_bool(&toml, "pause_on_start").unwrap_or(true);
-    if l.pause_on_start { l.start_check = Some(Instant::now() + START_CHECK); } else { log("link: pause_on_start = false: Spotify playing outside the game is left alone"); }
+    if l.pause_on_start { l.start_check = Some(Instant::now() + START_CHECK); } else { log(&format!("link: pause_on_start = false: {app} playing outside the game is left alone", app = crate::player::name())); }
     l.continuous = toml_bool(&toml, "continuous_playback").unwrap_or(false);
-    if l.continuous { log("link: continuous_playback = true: once the station has played, Spotify plays on (unheard) while you are away from it"); }
+    if l.continuous { log(&format!("link: continuous_playback = true: once the station has played, {app} plays on (unheard) while you are away from it",
+                                      app = crate::player::name())); }
     if toml_bool(&toml, "controller_skip").unwrap_or(true) { crate::pad::start(); } else { log("link: controller_skip = false: no skipping from the controller"); }
     let world = toml_bool(&toml, "world_radios").unwrap_or(false);
     WORLD_RADIOS.store(world, Ordering::Relaxed);
-    log(if world { "link: world_radios = true: radios in the world tuned to the station play Spotify too" }
-        else { "link: only the player's own radio plays Spotify, also while the game goes on playing it after they get out (world_radios = true adds radios in the world)" });
+    let app = crate::player::name();
+    log(&if world { format!("link: world_radios = true: radios in the world tuned to the station play {app} too") }
+        else { format!("link: only the player's own radio plays {app}, also while the game goes on playing it after they get out (world_radios = true adds radios in the world)") });
     while !STOP.load(Ordering::SeqCst) {
         if let Err(e) = l.tick() {
             let s = format!("{e}");
             if s != l.last_err { log(&format!("link: media session error: {s}")); l.last_err = s; }
             l.mgr = None; // ask for the manager again
         }
-        // issue #11's diagnostics: after the tick, so a slow look into Spotify never holds up its controls
-        if crate::player::active().diagnostics { l.diag.tick(&mut l.artists); }
+        // issue #11's diagnostics: after the tick, so a slow look into Spotify never holds up its controls (the audio
+        // sessions for every app, Spotify's settings and slider only where `diagnostics` says so)
+        l.diag.tick(&mut l.artists);
         // the log of the apps in Windows' media controls (player.rs): after the tick too, for the same reason
         if let Some(mgr) = l.mgr.as_ref() { l.apps.look(mgr); }
         // next full tick in 0.25 s (a new song is seen within that), or at once when the player tunes to / away from our
@@ -354,7 +357,7 @@ impl Link {
             if s.SourceAppUserModelId().map(|id| crate::player::active().is_session(&id.to_string())).unwrap_or(false) {
                 s.TryPauseAsync()?.join()?;
                 self.ours_playing = false;
-                log("link: Spotify paused (unload)");
+                log(&format!("link: {app} paused (unload)", app = crate::player::name()));
                 break;
             }
         }
@@ -466,16 +469,18 @@ impl Link {
                     if crate::inject::player_pids().is_empty() { self.no_session_since = Some(Instant::now()); }
                     else {
                         self.no_session_told = true;
-                        log("link: Spotify is running but has not shown up in Windows' media controls, so the station cannot play \
-                             it (Spotify is left alone). Play a song in Spotify once; if that does not help, turn on Settings > \
-                             Display > \"Show desktop overlay when using media keys\" in Spotify");
+                        let app = crate::player::name();
+                        log(&format!("link: {app} is running but has not shown up in Windows' media controls, so the station cannot \
+                             play it ({app} is left alone). Play a song in {app} once{}", if crate::player::active().key == "spotify" {
+                                 "; if that does not help, turn on Settings > Display > \"Show desktop overlay when using media keys\" in Spotify"
+                             } else { "" }));
                     }
                 }
             }
-            if !skips.is_empty() { log("pad: skip ignored (Spotify is not running)"); }
+            if !skips.is_empty() { log(&format!("pad: skip ignored ({app} is not running)", app = crate::player::name())); }
             self.start_check = None; // not running when the game started: nothing to pause
             crate::dance::MUSIC.store(false, Ordering::Relaxed);
-            self.state(format!("ours={want} radio_on={on} spotify=not running"));
+            self.state(format!("ours={want} radio_on={on} {}=not running", crate::player::active().key));
             return Ok(());
         };
         let status = s.GetPlaybackInfo()?.PlaybackStatus()?;
@@ -487,11 +492,12 @@ impl Link {
                 self.start_check = None;
             } else if Instant::now() >= until {
                 self.start_check = None;
-                log("link: Spotify was playing when the game started and could not be paused");
+                log(&format!("link: {app} was playing when the game started and could not be paused", app = crate::player::name()));
             } else if s.TryPauseAsync()?.join()? {
                 self.start_check = None;
                 playing = false;
-                log("link: Spotify was playing when the game started: paused (pause_on_start = false in vi_radio.toml keeps it playing)");
+                log(&format!("link: {app} was playing when the game started: paused (pause_on_start = false in vi_radio.toml keeps it playing)",
+                             app = crate::player::name()));
             }
         }
         // controller skip (pad.rs): only while our station plays (Spotify playing for anything else is not ours to skip)
@@ -500,7 +506,7 @@ impl Link {
             let what = if k == crate::pad::Skip::Next { "next song" } else { "previous song" };
             // checked right before each skip: the calls above (or an earlier skip) take time, the player can tune away
             if !crate::pad::fresh(at) { log(&format!("pad: {what} dropped (pressed too long ago)")); continue; }
-            if !want_now() { log("pad: skip ignored (the game is not playing the Spotify station)"); continue; }
+            if !want_now() { log(&format!("pad: skip ignored (the game is not playing the {app} station)", app = crate::player::name())); continue; }
             sent = true;
             let op = match k {
                 crate::pad::Skip::Next => s.TrySkipNextAsync(),
@@ -518,8 +524,8 @@ impl Link {
             });
             match res {
                 Ok(Some(true)) => log(&format!("link: {what} (controller)")),
-                Ok(Some(false)) => log(&format!("link: {what} (controller): Spotify refused")),
-                Ok(None) => log(&format!("link: {what} (controller): no answer from Spotify within 1 s")),
+                Ok(Some(false)) => log(&format!("link: {what} (controller): {app} refused", app = crate::player::name())),
+                Ok(None) => log(&format!("link: {what} (controller): no answer from {app} within 1 s", app = crate::player::name())),
                 Err(e) => log(&format!("link: {what} (controller) failed: {e}")),
             }
         }
@@ -542,7 +548,7 @@ impl Link {
         } else if !want && playing && self.ours_playing && !grace {
             if self.was_playing && !self.pause_on_start {
                 self.ours_playing = false; // keeps playing; its volume comes back (SpotifyVolume, 600 ms)
-                log("link: Spotify handed back playing (it was playing before the station took it)");
+                log(&format!("link: {app} handed back playing (it was playing before the station took it)", app = crate::player::name()));
             } else {
                 s.TryPauseAsync()?.join()?; self.ours_playing = false;
             }
@@ -613,8 +619,8 @@ impl Link {
             self.publish_song(&title, &artist);
         }
         let via = if by_radio || !by_game { "" } else if own { " via=own" } else { " via=world" };
-        self.state(format!("ours={want} radio_on={on}{via}{} spotify={} {title}",
-            if grace { " (grace)" } else { "" }, status_name(status)));
+        self.state(format!("ours={want} radio_on={on}{via}{} {}={} {title}",
+            if grace { " (grace)" } else { "" }, crate::player::active().key, status_name(status)));
         Ok(())
     }
 }

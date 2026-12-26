@@ -522,7 +522,8 @@ pub fn stats() -> String {
 
 // ---- Spotify's own output (runs on the link thread; COM initialized there) ----
 
-fn vol_file() -> std::path::PathBuf { crate::our_dir().join(crate::player::active().volume_file) }
+fn vol_file() -> std::path::PathBuf { vol_file_of(crate::player::active()) }
+fn vol_file_of(p: &crate::player::Player) -> std::path::PathBuf { crate::our_dir().join(p.volume_file) }
 
 /// Tests: the process that is "Spotify" (0 = the real one), with silent streams, so the real one is left alone.
 #[cfg(test)]
@@ -532,6 +533,8 @@ static STAND_IN: AtomicU32 = AtomicU32::new(0);
 pub(crate) fn player_pids() -> Vec<u32> { pids_of(crate::player::active()) }
 /// Spotify's own processes, for the Spotify-only extras (artists.rs: its window, diag.rs: its sessions).
 pub(crate) fn spotify_pids() -> Vec<u32> { pids_of(&crate::player::SPOTIFY) }
+/// The followed app's processes whose audio sessions are lowered (diag.rs).
+pub(crate) fn active_pids() -> Vec<u32> { pids_of(crate::player::active()) }
 fn pids_of(p: &crate::player::Player) -> Vec<u32> {
     #[cfg(test)]
     if STAND_IN.load(Ordering::SeqCst) != 0 { return vec![STAND_IN.load(Ordering::SeqCst)]; }
@@ -546,8 +549,10 @@ pub(crate) unsafe fn spotify_sessions() -> Vec<ISimpleAudioVolume> { spotify_out
 
 /// Every audio session of the followed app's processes (player_pids: Spotify's are every Spotify.exe) on every active
 /// output device.
-unsafe fn spotify_outputs() -> Vec<Sess> {
-    let pids = player_pids();
+unsafe fn spotify_outputs() -> Vec<Sess> { outputs_of(crate::player::active()) }
+/// The same for app `p` (also one the station followed in an earlier game, restore_left).
+unsafe fn outputs_of(p: &crate::player::Player) -> Vec<Sess> {
+    let pids = pids_of(p);
     let mut out = Vec::new();
     if pids.is_empty() { return out; }
     let Ok(en) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else { return out };
@@ -590,23 +595,38 @@ impl SpotifyVolume {
     pub fn new() -> Self {
         let mut s = SpotifyVolume { saved: None, restore_due: None, last_check: None, last_settle: None, hand_back: false, written: false };
         let lock = FileLock::take();
+        // a fork's record for another app in the file of an app not followed now (forks write them into Spotify's): moved
+        // to that app's own file first (move_other), so the followed app's record is read below whichever file it was in,
+        // and restore_left finds each app's own record in its file
+        if lock.is_some() {
+            for p in crate::player::PLAYERS.iter().filter(|p| p.key != crate::player::active().key) {
+                let Ok(t) = std::fs::read_to_string(vol_file_of(p)) else { continue };
+                if let Some(other) = saved_player(&t).filter(|k| *k != p.key) { move_other(&crate::our_dir(), p, &t, other); }
+            }
+        }
         // no lock: another game process is at the file right now; it stays its job
         if let (Some(_), Ok(t)) = (&lock, std::fs::read_to_string(vol_file())) {
             if let Some(other) = saved_player(&t).filter(|k| *k != crate::player::active().key) {
                 // written by a build that plays other apps (renzz00's fork, PR #17): that app was lowered, not this one,
                 // whose volume is left alone (putting the record back here would only delete it); the record is moved
-                if !move_other(&crate::our_dir(), &t, other) {
+                if !move_other(&crate::our_dir(), crate::player::active(), &t, other) {
                     log(&format!("inject: {} says {other} was lowered by a build that plays other apps, and \
-                                  vi_radio_{other}_volume.txt could not be written; Spotify is not lowered until it can be (if \
-                                  {other} plays silently, raise it in Windows' volume mixer)", crate::player::active().volume_file));
+                                  vi_radio_{other}_volume.txt could not be written; {app} is not lowered until it can be (if \
+                                  {other} plays silently, raise it in Windows' volume mixer)", crate::player::active().volume_file,
+                                 app = crate::player::name()));
                 }
-                return s;
+            } else {
+                let (v, m) = parse_saved(&t);
+                s.saved = Some((v, m));
+                log(&format!("inject: {app} volume was left lowered (the game ended without putting it back); putting back {v:.2}",
+                             app = crate::player::name()));
+                // take the file over (our pid): it stays until the volume is back
+                let _ = std::fs::write(vol_file(), saved_line(v, m, false));
             }
-            let (v, m) = parse_saved(&t);
-            s.saved = Some((v, m));
-            log(&format!("inject: Spotify volume was left lowered (the game ended without putting it back); putting back {v:.2}"));
-            // take the file over (our pid): it stays until the volume is back
-            let _ = std::fs::write(vol_file(), saved_line(v, m, false));
+        }
+        // the other apps: one the station followed in an earlier game may have been left lowered then (restore_left)
+        if lock.is_some() {
+            for p in crate::player::PLAYERS.iter().filter(|p| p.key != crate::player::active().key) { unsafe { restore_left(p); } }
         }
         drop(lock);
         if s.saved.is_some() { s.restore_now(); }
@@ -693,8 +713,8 @@ impl SpotifyVolume {
             // not lowered
             if self.saved.is_none() && !other_moved(&crate::our_dir()) {
                 if !WRITE_WARNED.swap(true, Ordering::Relaxed) {
-                    log(&format!("inject: {} still holds another app's volume record, which could not be moved; Spotify is \
-                                  not lowered", crate::player::active().volume_file));
+                    log(&format!("inject: {} still holds another app's volume record, which could not be moved; {app} is \
+                                  not lowered", crate::player::active().volume_file, app = crate::player::name()));
                 }
                 return;
             }
@@ -705,7 +725,7 @@ impl SpotifyVolume {
             let owed = match note {
                 Ok(o) => o,
                 Err(e) => {
-                    if !WRITE_WARNED.swap(true, Ordering::Relaxed) { log(&format!("inject: cannot write the device file ({e}); Spotify is not lowered")); }
+                    if !WRITE_WARNED.swap(true, Ordering::Relaxed) { log(&format!("inject: cannot write the device file ({e}); {app} is not lowered", app = crate::player::name())); }
                     return;
                 }
             };
@@ -713,7 +733,7 @@ impl SpotifyVolume {
                 let (keep, m) = owed.iter().find(|o| o.dev == s.dev).map_or((cur, muted), |o| (o.vol, o.muted));
                 // no file = nothing could put the volume back after the game exits: then do not lower at all
                 if let Err(e) = std::fs::write(vol_file(), saved_line(keep, m, self.hand_back)) {
-                    if !WRITE_WARNED.swap(true, Ordering::Relaxed) { log(&format!("inject: cannot write the volume file ({e}); Spotify is not lowered")); }
+                    if !WRITE_WARNED.swap(true, Ordering::Relaxed) { log(&format!("inject: cannot write the volume file ({e}); {app} is not lowered", app = crate::player::name())); }
                     return;
                 }
                 self.written = self.hand_back;
@@ -737,14 +757,15 @@ impl SpotifyVolume {
             if let Some(_lock) = FileLock::take() {
                 let n = left.len();
                 if put_back(left, self.saved.unwrap_or((1.0, false))) {
-                    log(&format!("inject: Spotify plays on another device now; volume back on the one it left ({n} sessions)"));
+                    log(&format!("inject: {app} plays on another device now; volume back on the one it left ({n} sessions)", app = crate::player::name()));
                 }
             }
         }
         if changed {
             let hold = if playing { HOLD } else { HOLD_PAUSED };
             HOLD_UNTIL.store((crate::beat::now_s() + hold.as_secs_f64()).to_bits(), Ordering::SeqCst);
-            log(&format!("inject: Spotify lowered to {V_LOW} (was {:.2}); its audio goes through the game", self.saved.map_or(1.0, |s| s.0)));
+            log(&format!("inject: {app} lowered to {V_LOW} (was {:.2}); its audio goes through the game", self.saved.map_or(1.0, |s| s.0),
+                         app = crate::player::name()));
             VOL_EVENT.store(1, Ordering::Relaxed);
             VOL_GEN.fetch_add(1, Ordering::Relaxed);
         }
@@ -771,8 +792,10 @@ impl SpotifyVolume {
         let owed = read_devices().map_or(0, |o| o.len());
         drop(lock);
         self.restore_due = None;
-        if owed > 0 { log(&format!("inject: {owed} device(s) Spotify was lowered on are not there now; looked at again when Spotify is on them")); }
-        log(&format!("inject: Spotify volume back to {v:.2}{} ({} sessions)", if muted { ", muted" } else { "" }, sess.len()));
+        if owed > 0 { log(&format!("inject: {owed} device(s) {app} was lowered on are not there now; looked at again when {app} is on them",
+                                     app = crate::player::name())); }
+        log(&format!("inject: {app} volume back to {v:.2}{} ({} sessions)", if muted { ", muted" } else { "" }, sess.len(),
+                     app = crate::player::name()));
         VOL_EVENT.store(2, Ordering::Relaxed);
         VOL_GEN.fetch_add(1, Ordering::Relaxed);
     }
@@ -798,7 +821,8 @@ impl Drop for SpotifyVolume {
             std::thread::sleep(Duration::from_secs(1));
             self.restore_now();
         }
-        if self.saved.is_some() { log("inject: Spotify volume not put back; closing the game window or the next game start does it (vi_radio_spotify_volume.txt has it)"); }
+        if self.saved.is_some() { log(&format!("inject: {app} volume not put back; closing the game window or the next game start does it ({} has it)",
+                                                crate::player::active().volume_file, app = crate::player::name())); }
     }
 }
 
@@ -869,20 +893,28 @@ fn saved_player(t: &str) -> Option<&str> {
 /// still there.
 fn other_moved(dir: &std::path::Path) -> bool {
     let Ok(t) = std::fs::read_to_string(dir.join(crate::player::active().volume_file)) else { return true };
-    match saved_player(&t).filter(|k| *k != crate::player::active().key) { Some(other) => move_other(dir, &t, other), None => true }
+    match saved_player(&t).filter(|k| *k != crate::player::active().key) {
+        Some(other) => move_other(dir, crate::player::active(), &t, other),
+        None => true,
+    }
 }
-/// Another app's record `t`, found in this app's volume file in `dir`, moved to the file of that app's own name
+/// Another app's record `t`, found in app `from`'s volume file in `dir`, moved to the file of that app's own name
 /// (vi_radio_<key>_volume.txt), which later versions put it back from. A record already there is older and stays: this
 /// one may be a guess or the lowered volume itself (a build that finds the app still lowered cannot tell what it was).
 /// false = it could not be written, and the record stays where it is.
-fn move_other(dir: &std::path::Path, t: &str, other: &str) -> bool {
-    let file = crate::player::active().volume_file;
+fn move_other(dir: &std::path::Path, from: &crate::player::Player, t: &str, other: &str) -> bool {
+    let file = from.volume_file;
     let name = format!("vi_radio_{other}_volume.txt");
     let had = dir.join(&name).is_file();
     if !had {
         // whole or not at all (as the device file): a part left by a full disk would pass for an earlier record next time
         let tmp = dir.join(format!("{name}.tmp"));
-        if std::fs::write(&tmp, t).and_then(|_| std::fs::rename(&tmp, dir.join(&name))).is_err() {
+        // with the time it was last written (writer_running tells a reused pid by it), not the time of the move
+        let when = std::fs::metadata(dir.join(file)).and_then(|m| m.modified()).ok();
+        let written = std::fs::write(&tmp, t).map(|_| {
+            if let Some(w) = when { let _ = std::fs::File::options().write(true).open(&tmp).and_then(|f| f.set_modified(w)); }
+        });
+        if written.and_then(|_| std::fs::rename(&tmp, dir.join(&name))).is_err() {
             let _ = std::fs::remove_file(&tmp);
             return false;
         }
@@ -897,6 +929,63 @@ fn move_other(dir: &std::path::Path, t: &str, other: &str) -> bool {
                  if {other} plays silently, raise it in Windows' volume mixer")
     });
     true
+}
+
+/// The game process that wrote record `t` in `file` (saved_line's pid) still runs: its record, not one an ended game left.
+/// A process that has the pid now but started after the record was last written is not its writer (the pid was reused).
+fn writer_running(t: &str, file: &std::path::Path) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{GetProcessTimes, OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_SYNCHRONIZE};
+    let Some(pid) = saved_owner(t).filter(|&p| p != std::process::id()) else { return false };
+    let Ok(written) = std::fs::metadata(file).and_then(|m| m.modified()) else { return false };
+    unsafe {
+        let h = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() { return false; }
+        let z = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let (mut created, mut exited, mut kernel, mut user) = (z, z, z, z);
+        let alive = WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
+        let times = GetProcessTimes(h, &mut created, &mut exited, &mut kernel, &mut user) != 0;
+        CloseHandle(h);
+        if !alive || !times { return false; }
+        // FILETIME: 100 ns steps since 1601
+        let t100 = ((created.dwHighDateTime as u64) << 32 | created.dwLowDateTime as u64).saturating_sub(116_444_736_000_000_000);
+        std::time::UNIX_EPOCH + std::time::Duration::from_nanos(t100.saturating_mul(100)) <= written
+    }
+}
+
+/// Start of the link thread, FileLock held, nothing lowered yet (put_back_of's kept controls are empty): app `p`, not the
+/// one followed now, was left lowered by an earlier game that followed it (`player` changed since, or a fork's record was
+/// moved to its file, move_other). Its volume goes back if it runs; else its files stay and the next game start tries again.
+unsafe fn restore_left(p: &crate::player::Player) {
+    let lowered = vol_file_of(p).exists();
+    if !lowered && !dev_file_of(p).exists() { return; }
+    if lowered {
+        let Ok(t) = std::fs::read_to_string(vol_file_of(p)) else { return };
+        // another app's record that could not be moved (move_other): not this app's to put back
+        if saved_player(&t).is_some_and(|k| k != p.key) { return; }
+        // a game that runs now follows this app and has it lowered: its record, its job
+        if writer_running(&t, &vol_file_of(p)) { return; }
+        let sess = outputs_of(p);
+        let (v, m) = parse_saved(&t);
+        if !sess.is_empty() && put_back_of(p, &sess, (v, m)) {
+            let _ = std::fs::remove_file(vol_file_of(p));
+            log(&format!("inject: {} was left lowered by an earlier game; volume back to {v:.2}{} ({} sessions)", p.name,
+                         if m { ", muted" } else { "" }, sess.len()));
+        } else {
+            log(&format!("inject: {} was left lowered by an earlier game and {}; the next game start tries again (or raise it \
+                          in Windows' volume mixer)", p.name, if sess.is_empty() { "has no audio session now" } else { "a call failed" }));
+        }
+    } else {
+        // only devices still owed (gone when its volume went back): those it is on now get their volume. (A game lowering
+        // it now would have its volume file too: both are written under the FileLock held here)
+        let Ok(owed) = read_devices_of(p) else { return };
+        let sess = outputs_of(p);
+        let back: Vec<&Sess> = sess.iter().filter(|s| owed.iter().any(|o| o.dev == s.dev)).collect();
+        if !back.is_empty() && put_back_of(p, back, (1.0, false)) {
+            log(&format!("inject: {} is on a device again that it was left lowered on; volume back there", p.name));
+        }
+    }
 }
 fn saved_owner(t: &str) -> Option<u32> {
     t.split_whitespace().find_map(|x| x.strip_prefix("pid=")).and_then(|x| x.parse().ok())
@@ -1368,6 +1457,37 @@ mod tests {
         assert_eq!(saved_player(&format!("1 player={}", "a".repeat(32))).map(str::len), Some(32));
     }
     #[test]
+    fn a_record_of_a_game_still_running_is_left_to_it() {
+        use super::writer_running;
+        use std::process::{Command, Stdio};
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!("vi_radio_writer_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("vi_radio_deezer_volume.txt");
+        let spawn = || Command::new("ping").args(["-n", "30", "127.0.0.1"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        // a game (a stand-in process) that wrote its record after it started and still runs: its record
+        let mut game = spawn();
+        std::thread::sleep(Duration::from_millis(50));
+        let t = format!("0.5 pid={}", game.id());
+        std::fs::write(&f, &t).unwrap();
+        assert!(writer_running(&t, &f));
+        // no pid (an older build), or our own: not another running game's
+        assert!(!writer_running("0.5", &f));
+        assert!(!writer_running(&format!("0.5 pid={}", std::process::id()), &f));
+        // a process that started after the record was written has its pid now: not its writer
+        std::thread::sleep(Duration::from_millis(50));
+        let mut later = spawn();
+        assert!(!writer_running(&format!("0.5 pid={}", later.id()), &f));
+        // the game has ended: a record it left
+        game.kill().unwrap();
+        game.wait().unwrap();
+        assert!(!writer_running(&t, &f));
+        let _ = later.kill();
+        let _ = later.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
     fn another_apps_record_is_moved_to_its_own_file() {
         use super::{move_other, other_moved};
         let dir = std::env::temp_dir().join(format!("vi_radio_move_test_{}", std::process::id()));
@@ -1381,14 +1501,18 @@ mod tests {
         std::fs::write(&spotify, "0.5 muted pid=5 handback").unwrap();
         assert!(other_moved(&dir));
         assert_eq!(read(&spotify), "0.5 muted pid=5 handback");
-        // another app's: moved to its own file, Spotify's file gone
+        // another app's: moved to its own file, Spotify's file gone; the time it was written goes with it (writer_running)
         std::fs::write(&spotify, "0.7 pid=5 player=deezer").unwrap();
+        let then = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::options().write(true).open(&spotify).unwrap().set_modified(then).unwrap();
         assert!(other_moved(&dir));
         assert_eq!(read(&deezer), "0.7 pid=5 player=deezer");
         assert!(!spotify.exists());
+        let moved = std::fs::metadata(&deezer).unwrap().modified().unwrap();
+        assert!(moved.duration_since(then).unwrap_or_else(|e| e.duration()) < std::time::Duration::from_secs(1));
         // an earlier record there is kept
         std::fs::write(&spotify, "1 pid=6 player=deezer").unwrap();
-        assert!(move_other(&dir, "1 pid=6 player=deezer", "deezer"));
+        assert!(move_other(&dir, &crate::player::SPOTIFY, "1 pid=6 player=deezer", "deezer"));
         assert_eq!(read(&deezer), "0.7 pid=5 player=deezer");
         assert!(!spotify.exists());
         // its own file cannot be written (a folder of that name): the record stays where it is
@@ -1424,7 +1548,8 @@ fn plan(seen: &[Seen]) -> Vec<Act> {
 /// A device Spotify was lowered on, and what its volume there was (a line of the device file, see saved_line).
 #[derive(Clone, Debug, PartialEq)]
 struct Owed { dev: String, vol: f32, muted: bool }
-fn dev_file() -> std::path::PathBuf { crate::our_dir().join(crate::player::active().devices_file) }
+fn dev_file() -> std::path::PathBuf { dev_file_of(crate::player::active()) }
+fn dev_file_of(p: &crate::player::Player) -> std::path::PathBuf { crate::our_dir().join(p.devices_file) }
 fn parse_devices(t: &str) -> Vec<Owed> {
     t.lines().filter_map(|l| {
         let (v, dev) = l.split_once('\t')?;
@@ -1438,26 +1563,29 @@ fn device_lines(owed: &[Owed]) -> String {
     owed.iter().map(|o| format!("{}{}\t{}\n", o.vol, if o.muted { " muted" } else { "" }, o.dev)).collect()
 }
 /// Both with the FileLock held. No file = no device; one that cannot be read is an error, so its lines are not lost.
-fn read_devices() -> std::io::Result<Vec<Owed>> {
-    match std::fs::read(dev_file()) {
+fn read_devices() -> std::io::Result<Vec<Owed>> { read_devices_of(crate::player::active()) }
+fn read_devices_of(p: &crate::player::Player) -> std::io::Result<Vec<Owed>> {
+    match std::fs::read(dev_file_of(p)) {
         Ok(b) => Ok(parse_devices(&String::from_utf8_lossy(&b))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(e),
     }
 }
-fn write_devices(owed: &[Owed]) -> std::io::Result<()> {
+fn write_devices(owed: &[Owed]) -> std::io::Result<()> { write_devices_of(crate::player::active(), owed) }
+fn write_devices_of(p: &crate::player::Player, owed: &[Owed]) -> std::io::Result<()> {
+    let file = dev_file_of(p);
     if owed.is_empty() {
-        return match std::fs::remove_file(dev_file()) { Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e), _ => Ok(()) };
+        return match std::fs::remove_file(&file) { Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e), _ => Ok(()) };
     }
     // Never truncate the live journal: a failed write must not erase devices still lowered on other outputs.
     use std::io::Write;
-    let tmp = dev_file().with_extension("tmp");
+    let tmp = file.with_extension("tmp");
     let result = (|| {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(device_lines(owed).as_bytes())?;
         f.sync_all()?;
         drop(f);
-        std::fs::rename(&tmp, dev_file())
+        std::fs::rename(&tmp, &file)
     })();
     if result.is_err() { let _ = std::fs::remove_file(&tmp); }
     result
@@ -1485,7 +1613,10 @@ fn still_owed(owed: &[Owed], done: &[&str], failed: &[&str]) -> Vec<Owed> {
 /// a session we never touched). The devices done are struck off the device file. False if a call failed (then the caller
 /// keeps the volume file and tries again).
 unsafe fn put_back<'a>(sess: impl IntoIterator<Item = &'a Sess>, saved: (f32, bool)) -> bool {
-    let owed = read_devices().unwrap_or_default(); // unreadable: `saved` for all, and the file stays as it is
+    put_back_of(crate::player::active(), sess, saved)
+}
+unsafe fn put_back_of<'a>(p: &crate::player::Player, sess: impl IntoIterator<Item = &'a Sess>, saved: (f32, bool)) -> bool {
+    let owed = read_devices_of(p).unwrap_or_default(); // unreadable: `saved` for all, and the file stays as it is
     let (mut done, mut failed): (Vec<&str>, Vec<&str>) = (Vec::new(), Vec::new());
     for s in sess {
         let line = owed.iter().find(|o| o.dev == s.dev);
@@ -1503,7 +1634,7 @@ unsafe fn put_back<'a>(sess: impl IntoIterator<Item = &'a Sess>, saved: (f32, bo
     }
     if !owed.is_empty() {
         let left = still_owed(&owed, &done, &failed);
-        if left.len() != owed.len() { let _ = write_devices(&left); }
+        if left.len() != owed.len() { let _ = write_devices_of(p, &left); }
     }
     kept().retain(|k| !done.contains(&k.dev.as_str()) || failed.contains(&k.dev.as_str()));
     failed.is_empty()
@@ -1544,7 +1675,7 @@ unsafe fn put_back_gone(sess: &[Sess]) {
         match set() {
             Ok(done) => { n += done as u32; false }
             Err(e) => {
-                if !GONE_WARNED.swap(true, Ordering::Relaxed) { log(&format!("inject: Spotify's volume on a device that is gone could not be set ({e}); tried again later")); }
+                if !GONE_WARNED.swap(true, Ordering::Relaxed) { log(&format!("inject: {app}'s volume on a device that is gone could not be set ({e}); tried again later", app = crate::player::name())); }
                 true
             }
         }
@@ -1568,7 +1699,8 @@ unsafe fn settle_locked() {
     let back: Vec<&Sess> = sess.iter().filter(|s| owed.iter().any(|o| o.dev == s.dev)).collect();
     if back.is_empty() { return; }
     if put_back(back, (1.0, false)) {
-        log(&format!("inject: Spotify is on a device again that it was left lowered on; volume back there ({} still owed)", read_devices().map_or(0, |o| o.len())));
+        log(&format!("inject: {app} is on a device again that it was left lowered on; volume back there ({} still owed)", read_devices().map_or(0, |o| o.len()),
+                     app = crate::player::name()));
     }
 }
 
@@ -1630,12 +1762,13 @@ pub(crate) fn restore_on_close(held: bool) -> bool {
     drop(lock);
     let ms = t0.elapsed().as_millis();
     if ok {
-        log(&format!("close: the game window is closing with Spotify lowered; volume back to {v:.2}{} ({} sessions, {ms} ms)",
-            if muted { ", muted" } else { "" }, sess.len()));
+        log(&format!("close: the game window is closing with {app} lowered; volume back to {v:.2}{} ({} sessions, {ms} ms)",
+            if muted { ", muted" } else { "" }, sess.len(), app = crate::player::name()));
     } else {
-        log(&format!("close: the game window is closing with Spotify lowered, and its volume could not be put back ({}); \
-                      vi_radio_spotify_volume.txt stays for the next game start",
-            if sess.is_empty() { "Spotify has no audio session" } else { "a call failed" }));
+        log(&format!("close: the game window is closing with {app} lowered, and its volume could not be put back ({}); \
+                      {} stays for the next game start",
+            if sess.is_empty() { format!("{} has no audio session", crate::player::name()) } else { "a call failed".to_string() },
+            crate::player::active().volume_file, app = crate::player::name()));
     }
     pause.is_none()
 }
@@ -1671,10 +1804,11 @@ pub(crate) fn pause_playing_spotify(limit: Duration) -> Option<bool> {
     })();
     match r {
         Ok(Some(paused)) => {
-            if paused { log(&format!("close: Spotify was still playing for the station; paused ({} ms)", t0.elapsed().as_millis())); }
+            if paused { log(&format!("close: {app} was still playing for the station; paused ({} ms)", t0.elapsed().as_millis(),
+                                    app = crate::player::name())); }
             Some(paused)
         }
-        Ok(None) => { log(&format!("close: Spotify did not answer within {} ms; not paused", limit.as_millis())); None }
-        Err(e) => { log(&format!("close: pausing Spotify failed: {e}")); None }
+        Ok(None) => { log(&format!("close: {app} did not answer within {} ms; not paused", limit.as_millis(), app = crate::player::name())); None }
+        Err(e) => { log(&format!("close: pausing {app} failed: {e}", app = crate::player::name())); None }
     }
 }

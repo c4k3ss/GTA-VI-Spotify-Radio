@@ -184,15 +184,16 @@ impl Hooks {
                 let sent = SetWindowsHookExW(WH_CALLWNDPROC, Some(on_sent), std::ptr::null_mut(), tid);
                 let posted = SetWindowsHookExW(WH_GETMESSAGE, Some(on_posted), std::ptr::null_mut(), tid);
                 if sent.is_null() || posted.is_null() {
-                    log(&format!("close: the game window's thread {tid} could not be watched (error {}); closing the game will leave Spotify's volume to the next start",
-                        std::io::Error::last_os_error().raw_os_error().unwrap_or(0)));
+                    log(&format!("close: the game window's thread {tid} could not be watched (error {}); closing the game will leave {app}'s volume to the next start",
+                        std::io::Error::last_os_error().raw_os_error().unwrap_or(0), app = crate::player::name()));
                     if !sent.is_null() { UnhookWindowsHookEx(sent); }
                     if !posted.is_null() { UnhookWindowsHookEx(posted); }
                     self.1.push(tid);
                     continue;
                 }
                 self.0.push((tid, sent, posted));
-                log(&format!("close: watching the game window {hwnd:#x} (thread {tid}): Spotify's volume is put back when it is closed"));
+                log(&format!("close: watching the game window {hwnd:#x} (thread {tid}): {app}'s volume is put back when it is closed",
+                             app = crate::player::name()));
             }
             free.store(hwnd, Ordering::Relaxed);
         }
@@ -215,12 +216,13 @@ pub fn start() {
     STOP.store(false, Ordering::SeqCst);
     if EVENT.load(Ordering::SeqCst) == 0 {
         let ev = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
-        if ev.is_null() { log("close: no event; closing the game will leave Spotify's volume to the next start"); return; }
+        if ev.is_null() { log(&format!("close: no event; closing the game will leave {app}'s volume to the next start", app = crate::player::name())); return; }
         EVENT.store(ev as usize, Ordering::SeqCst);
     }
     match std::thread::Builder::new().name("vi_radio close".into()).spawn(run) {
         Ok(h) => *t = Some(h),
-        Err(e) => log(&format!("close: thread spawn failed ({e}); closing the game will leave Spotify's volume to the next start")),
+        Err(e) => log(&format!("close: thread spawn failed ({e}); closing the game will leave {app}'s volume to the next start",
+                             app = crate::player::name())),
     }
 }
 

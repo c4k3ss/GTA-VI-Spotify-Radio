@@ -4,8 +4,9 @@
 //! controls (link.rs), the sound is captured from the app's processes (beat.rs) and put through the game (inject.rs),
 //! and the dance follows that sound.
 //!
-//! v0.4.0-rc.1 has one entry, Spotify, and behaves exactly as v0.3.x: the same matches, the same processes, the same
-//! files. Other apps come in later pre-releases, one at a time (the roadmap issue on GitHub).
+//! Spotify behaves exactly as in v0.3.x: the same matches, the same processes, the same files. Deezer is the second
+//! entry; `player = auto` keeps to Spotify until an app has passed its test, so Deezer is picked by name only
+//! (`player = deezer`). More apps come one per pre-release (the roadmap issue on GitHub).
 //!
 //! The active player is process-wide (an index into PLAYERS), set once at start-up from `player` in vi_radio.toml before
 //! the station's name is written (lib.rs); the link, beat and close threads all read it.
@@ -55,13 +56,33 @@ pub static SPOTIFY: Player = Player {
     diagnostics: true,
 };
 
-/// Every app the station can follow, in the order `player = auto` prefers them.
-pub static PLAYERS: [&Player; 1] = [&SPOTIFY];
+/// Deezer's desktop app (from PR #16 by SrCapuchino, who tested its Microsoft Store version 8.0.10): its media session's
+/// app id holds "deezer" (Deezer.62021768415AF_q7m17pa7q8kj0!Deezer.Music), its sound comes from Deezer.exe processes (a
+/// Chromium app, as Spotify). None of Spotify's extras: the wheel shows the media controls' artist, and songs play as
+/// Deezer gives them (measured for the log, loud.rs).
+pub static DEEZER: Player = Player {
+    key: "deezer",
+    name: "Deezer",
+    session: "deezer",
+    sound: Sound::Exe("Deezer.exe"),
+    volume_file: "vi_radio_deezer_volume.txt",
+    devices_file: "vi_radio_deezer_devices.txt",
+    icon: include_bytes!("../../assets/icon_deezer.png"),
+    all_artists: false,
+    local_files: false,
+    diagnostics: false,
+};
+
+/// Every app the station can follow. `player = auto` takes the first (Spotify) for now; the others are picked by name
+/// while they are tested.
+pub static PLAYERS: [&Player; 2] = [&SPOTIFY, &DEEZER];
 
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
 /// The app the station follows.
 pub fn active() -> &'static Player { PLAYERS[ACTIVE.load(Ordering::Relaxed).min(PLAYERS.len() - 1)] }
+/// Its name, for the log lines of the parts every app shares.
+pub fn name() -> &'static str { active().name }
 
 /// Start-up (lib.rs), before the station's name is written: `player` in vi_radio.toml.
 pub fn init(toml: &str) {
@@ -77,9 +98,11 @@ fn choose(v: Option<&str>) -> (usize, String) {
     if let Some(i) = PLAYERS.iter().position(|p| p.key == v) {
         return (i, format!("player: {} (player = {v} in vi_radio.toml)", PLAYERS[i].name));
     }
-    // auto: the first app in PLAYERS (with one app, always that one)
+    // auto: the first app in PLAYERS; the others only by name for now (each until it has passed its test)
     let i = 0;
-    let auto = if PLAYERS.len() == 1 { format!("{}, the only app this version plays", PLAYERS[i].name) } else { PLAYERS[i].name.to_string() };
+    let others: Vec<&str> = PLAYERS[1..].iter().map(|p| p.key).collect();
+    let auto = if others.is_empty() { format!("{}, the only app this version plays", PLAYERS[i].name) }
+               else { format!("{}; the others only by name for now: player = {}", PLAYERS[i].name, others.join(" | ")) };
     match v {
         "" | "auto" => (i, format!("player: auto ({auto})")),
         _ => {
@@ -298,16 +321,20 @@ mod tests {
     fn setting() {
         let pick = |toml: &str| choose(crate::update::setting(toml, "player").as_deref());
         assert_eq!(pick("").0, 0);
-        assert!(pick("").1.contains("auto (Spotify, the only app this version plays)"));
+        assert_eq!(pick("").1, "player: auto (Spotify; the others only by name for now: player = deezer)");
         assert!(pick("player = auto").1.starts_with("player: auto"));
         // bare, quoted (as the roadmap writes it), any case and spacing, comments: Spotify by name
         for t in ["player = spotify", "player = \"spotify\"", "player='Spotify'", "  PLAYER=SPOTIFY # mine"] {
             assert_eq!(pick(t), (0, "player: Spotify (player = spotify in vi_radio.toml)".to_string()), "{t}");
         }
+        // Deezer by name only
+        for t in ["player = deezer", "player = \"deezer\"", "PLAYER = Deezer # testing"] {
+            assert_eq!(pick(t), (1, "player: Deezer (player = deezer in vi_radio.toml)".to_string()), "{t}");
+        }
         // an app this version does not have: auto, and the log says so
-        let (i, msg) = pick("player = \"deezer\"");
+        let (i, msg) = pick("player = \"tidal\"");
         assert_eq!(i, 0);
-        assert!(msg.contains("`deezer`") && msg.contains("(spotify)") && msg.contains("auto (Spotify"), "{msg}");
+        assert!(msg.contains("`tidal`") && msg.contains("(spotify, deezer)") && msg.contains("auto (Spotify"), "{msg}");
         assert_eq!(pick("# player = spotify").1, pick("").1);
         assert_eq!(pick("player = deezer\nplayer = spotify").0, 0);
     }
@@ -342,6 +369,31 @@ mod tests {
         assert_eq!(SPOTIFY.volume_file, "vi_radio_spotify_volume.txt");
         assert_eq!(SPOTIFY.devices_file, "vi_radio_spotify_devices.txt");
         assert_eq!(active().key, "spotify");
+    }
+
+    #[test]
+    fn deezer_matches() {
+        // the Microsoft Store app's media session (PR #16), and only Deezer's
+        assert!(DEEZER.is_session("Deezer.62021768415AF_q7m17pa7q8kj0!Deezer.Music"));
+        assert!(!DEEZER.is_session("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"));
+        assert!(!SPOTIFY.is_session("Deezer.62021768415AF_q7m17pa7q8kj0!Deezer.Music"));
+        let procs = [p(100, 50, "explorer.exe"), p(500, 100, "Deezer.exe"), p(501, 500, "Deezer.exe"), p(502, 501, "deezer.exe"),
+                     p(503, 500, "crashpad_handler.exe"), p(200, 100, "Spotify.exe")];
+        assert_eq!(DEEZER.lowered_in(&procs), vec![500, 501, 502]);
+        assert_eq!(DEEZER.root_in(&procs), Some(500));
+        assert_eq!(SPOTIFY.lowered_in(&procs), vec![200]);
+    }
+
+    #[test]
+    fn every_app_has_its_own_files_and_matches() {
+        for a in PLAYERS {
+            // move_other (inject.rs) keeps a fork's record as vi_radio_<key>_volume.txt: the entry's own file
+            assert_eq!(a.volume_file, format!("vi_radio_{}_volume.txt", a.key));
+            assert_eq!(a.devices_file, format!("vi_radio_{}_devices.txt", a.key));
+            for b in PLAYERS.iter().filter(|b| b.key != a.key) {
+                assert!(!a.session.contains(b.session) && !b.session.contains(a.session), "{} / {}", a.key, b.key);
+            }
+        }
     }
 
     #[test]
@@ -402,6 +454,51 @@ mod tests {
         // the Store package lookup, on whatever packaged processes run (Windows' own shell hosts are packaged)
         let pk: Vec<String> = processes().iter().filter_map(|p| package_of(p.pid).map(|f| format!("{} -> {f}", p.exe))).take(3).collect();
         println!("packaged processes: {pk:?}");
+    }
+
+    /// cargo test --lib player::tests::app_seen_and_heard -- --ignored --nocapture, outside the game, with the app open
+    /// and playing a song; VI_RADIO_PLAYER=deezer for Deezer (Spotify if not set): the media session the station would
+    /// follow, the processes its sound comes from and their audio sessions (volumes only read), and that sound captured (a
+    /// tempo found in it means real music arrived). From PR #16 (SrCapuchino).
+    #[test]
+    #[ignore]
+    fn app_seen_and_heard() {
+        use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager as Manager;
+        let want = std::env::var("VI_RADIO_PLAYER").unwrap_or_else(|_| "spotify".into());
+        let i = PLAYERS.iter().position(|p| p.key == want).expect("VI_RADIO_PLAYER: the key of an app in PLAYERS");
+        ACTIVE.store(i, Ordering::Relaxed);
+        let p = active();
+        unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED); }
+        let ss = Manager::RequestAsync().unwrap().join().unwrap().GetSessions().unwrap();
+        let mut found = None;
+        for k in 0..ss.Size().unwrap() {
+            let s = ss.GetAt(k).unwrap();
+            let id = s.SourceAppUserModelId().unwrap().to_string();
+            println!("media session: {} ({})", shown(&id), kind(&id));
+            if p.is_session(&id) { found = Some(s); }
+        }
+        let s = found.unwrap_or_else(|| panic!("no {} media session (is it open and playing?)", p.name));
+        let props = s.TryGetMediaPropertiesAsync().unwrap().join().unwrap();
+        println!("{}: {:?}, {} / {} (album {})", p.name, s.GetPlaybackInfo().unwrap().PlaybackStatus().unwrap(),
+                 props.Title().unwrap(), props.Artist().unwrap(), props.AlbumTitle().unwrap());
+        let Sound::Exe(exe) = p.sound;
+        let root = p.root().unwrap_or_else(|| panic!("no {exe} process"));
+        println!("{} sound from the process tree of pid {root} ({} {exe} processes)", p.name, p.pids().len());
+        // the volumes inject.rs lowers while the station plays: read only here
+        let vols = unsafe { crate::inject::spotify_sessions() };
+        let levels: Vec<String> = vols.iter().map(|v| unsafe { v.GetMasterVolume() }.map_or("?".into(), |x| format!("{x:.2}"))).collect();
+        println!("{} audio sessions with a volume: {} [{}]", p.name, vols.len(), levels.join(" "));
+        assert!(!vols.is_empty(), "no audio session of {exe} to lower");
+        crate::beat::start();
+        let t0 = std::time::Instant::now();
+        while t0.elapsed() < std::time::Duration::from_secs(30) && crate::beat::current().is_none() {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        let (ready, tempo) = (crate::beat::available(), crate::beat::current());
+        crate::beat::stop();
+        println!("capture ready {ready}, tempo {:?} after {:.1} s", tempo.map(|t| t.0), t0.elapsed().as_secs_f64());
+        assert!(ready, "the process loopback capture did not start");
+        assert!(tempo.is_some(), "no tempo in 30 s: no music captured from {} (or a song without a clear beat)", p.name);
     }
 
     #[test]
