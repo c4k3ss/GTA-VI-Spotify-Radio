@@ -381,7 +381,7 @@ fn load_pixels(path: &std::path::Path) -> Result<Vec<u8>, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
         Err(e) => log(&format!("icon: {}: {e}; using built-in icon", crate::log_path(path))),
     }
-    crate::art::decode_icon(include_bytes!("../../assets/icon.png"))
+    crate::art::decode_icon(crate::player::active().icon)
         .map_err(|e| format!("built-in icon: {e}"))?
         .ok_or_else(|| "built-in icon: no usable picture".to_string())
 }

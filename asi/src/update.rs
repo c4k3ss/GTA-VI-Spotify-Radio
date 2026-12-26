@@ -113,7 +113,7 @@ fn mode_of(v: &str) -> Option<Mode> {
 }
 /// The value of `key = value` in vi_radio.toml: `#` comments and whitespace dropped, lowercase, one pair of quotes
 /// taken off (`"ask"`); the last line with the key wins.
-fn setting(toml: &str, key: &str) -> Option<String> {
+pub(crate) fn setting(toml: &str, key: &str) -> Option<String> {
     toml.lines().rev().find_map(|l| {
         let l: String = l.split('#').next().unwrap_or("").chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_lowercase();
         let v = l.strip_prefix(&format!("{key}="))?;

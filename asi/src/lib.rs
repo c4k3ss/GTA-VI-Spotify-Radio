@@ -38,6 +38,7 @@ pub mod art;
 pub mod update;
 pub mod close;
 pub mod pad;
+pub mod player;
 mod hidpad;
 
 /// The game build every address in this DLL is for: the Xbox Series master build 1.0.2.1 (larp maps it as
@@ -367,7 +368,9 @@ fn start_up() -> u32 { unsafe {
     if let Err(e) = silence::install(base, clone) { log(&format!("silence: {e}")); }
     // the station name, then the text lookup's hook that answers it (and the song names, step 4), then our wheel row
     // that hands its key out
-    setup::write_name(clone + setup::NAME_OFF, "Spotify");
+    // the app the station follows (player.rs): before its name is written, and before the threads that use it start
+    player::init(&std::fs::read_to_string(our_dir().join("vi_radio.toml")).unwrap_or_default());
+    setup::write_name(clone + setup::NAME_OFF, player::active().name);
     let (tbuf, abuf, sgen) = match songs::install(base, clone + setup::NAME_OFF) {
         Ok(x) => x,
         Err(e) => {

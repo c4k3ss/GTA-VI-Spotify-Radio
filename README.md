@@ -274,5 +274,5 @@ them out.
 
 ## License
 
-[MIT](LICENSE). Not affiliated with Rockstar Games, Take-Two Interactive or Spotify. Contains no game files or game
+[Wavestar Noncommercial License 1.0](LICENSE), see [NOTICE.md](NOTICE.md). Not affiliated with Rockstar Games, Take-Two Interactive or Spotify. Contains no game files or game
 code.

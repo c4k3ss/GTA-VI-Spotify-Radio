@@ -5,6 +5,11 @@
 !/.gitattributes
 !/README.md
 !/LICENSE
+!/LICENSE-MIT
+!/NOTICE.md
+!/CONTRIBUTING.md
+!/THIRD-PARTY-NOTICES.txt
+!/BRANDING.md
 !/logo.png
 !/assets/
 !/docs/

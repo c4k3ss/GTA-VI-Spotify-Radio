@@ -522,32 +522,20 @@ pub fn stats() -> String {
 
 // ---- Spotify's own output (runs on the link thread; COM initialized there) ----
 
-fn vol_file() -> std::path::PathBuf { crate::our_dir().join("vi_radio_spotify_volume.txt") }
+fn vol_file() -> std::path::PathBuf { crate::our_dir().join(crate::player::active().volume_file) }
 
 /// Tests: the process that is "Spotify" (0 = the real one), with silent streams, so the real one is left alone.
 #[cfg(test)]
 static STAND_IN: AtomicU32 = AtomicU32::new(0);
 
-pub(crate) fn spotify_pids() -> Vec<u32> {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
+/// The processes of the app the station follows whose audio sessions are lowered (player.rs: its sound rule).
+pub(crate) fn player_pids() -> Vec<u32> { pids_of(crate::player::active()) }
+/// Spotify's own processes, for the Spotify-only extras (artists.rs: its window, diag.rs: its sessions).
+pub(crate) fn spotify_pids() -> Vec<u32> { pids_of(&crate::player::SPOTIFY) }
+fn pids_of(p: &crate::player::Player) -> Vec<u32> {
     #[cfg(test)]
     if STAND_IN.load(Ordering::SeqCst) != 0 { return vec![STAND_IN.load(Ordering::SeqCst)]; }
-    let mut out = Vec::new();
-    unsafe {
-        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snap as isize == -1 { return out; }
-        let mut e: PROCESSENTRY32W = std::mem::zeroed();
-        e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-        let mut ok = Process32FirstW(snap, &mut e) != 0;
-        while ok {
-            let n = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
-            if String::from_utf16_lossy(&e.szExeFile[..n]).eq_ignore_ascii_case("Spotify.exe") { out.push(e.th32ProcessID); }
-            ok = Process32NextW(snap, &mut e) != 0;
-        }
-        CloseHandle(snap);
-    }
-    out
+    p.pids()
 }
 
 /// A Spotify audio session: its output device (Windows' endpoint id), whether it plays there now, its volume control.
@@ -556,9 +544,10 @@ pub(crate) struct Sess { dev: String, active: bool, v: ISimpleAudioVolume }
 #[cfg(test)]
 pub(crate) unsafe fn spotify_sessions() -> Vec<ISimpleAudioVolume> { spotify_outputs().into_iter().map(|s| s.v).collect() }
 
-/// Every audio session of a Spotify process on every active output device.
+/// Every audio session of the followed app's processes (player_pids: Spotify's are every Spotify.exe) on every active
+/// output device.
 unsafe fn spotify_outputs() -> Vec<Sess> {
-    let pids = spotify_pids();
+    let pids = player_pids();
     let mut out = Vec::new();
     if pids.is_empty() { return out; }
     let Ok(en) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else { return out };
@@ -587,7 +576,7 @@ pub struct SpotifyVolume {
     saved: Option<(f32, bool)>,
     restore_due: Option<Instant>,
     last_check: Option<Instant>,
-    /// when the devices still owed their volume (DEV_FILE) were last looked for
+    /// when the devices still owed their volume (dev_file) were last looked for
     last_settle: Option<Instant>,
     /// Spotify goes on playing on the PC when the game exits (link.rs: it was playing before the station took it and
     /// pause_on_start = false), else it is paused when the game window closes (close.rs); `written`: what the volume
@@ -840,7 +829,7 @@ impl Drop for FileLock {
 /// nothing can be set: Windows keeps the low volume for Spotify's next session, so the file stays until then.
 /// Files without a pid (older builds) are read too.
 ///
-/// The device file, vi_radio_spotify_devices.txt beside it (DEV_FILE): the output devices Spotify is lowered on, one per
+/// The device file, vi_radio_spotify_devices.txt beside it (dev_file): the output devices Spotify is lowered on, one per
 /// line, "<volume>[ muted]<tab><Windows' endpoint id>". Windows keeps an app's volume per device, so one that is gone
 /// when the volume goes back (a headset switched off, the sound moved to the TV) would stay at V_LOW for good. A device is
 /// written down before it is lowered and struck off only once a Spotify session on it was set back (or found raised by
@@ -1330,8 +1319,7 @@ fn plan(seen: &[Seen]) -> Vec<Act> {
 /// A device Spotify was lowered on, and what its volume there was (a line of the device file, see saved_line).
 #[derive(Clone, Debug, PartialEq)]
 struct Owed { dev: String, vol: f32, muted: bool }
-const DEV_FILE: &str = "vi_radio_spotify_devices.txt";
-fn dev_file() -> std::path::PathBuf { crate::our_dir().join(DEV_FILE) }
+fn dev_file() -> std::path::PathBuf { crate::our_dir().join(crate::player::active().devices_file) }
 fn parse_devices(t: &str) -> Vec<Owed> {
     t.lines().filter_map(|l| {
         let (v, dev) = l.split_once('\t')?;
@@ -1568,7 +1556,7 @@ pub(crate) fn pause_playing_spotify(limit: Duration) -> Option<bool> {
         let sessions = op.GetResults()?.GetSessions()?;
         for i in 0..sessions.Size()? {
             let s = sessions.GetAt(i)?;
-            if !s.SourceAppUserModelId().map(|id| id.to_string().to_lowercase().contains("spotify")).unwrap_or(false) { continue; }
+            if !s.SourceAppUserModelId().map(|id| crate::player::active().is_session(&id.to_string())).unwrap_or(false) { continue; }
             if s.GetPlaybackInfo()?.PlaybackStatus()? != Status::Playing { return Ok(Some(false)); }
             let op = s.TryPauseAsync()?;
             if !done(&|| op.Status().map(|s| s.0)) { return Ok(None); }

@@ -3,7 +3,7 @@ name = "vi_radio"
 version = "0.3.5-rc.1"
 edition = "2021"
 description = "A Spotify station on GTA VI's radio wheel (Xbox build 1.0.2.1 under larp), played through the game's own audio"
-license = "MIT"
+license-file = "../LICENSE"
 repository = "https://github.com/c4k3ss/GTA-VI-Spotify-Radio"
 
 [features]

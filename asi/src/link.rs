@@ -175,7 +175,8 @@ fn run() {
                        last_carrier: f32::NAN.to_bits(), last_sid: 0x10000, pause_on_start: true, continuous: false, start_check: None,
                        was_playing: false, session: false, no_session_told: false, no_session_since: None, loud, local: None, local_until: None,
                        art: crate::art::Art::new(toml_bool(&toml, "album_art").unwrap_or(false)), diag: crate::diag::Diag::new() };
-    if l.loud.is_on() { crate::files::start(l.loud.file_keys()); } // local files measured before they play
+    // local files measured before they play (only an app with a local-file index of ours, player.rs)
+    if l.loud.is_on() && crate::player::active().local_files { crate::files::start(l.loud.file_keys()); }
     l.pause_on_start = toml_bool(&toml, "pause_on_start").unwrap_or(true);
     if l.pause_on_start { l.start_check = Some(Instant::now() + START_CHECK); } else { log("link: pause_on_start = false: Spotify playing outside the game is left alone"); }
     l.continuous = toml_bool(&toml, "continuous_playback").unwrap_or(false);
@@ -192,7 +193,7 @@ fn run() {
             l.mgr = None; // ask for the manager again
         }
         // issue #11's diagnostics: after the tick, so a slow look into Spotify never holds up its controls
-        l.diag.tick(&mut l.artists);
+        if crate::player::active().diagnostics { l.diag.tick(&mut l.artists); }
         // next full tick in 0.25 s (a new song is seen within that), or at once when the player tunes to / away from our
         // station, when a new song's artists are due to be asked for again, or when its cover is due to be read
         for _ in 0..5 {
@@ -346,7 +347,7 @@ impl Link {
         let sessions = mgr.GetSessions()?;
         for i in 0..sessions.Size()? {
             let s = sessions.GetAt(i)?;
-            if s.SourceAppUserModelId().map(|id| id.to_string().to_lowercase().contains("spotify")).unwrap_or(false) {
+            if s.SourceAppUserModelId().map(|id| crate::player::active().is_session(&id.to_string())).unwrap_or(false) {
                 s.TryPauseAsync()?.join()?;
                 self.ours_playing = false;
                 log("link: Spotify paused (unload)");
@@ -438,7 +439,7 @@ impl Link {
         let mut spotify: Option<Session> = None;
         for i in 0..sessions.Size()? {
             let s = sessions.GetAt(i)?;
-            if s.SourceAppUserModelId().map(|id| id.to_string().to_lowercase().contains("spotify")).unwrap_or(false) {
+            if s.SourceAppUserModelId().map(|id| crate::player::active().is_session(&id.to_string())).unwrap_or(false) {
                 spotify = Some(s); break;
             }
         }
@@ -458,7 +459,7 @@ impl Link {
             else if !self.no_session_told {
                 let since = *self.no_session_since.get_or_insert_with(Instant::now);
                 if since.elapsed() >= NO_SESSION_TELL {
-                    if crate::inject::spotify_pids().is_empty() { self.no_session_since = Some(Instant::now()); }
+                    if crate::inject::player_pids().is_empty() { self.no_session_since = Some(Instant::now()); }
                     else {
                         self.no_session_told = true;
                         log("link: Spotify is running but has not shown up in Windows' media controls, so the station cannot play \
@@ -550,7 +551,8 @@ impl Link {
             if raw != self.raw {
                 self.raw = raw;
                 self.all = None;
-                self.read_since = Some(Instant::now());
+                // all artists only from an app whose window artists.rs can read (player.rs)
+                self.read_since = crate::player::active().all_artists.then(Instant::now);
                 self.next_read = Instant::now();
                 self.local = None;
                 self.local_until = Some(Instant::now() + LOCAL_LOOK);
@@ -562,6 +564,9 @@ impl Link {
             let was_local = self.local;
             // a local file? (loud.rs) A streamed song has a track number (0 for local files, seen 2026-12-10) and links
             // in Spotify's bar; a local file shows there as text. Checked before the artists: a local file has no links.
+            if self.local.is_none() && !crate::player::active().local_files {
+                self.local = Some(false); // no local-file index of ours for this app: streamed, as far as loudness goes
+            }
             if self.local.is_none() {
                 // in Spotify's list of local files (files.rs measured it from its file): with no track number, a local
                 // file at once (Crashëd Dat Bitch played as streamed, 4 dB too loud, when the bar search missed it

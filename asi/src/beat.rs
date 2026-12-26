@@ -22,7 +22,6 @@ use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IAgileObject, IAgileObject_Impl,
     CLSCTX_ALL, COINIT_MULTITHREADED};
 use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
-use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
 use windows_sys::Win32::System::Threading::{CreateEventW, GetCurrentThreadId, OpenProcess, SetEvent, WaitForSingleObject, PROCESS_SYNCHRONIZE};
 
 const SR: u32 = 48000;
@@ -158,7 +157,7 @@ fn run() {
     let mut announced = 0u32;
     let mut restarts = 0u32;
     while !STOP.load(Ordering::SeqCst) {
-        let Some(pid) = spotify_root() else {
+        let Some(pid) = crate::player::active().root() else {
             if announced != 1 { log("beat: Spotify is not running; waiting"); announced = 1; }
             if !nap(2000) { break; }
             continue;
@@ -188,26 +187,10 @@ fn run() {
     unsafe { CoUninitialize(); }
 }
 
-/// The Spotify.exe whose parent is not a Spotify.exe (its tree holds the audio).
-fn spotify_root() -> Option<u32> {
-    let mut procs: Vec<(u32, u32)> = Vec::new();
-    unsafe {
-        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snap as isize == -1 { return None; }
-        let mut e: PROCESSENTRY32W = std::mem::zeroed();
-        e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-        let mut ok = Process32FirstW(snap, &mut e) != 0;
-        while ok {
-            let n = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
-            if String::from_utf16_lossy(&e.szExeFile[..n]).eq_ignore_ascii_case("Spotify.exe") {
-                procs.push((e.th32ProcessID, e.th32ParentProcessID));
-            }
-            ok = Process32NextW(snap, &mut e) != 0;
-        }
-        CloseHandle(snap);
-    }
-    procs.iter().find(|(_, parent)| !procs.iter().any(|(p, _)| p == parent)).map(|(p, _)| *p)
-}
+/// The Spotify.exe whose parent is not a Spotify.exe (its tree holds the audio): the live tests below measure Spotify.
+/// The capture thread takes the followed app's (player.rs root; for Spotify the same process).
+#[cfg(test)]
+fn spotify_root() -> Option<u32> { crate::player::SPOTIFY.root() }
 
 /// Shared by the waiting capture thread and the COM completion handler. A late callback still owns a valid event.
 struct Activation { event: usize, owner: u32 }
