@@ -71,7 +71,8 @@ fn wine_to_unix(path: &std::path::Path) -> Option<String> {
 }
 
 pub fn start() {
-    // The feature-enabled binary still retains its Windows path if loaded outside Wine.
+    // The feature-enabled binary is Linux/Wine-only. Link/capture fail closed
+    // without the bridge; use the default build for native Windows.
     if !is_wine() {
         return;
     }

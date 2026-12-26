@@ -1,7 +1,7 @@
 # Spotify Radio on Linux / Proton
 
-This branch is based on upstream v0.3.3 with the Linux fixes from upstream
-#42 and #43 plus a selective v0.3.4 logger port. It builds a Windows x64 ASI
+This branch integrates upstream v0.3.4 and documentation through `bc7a703`,
+with the Linux fixes from upstream #42 and #43. It builds a Windows x64 ASI
 for the runner, embedding a native Linux helper. The ASI starts that helper
 through Wine; inside Steam Runtime it uses
 `steam-runtime-launch-client --host`. No Python wrapper, separate Spotify
@@ -10,32 +10,45 @@ and any save/session protections.
 
 ## Upstream integration
 
-Included from upstream v0.3.4 (`1831eed`):
+Integrated from upstream v0.3.4 (`e0b16ef`) and main (`bc7a703`):
 
 - Logged paths replace the Windows profile with `%USERPROFILE%` and the
   account/profile component with `<user>`; native Linux logs use `$HOME` and
   `<user>`. Redaction changes log output only, never real paths, routing,
   recovery, hooks or state files.
-- Each ASI log line is appended in one write so concurrent threads cannot mix
-  fragments.
+- Complete ASI log lines are buffered and serialized with a process-local
+  mutex, including retries after interrupted/short writes. This does not
+  promise atomic writes across processes or separate loaded DLL instances.
+- The default Windows build retains upstream's in-process exit guard,
+  per-device volume recovery, missing-media-session handling, UI Automation
+  artist catch-up, COM decoder lifetime fix and renamed-repository updater.
+  Updated Windows compatibility reports remain explicitly Windows reports.
 
-Excluded:
+Linux-specific choices:
 
-- Windows-only v0.3.4 changes: exit guard, UI Automation artist catch-up, COM
-  MTA changes, per-device Spotify volume journal and updater changes. Linux
-  auto-update stays off.
-- The v0.3.4 peak-gate change (`65ec96f`): its reported failures come from
+- The native MPRIS/PipeWire helper remains responsible for playback, metadata,
+  routing, menu pause, volume journaling and recovery. Windows window/console
+  exit hooks are not compiled into the Linux feature. Missing bridge startup
+  stops link/capture rather than falling back to Windows media/volume APIs.
+- Linux auto-update stays off. No Windows release is installed automatically.
+- The v0.3.4 peak-gate increase (`65ec96f`) applies only to Windows: its reported failures come from
   Windows 7.1 WASAPI capture amplified by `1/V_LOW`. The Linux helper captures
   PipeWire S16LE at gain 1, so pre-gain samples remain within [-1, 1] and do
   not trip the existing +6 dB gate.
 
+Upstream's Discord release announcement workflow is not adopted in this fork.
+No release or account integration is enabled by this source update.
+
 The published `linux-proton-v0.3.3.2` release predates #42/#43 and this
-selective integration; build from source for these changes.
+integration; build from source for these changes.
+See the [integration decisions and validation limits](../../docs/linux-upstream-refresh.md).
 
 ## Tested setup
 
-CachyOS, Proton Experimental, LarpCity v1.3.1-linux, ViceHook, GTA VI Xbox
-Series 1.0.2.1 and native desktop Spotify. Player tests confirmed:
+**The v0.3.4 integration has not been tested in game.** The following results
+are historical, from earlier Linux builds on CachyOS, Proton Experimental,
+LarpCity v1.3.1-linux, ViceHook, GTA VI Xbox Series 1.0.2.1 and native desktop
+Spotify. Player tests confirmed:
 
 - In-car audio, song metadata, station icon and changing covers.
 - Menu/map pause and resume.

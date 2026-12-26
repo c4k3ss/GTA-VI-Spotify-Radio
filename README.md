@@ -26,12 +26,13 @@
 > save-mount/session-lock rules. Download the [Linux/Proton release](https://github.com/vantajem/GTA-VI-Spotify-Radio-Linux/releases),
 > not the Windows release linked below, or build the opt-in feature from this branch.
 > See [Linux setup and limitations](tools/linux/README.md).
-> This Linux branch is based on **v0.3.3**, with the Linux playback and recovery
-> fixes from upstream #42/#43 and a selective v0.3.4 port (log-path user
-> redaction and single-write log lines only; see
-> [Linux setup and limitations](tools/linux/README.md)). Audio, metadata, icons,
-> covers, menu/map pause, controller skips and clean audio handback have been
-> tested on CachyOS with Proton Experimental, LarpCity v1.3.1-linux and ViceHook.
+> This branch integrates upstream **v0.3.4** and documentation through `bc7a703`,
+> retaining the Linux playback/recovery fixes from #42/#43 and extending log
+> privacy to Wine/Linux. Windows-only playback features stay on the Windows path.
+> **This integration has not been tested in game.** Earlier Linux builds had
+> player-confirmed audio, metadata, icon/covers, menu/map pause, controller skips
+> and clean audio handback on CachyOS, Proton Experimental, LarpCity v1.3.1-linux
+> and ViceHook.
 > Other Linux runners and distributions are unverified. The latest published binary is
 > [`linux-proton-v0.3.3.2`](https://github.com/vantajem/GTA-VI-Spotify-Radio-Linux/releases/tag/linux-proton-v0.3.3.2)
 > and predates #42/#43 and this integration. Build from source to test those
@@ -78,7 +79,9 @@ And with `album_art = true`, showing the cover of the song:
 * GTA VI, the Xbox Series build **1.0.2.1**, running on PC under a runtime that loads .asi files, from its own `mods`
   folder or through an .asi loader (see Install). [Tested Layers](#tested-layers) lists the ones tried so far.
   The DLL finds the game by its code; on any other game build it logs it and changes nothing.
-* The **Spotify desktop app** (Free or Premium), not the web player
+* The **Spotify desktop app** (Free or Premium), not the web player, with Settings > Display > "Show desktop overlay
+  when using media keys" on: the mod finds and controls Spotify through Windows' media controls, which that setting
+  turns off.
 * **Windows 11**. Windows 10 is untested: capturing one app's audio needs a recent Windows.
 
 ## Install
@@ -87,10 +90,16 @@ And with `album_art = true`, showing the cover of the song:
 2. Close the game.
 3. Copy `vi_radio.asi` into the folder your runtime loads .asi files from:
    * **A runtime with its own `mods` folder**: that folder (make it if it isn't there).
+     With America's Launcher, VODKA's is `<game folder>\Runners\sources\vodka\target\release\mods`, not
+     `%LOCALAPPDATA%\larp\mods` (its **System > Logs** shows the folder in the "mod loaded" lines).
    * **Other runtimes** (see [Tested Layers](#tested-layers)): an .asi loader such as [VISE](https://github.com/letilav0/VISE) (its `plugins\`
      folder) or [ViceASI](https://github.com/PEVsufferer/ViceASI) (its own folder, `plugins\` or `scripts\`).
    An older install as `vi_radio.dll` keeps working and updating; delete it if you switch to the .asi.
 4. Start the game, get in a car, open the radio wheel and pick **Spotify**. Spotify can be opened before or after.
+
+Close the game window (its X or Alt+F4): Spotify then gets its volume back at once. After a crash, a forced end of the
+process, or the game ending or restarting itself from its own menu, Spotify stays turned down until the next game
+start; raise it in Windows' volume mixer meanwhile.
 
 Settings go in a `vi_radio.toml` text file next to `vi_radio.asi`, one per line, e.g. `album_art = true`. All are
 optional; the ones below are explained where they matter.
@@ -132,8 +141,8 @@ songs can move on unheard.
 
 **Continuous playback:** with `continuous_playback = true` in `vi_radio.toml`, the station behaves like the game's
 own: once you have tuned to it, Spotify never pauses for you leaving it. It plays on unheard while you're on another
-station or out of the car, and coming back you hear whatever is playing now. When the game exits, Spotify is paused
-(unless it was already playing before the station took it and `pause_on_start = false`). While the game runs,
+station or out of the car, and coming back you hear whatever is playing now. When the game window is closed, Spotify is
+paused (unless it was already playing before the station took it and `pause_on_start = false`). While the game runs,
 Spotify then plays only through the station.
 
 **Album cover:** `album_art = true` in `vi_radio.toml` shows the cover of the song that's playing as the station's icon
@@ -184,14 +193,20 @@ not Linux/Proton validation for the corresponding runners.**
 
 | Runtime | Runtime version | Mod version | Result | Report |
 | --- | --- | --- | --- | --- |
+| Darner | 2026.12.24.02 Native | v0.3.4 | Works; controller skips tested with a DualShock 4 over Bluetooth | [A6uh](../../issues/46) |
 | larp | 1.3.0 | v0.3.2 | Works (short session) | c4k3ss (maintainer) |
 | larp | 1.3.0 | v0.3.1 | Works; can crash the game after a long session (fixed in v0.3.2-rc.1) | c4k3ss (maintainer) |
+| Larp-More-Better | 0.8.1 | v0.3.3 | Works | [hoeangg](../../issues/41) |
 | Larp-More-Better | 0.6.2 | v0.3.3-rc.2 | Works; boomboxes and portable radios showed the wrong song name (should be fixed in v0.3.3-rc.3) | [A6uh](../../issues/26) |
-| VODKA | 0.8.1 | v0.3.3-rc.3 | Works; Windows Defender flagged the exit guard on Windows 10 (#30) | [Robberyguy2000](../../issues/30) |
+| VODKA | 0.9.1 | v0.3.4-rc.2 | Works | c4k3ss (maintainer) |
+| VODKA | 0.9.0 | v0.3.4-rc.2 | Works | c4k3ss (maintainer) |
+| VODKA | 0.8.1 | v0.3.4-rc.1 | Works | c4k3ss (maintainer) |
+| VODKA | 0.8.1 | v0.3.3-rc.3 | Works; Windows Defender flagged the exit guard on Windows 10 (#30, fixed in v0.3.4-rc.1) | [Robberyguy2000](../../issues/30) |
 | VODKA | 0.7.6 | v0.3.3-rc.3 | Works | c4k3ss (maintainer) |
 | VODKA | 0.7.0 | v0.3.2 | Works; no song names and a slow first start (fixed in v0.3.3-rc.1), the apartment radio silent (fixed in v0.3.3-rc.3) | [killimren](../../issues/18) |
 | VODKA + VISE | 0.7.0 + VISE 0.5.0 | v0.3.2-rc.4 | Works | c4k3ss (maintainer) |
 | VODKA | 0.6.3 | v0.3.2-rc.2 | Works | c4k3ss (maintainer) |
+| YOTIKZ | 3.1 | v0.3.3 | Works | [yp6brb42vn-web](../../issues/35) |
 
 **Tried it on another runtime, or a newer version of one?** [Send a test report](../../issues/new?template=layer_report.yml)
 with your `vi_radio.log`. A working run helps as much as a broken one. The first report for each runtime or runtime
@@ -207,9 +222,16 @@ Windows media controls.
   the dance, and the audio of that one station. No game file is changed, and nothing is left behind when the game
   closes.
 * **Spotify's volume in the Windows volume mixer**: while the station plays, Spotify's own output is turned down to
-  -80 dB, so you only hear it through the game, and it is put back when you tune away or close the game. The old
-  volume is kept in `vi_radio_spotify_volume.txt` until then, so after a crash the next start puts it back (or raise
-  Spotify in the volume mixer yourself).
+  -80 dB, so you only hear it through the game, and it is put back when you tune away or close the game window. The old
+  volume is kept in `vi_radio_spotify_volume.txt` until then. Windows keeps that volume per sound device, so only the
+  device Spotify plays on is turned down, and `vi_radio_spotify_devices.txt` lists it until its volume is back. That
+  works for a headset that was switched off meanwhile too: it has its old volume when it is back. If the game ends any
+  other way (a crash, a forced end of the process, the game ending or restarting itself), or Spotify has no
+  sound output at that moment, the next game start puts it back (or raise Spotify in the volume mixer yourself).
+* **The game window's messages**: it watches the thread that owns the game window for the window being closed
+  (two Windows message hooks on that one thread; nothing in other programs). While Spotify is turned down, the close
+  waits about half a second, so Spotify can be paused and get its volume back first. A console handler does the same
+  when the console the game was started from is closed or gets Ctrl+C.
 * **Spotify's sound**: it records what Spotify plays, using Windows' per-app audio capture (Spotify's own process only,
   never your microphone or any other app), to play it through the station and to follow its beat for the dancing. Some
   antivirus programs, Kaspersky for one, count any audio recording as microphone access, so they may ask whether the
@@ -236,7 +258,7 @@ Windows media controls.
 * **A message box**, only with `auto_update = ask` (or `auto_update_rc = ask`) and only when an update is out: it
   asks at game start whether to update, and says when the update is in place.
 * **Files next to the DLL**: `vi_radio.log` (what it did; look here if something is off), `vi_radio_state.json`,
-  `vi_radio_spotify_volume.txt`, `vi_radio_loudness.txt` (local files measured); after an update `vi_radio.asi.old` and `vi_radio_update.txt` for a while.
+  `vi_radio_spotify_volume.txt`, `vi_radio_spotify_devices.txt`, `vi_radio_loudness.txt` (local files measured); after an update `vi_radio.asi.old` and `vi_radio_update.txt` for a while.
 
 ## How It Works
 

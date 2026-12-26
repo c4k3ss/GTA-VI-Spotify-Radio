@@ -2,7 +2,7 @@
 //!
 //! Paths on disk are never rewritten. `log_path` only formats path strings for
 //! logs, replacing the user's profile/home prefix and user-name components.
-//! `append_line` writes one complete timestamped log line with one append call.
+//! `append_line` serializes complete timestamped lines within this module instance.
 use std::path::Path;
 
 const PROFILE_TOKEN: &str = "%USERPROFILE%";
@@ -378,14 +378,16 @@ pub fn format_line(timestamp: u64, message: &str) -> String {
     format!("{:>6} {}\n", timestamp % 100000, message)
 }
 
-/// Append one complete line, so concurrent writers do not interleave fragments.
-pub fn append_line(
-    file: &mut std::fs::File,
+/// Serialize a complete buffered line across this module's callers, including
+/// short-write retries. This is not a cross-process or cross-DLL file lock.
+pub fn append_line<W: std::io::Write>(
+    file: &mut W,
     timestamp: u64,
     message: &str,
 ) -> std::io::Result<()> {
-    use std::io::Write;
+    static APPEND: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let line = format_line(timestamp, message);
+    let _guard = APPEND.lock().unwrap_or_else(|poison| poison.into_inner());
     file.write_all(line.as_bytes())
 }
 
@@ -667,5 +669,45 @@ mod tests {
         write!(file, "cleanup").unwrap();
         drop(file);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn short_and_interrupted_writes_keep_concurrent_lines_together() {
+        #[derive(Clone)]
+        struct ShortWriter {
+            bytes: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+            interrupt: bool,
+        }
+        impl Write for ShortWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.interrupt = !self.interrupt;
+                if self.interrupt {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                let count = bytes.len().min(3);
+                self.bytes.lock().unwrap().extend_from_slice(&bytes[..count]);
+                std::thread::yield_now();
+                Ok(count)
+            }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        let bytes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let workers: Vec<_> = (0..4).map(|worker| {
+            let mut writer = ShortWriter { bytes: bytes.clone(), interrupt: false };
+            std::thread::spawn(move || {
+                for item in 0..30 {
+                    append_line(&mut writer, 42, &format!("worker={worker} item={item}")).unwrap();
+                }
+            })
+        }).collect();
+        for worker in workers { worker.join().unwrap(); }
+        let text = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
+        assert_eq!(text.lines().count(), 120);
+        for worker in 0..4 {
+            for item in 0..30 {
+                let expected = format!("    42 worker={worker} item={item}");
+                assert_eq!(text.lines().filter(|line| *line == expected).count(), 1);
+            }
+        }
     }
 }

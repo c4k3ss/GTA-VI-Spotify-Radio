@@ -49,7 +49,7 @@ fake pactl responses; they do not control desktop Spotify or prove real
 PipeWire/game behavior. `dbus-daemon` must be available for these tests.
 The same native test command also compiles the ASI's pure pause snapshot
 detector, pause policy, Wine path conversion, shared log-path redaction and
-single-write log-line tests directly from their source modules, plus the
+serialized log-line tests (including short/interrupted writes) directly from their source modules, plus the
 four-line presentation-state parser. No game memory or Windows APIs are used
 by those tests.
 
