@@ -592,6 +592,16 @@ impl SpotifyVolume {
         let lock = FileLock::take();
         // no lock: another game process is at the file right now; it stays its job
         if let (Some(_), Ok(t)) = (&lock, std::fs::read_to_string(vol_file())) {
+            if let Some(other) = saved_player(&t).filter(|k| *k != crate::player::active().key) {
+                // written by a build that plays other apps (renzz00's fork, PR #17): that app was lowered, not this one,
+                // whose volume is left alone (putting the record back here would only delete it); the record is moved
+                if !move_other(&crate::our_dir(), &t, other) {
+                    log(&format!("inject: {} says {other} was lowered by a build that plays other apps, and \
+                                  vi_radio_{other}_volume.txt could not be written; Spotify is not lowered until it can be (if \
+                                  {other} plays silently, raise it in Windows' volume mixer)", crate::player::active().volume_file));
+                }
+                return s;
+            }
             let (v, m) = parse_saved(&t);
             s.saved = Some((v, m));
             log(&format!("inject: Spotify volume was left lowered (the game ended without putting it back); putting back {v:.2}"));
@@ -679,6 +689,15 @@ impl SpotifyVolume {
             if !needs && !stale { continue; }
             // never lower without the recovery files: no lock now, try again at the next tick
             let Some(_lock) = FileLock::take() else { return };
+            // nor over another app's record still in the volume file (it could not be moved at the start): moved now, or
+            // not lowered
+            if self.saved.is_none() && !other_moved(&crate::our_dir()) {
+                if !WRITE_WARNED.swap(true, Ordering::Relaxed) {
+                    log(&format!("inject: {} still holds another app's volume record, which could not be moved; Spotify is \
+                                  not lowered", crate::player::active().volume_file));
+                }
+                return;
+            }
             let note = read_devices().and_then(|mut owed| {
                 if note_device(&mut owed, &s.dev, cur, muted, self.saved.is_none()) { write_devices(&owed)?; }
                 Ok(owed)
@@ -840,6 +859,45 @@ fn saved_line(v: f32, muted: bool, hand_back: bool) -> String {
     format!("{v}{} pid={}{}", if muted { " muted" } else { "" }, std::process::id(), if hand_back { " handback" } else { "" })
 }
 fn saved_hand_back(t: &str) -> bool { t.split_whitespace().any(|x| x == "handback") }
+/// `player=<key>`: written by builds that play other apps (renzz00's fork, PR #17), never by this one; a file without it
+/// is the file's own app's. Only a plain key counts (it names a file).
+fn saved_player(t: &str) -> Option<&str> {
+    t.split_whitespace().find_map(|x| x.strip_prefix("player="))
+        .filter(|k| !k.is_empty() && k.len() <= 32 && k.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'))
+}
+/// Another app's record (saved_player) still in this app's volume file in `dir`: moved now (move_other). false = it is
+/// still there.
+fn other_moved(dir: &std::path::Path) -> bool {
+    let Ok(t) = std::fs::read_to_string(dir.join(crate::player::active().volume_file)) else { return true };
+    match saved_player(&t).filter(|k| *k != crate::player::active().key) { Some(other) => move_other(dir, &t, other), None => true }
+}
+/// Another app's record `t`, found in this app's volume file in `dir`, moved to the file of that app's own name
+/// (vi_radio_<key>_volume.txt), which later versions put it back from. A record already there is older and stays: this
+/// one may be a guess or the lowered volume itself (a build that finds the app still lowered cannot tell what it was).
+/// false = it could not be written, and the record stays where it is.
+fn move_other(dir: &std::path::Path, t: &str, other: &str) -> bool {
+    let file = crate::player::active().volume_file;
+    let name = format!("vi_radio_{other}_volume.txt");
+    let had = dir.join(&name).is_file();
+    if !had {
+        // whole or not at all (as the device file): a part left by a full disk would pass for an earlier record next time
+        let tmp = dir.join(format!("{name}.tmp"));
+        if std::fs::write(&tmp, t).and_then(|_| std::fs::rename(&tmp, dir.join(&name))).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return false;
+        }
+    }
+    let _ = std::fs::remove_file(dir.join(file));
+    log(&if had {
+        format!("inject: {file} was written by a build that plays other apps and says it lowered {other}; {name} already \
+                 holds an earlier record of {other}'s volume, which is kept; if {other} plays silently, raise it in Windows' \
+                 volume mixer")
+    } else {
+        format!("inject: {file} was written by a build that plays other apps and says it lowered {other}: kept as {name}; \
+                 if {other} plays silently, raise it in Windows' volume mixer")
+    });
+    true
+}
 fn saved_owner(t: &str) -> Option<u32> {
     t.split_whitespace().find_map(|x| x.strip_prefix("pid=")).and_then(|x| x.parse().ok())
 }
@@ -851,7 +909,7 @@ fn parse_saved(t: &str) -> (f32, bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_saved, saved_hand_back, saved_owner};
+    use super::{parse_saved, saved_hand_back, saved_owner, saved_player};
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use windows::Win32::Media::Audio::{ISimpleAudioVolume, ISimpleAudioVolume_Impl};
 
@@ -1293,6 +1351,53 @@ mod tests {
         assert!(saved_hand_back("0.42 pid=77 handback\r\n"));
         assert!(!saved_hand_back("0.42 muted pid=77"));
         assert!(!saved_hand_back("0.42"));
+    }
+    #[test]
+    fn saved_volume_of_another_app() {
+        // this version never writes player=; renzz00's fork and PR #17 do, in Spotify's own file
+        assert_eq!(saved_player("0.42 muted pid=77 handback"), None);
+        assert_eq!(saved_player("1 pid=5 player=deezer"), Some("deezer"));
+        assert_eq!(saved_player("0.5 muted pid=5 player=apple_music handback\r\n"), Some("apple_music"));
+        assert_eq!(saved_player("1 pid=5 player=spotify"), Some("spotify")); // Spotify's own: read as before
+        assert_eq!(parse_saved("0.5 muted pid=5 player=spotify handback"), (0.5, true));
+        // only a plain key: it names a file
+        for bad in ["1 player=", "1 player=../x", "1 player=Deezer", "1 player=dee.zer", "1 player=a\\b"] {
+            assert_eq!(saved_player(bad), None, "{bad}");
+        }
+        assert_eq!(saved_player(&format!("1 player={}", "a".repeat(33))), None);
+        assert_eq!(saved_player(&format!("1 player={}", "a".repeat(32))).map(str::len), Some(32));
+    }
+    #[test]
+    fn another_apps_record_is_moved_to_its_own_file() {
+        use super::{move_other, other_moved};
+        let dir = std::env::temp_dir().join(format!("vi_radio_move_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let spotify = dir.join("vi_radio_spotify_volume.txt");
+        let deezer = dir.join("vi_radio_deezer_volume.txt");
+        let read = |p: &std::path::Path| std::fs::read_to_string(p).unwrap();
+        // no file, or Spotify's own record: nothing to move
+        assert!(other_moved(&dir));
+        std::fs::write(&spotify, "0.5 muted pid=5 handback").unwrap();
+        assert!(other_moved(&dir));
+        assert_eq!(read(&spotify), "0.5 muted pid=5 handback");
+        // another app's: moved to its own file, Spotify's file gone
+        std::fs::write(&spotify, "0.7 pid=5 player=deezer").unwrap();
+        assert!(other_moved(&dir));
+        assert_eq!(read(&deezer), "0.7 pid=5 player=deezer");
+        assert!(!spotify.exists());
+        // an earlier record there is kept
+        std::fs::write(&spotify, "1 pid=6 player=deezer").unwrap();
+        assert!(move_other(&dir, "1 pid=6 player=deezer", "deezer"));
+        assert_eq!(read(&deezer), "0.7 pid=5 player=deezer");
+        assert!(!spotify.exists());
+        // its own file cannot be written (a folder of that name): the record stays where it is
+        std::fs::create_dir(dir.join("vi_radio_apple_music_volume.txt")).unwrap();
+        std::fs::write(&spotify, "0.3 pid=7 player=apple_music").unwrap();
+        assert!(!other_moved(&dir));
+        assert_eq!(read(&spotify), "0.3 pid=7 player=apple_music");
+        assert!(!dir.join("vi_radio_apple_music_volume.txt.tmp").exists(), "no part left to pass for a record");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
