@@ -133,6 +133,7 @@ struct Link {
     local_until: Option<Instant>,   // look for a local file's bar until then
     art: crate::art::Art,           // the album cover as the wheel icon (vi_radio.toml album_art, default off)
     diag: crate::diag::Diag,        // issue #11's diagnostics (logging only)
+    apps: crate::player::Apps,      // the apps in the media controls and what makes their sound (logging only)
 }
 
 /// How long a song with no track number is looked for in Spotify's bar as a local file.
@@ -174,7 +175,8 @@ fn run() {
                        next_read: Instant::now(), last_early: 0,
                        last_carrier: f32::NAN.to_bits(), last_sid: 0x10000, pause_on_start: true, continuous: false, start_check: None,
                        was_playing: false, session: false, no_session_told: false, no_session_since: None, loud, local: None, local_until: None,
-                       art: crate::art::Art::new(toml_bool(&toml, "album_art").unwrap_or(false)), diag: crate::diag::Diag::new() };
+                       art: crate::art::Art::new(toml_bool(&toml, "album_art").unwrap_or(false)), diag: crate::diag::Diag::new(),
+                       apps: crate::player::Apps::new() };
     // local files measured before they play (only an app with a local-file index of ours, player.rs)
     if l.loud.is_on() && crate::player::active().local_files { crate::files::start(l.loud.file_keys()); }
     l.pause_on_start = toml_bool(&toml, "pause_on_start").unwrap_or(true);
@@ -194,6 +196,8 @@ fn run() {
         }
         // issue #11's diagnostics: after the tick, so a slow look into Spotify never holds up its controls
         if crate::player::active().diagnostics { l.diag.tick(&mut l.artists); }
+        // the log of the apps in Windows' media controls (player.rs): after the tick too, for the same reason
+        if let Some(mgr) = l.mgr.as_ref() { l.apps.look(mgr); }
         // next full tick in 0.25 s (a new song is seen within that), or at once when the player tunes to / away from our
         // station, when a new song's artists are due to be asked for again, or when its cover is due to be read
         for _ in 0..5 {

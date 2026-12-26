@@ -24,6 +24,8 @@ windows-sys = { version = "0.59", features = [
   "Win32_System_Registry",
   # the console closed or Ctrl+C in it: Spotify's volume back first (close.rs)
   "Win32_System_Console",
+  # a process's Store package, for the log of the apps in Windows' media controls (player.rs)
+  "Win32_Storage_Packaging_Appx",
 ] }
 # WinRT media session API (the Spotify link, link.rs); 0.62 is the cached version
 # + WASAPI process loopback (beat.rs: Spotify's audio for the dance tempo); the implement macro needs windows-core

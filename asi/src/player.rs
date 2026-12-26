@@ -138,6 +138,157 @@ impl Player {
     pub fn root(&self) -> Option<u32> { self.root_in(&processes()) }
 }
 
+// ---- which apps testers have, and which processes make their sound (logging only) ----
+
+/// At most this many lines of it in one run.
+const APPS_LINES: usize = 24;
+/// After an app is first seen playing, its processes making sound are looked at this much later: its audio session
+/// starts a moment after the media controls say Playing.
+const SOUND_LOOK: std::time::Duration = std::time::Duration::from_secs(2);
+/// How often the media sessions are looked at for it.
+const LOOK_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Every app in Windows' media controls, logged once, and once more a moment after it first plays: the processes making
+/// sound then, with their parents and Store packages. That is what a player entry needs (its app id, the processes of
+/// its sound rule), from testers' logs, for apps that can't be installed here. Changes nothing. No song of another app is
+/// logged; an app id that is a path goes through log_path (it can hold the user's name).
+pub struct Apps { seen: Vec<String>, played: Vec<String>, due: Vec<(String, std::time::Instant)>, lines: usize,
+                  next: Option<std::time::Instant> }
+
+#[derive(Debug, PartialEq)]
+enum AppEvent { New(String), Sound(String), Full }
+
+impl Apps {
+    pub fn new() -> Self { Apps { seen: Vec::new(), played: Vec::new(), due: Vec::new(), lines: 0, next: None } }
+
+    /// `now`: this tick's media sessions (app id, playing; playing is only asked for while it matters: not seen playing
+    /// yet, or its sound due; else false).
+    fn step(&mut self, now: &[(String, bool)], t: std::time::Instant) -> Vec<AppEvent> {
+        let mut out = Vec::new();
+        for (id, playing) in now {
+            if !self.seen.contains(id) { self.seen.push(id.clone()); out.push(AppEvent::New(id.clone())); }
+            if *playing && !self.played.contains(id) { self.played.push(id.clone()); self.due.push((id.clone(), t + SOUND_LOOK)); }
+        }
+        let (ready, wait): (Vec<_>, Vec<_>) = self.due.drain(..).partition(|(_, at)| t >= *at);
+        self.due = wait;
+        for (id, _) in ready {
+            // still playing then: its sound is looked at. Stopped meanwhile (the station pauses a Spotify that played when
+            // the game started) or gone: looked at again the next time it plays
+            if now.iter().any(|(i, p)| *i == id && *p) { out.push(AppEvent::Sound(id)); } else { self.played.retain(|p| *p != id); }
+        }
+        // bounded: the line that says so is the last
+        if self.lines >= APPS_LINES { return Vec::new(); }
+        let room = APPS_LINES - self.lines;
+        if out.len() >= room { out.truncate(room - 1); out.push(AppEvent::Full); }
+        self.lines += out.len();
+        out
+    }
+
+    /// The link thread (COM is up on it), after its tick (link.rs run), every LOOK_EVERY at most. Errors only skip a
+    /// session, or this look.
+    pub fn look(&mut self, mgr: &windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager) {
+        use windows::Media::Control::GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status;
+        let t = std::time::Instant::now();
+        if self.lines >= APPS_LINES || self.next.is_some_and(|n| t < n) { return; }
+        self.next = Some(t + LOOK_EVERY);
+        let Ok(sessions) = mgr.GetSessions() else { return };
+        let mut now = Vec::new();
+        for i in 0..sessions.Size().unwrap_or(0) {
+            let Ok(s) = sessions.GetAt(i) else { continue };
+            let Ok(id) = s.SourceAppUserModelId().map(|h| h.to_string()) else { continue };
+            // its play state only until it was seen playing once
+            let playing = (!self.played.contains(&id) || self.due.iter().any(|(d, _)| *d == id))
+                && s.GetPlaybackInfo().and_then(|p| p.PlaybackStatus()).map_or(false, |st| st == Status::Playing);
+            now.push((id, playing));
+        }
+        for e in self.step(&now, t) {
+            match e {
+                AppEvent::New(id) => log(&format!("player: in Windows' media controls: {} ({}){}", shown(&id), kind(&id),
+                    if active().is_session(&id) { "; the station follows it" } else { "" })),
+                AppEvent::Sound(id) => log(&format!("player: {} started playing; processes making sound {} s later: {}",
+                    shown(&id), SOUND_LOOK.as_secs(), sounding(&id))),
+                AppEvent::Full => log(&format!("player: {APPS_LINES} lines about media sessions in this run; no more")),
+            }
+        }
+    }
+}
+
+/// An app id as the log shows it: a path without the user's name.
+fn shown(id: &str) -> String {
+    if id.contains(['\\', '/', ':']) { crate::log_path(std::path::Path::new(id)) } else { id.to_string() }
+}
+
+/// What kind of app id it is (how a player entry would find its sound).
+fn kind(id: &str) -> String {
+    match id.split_once('!') {
+        Some((family, _)) if !family.is_empty() && !id.contains(['\\', '/']) => format!("Store app, package {family}"),
+        _ if id.to_ascii_lowercase().ends_with(".exe") && !id.contains(['\\', '/']) => "exe name".into(),
+        _ if id.contains(['\\', '/']) => "path".into(),
+        _ => "app name".into(),
+    }
+}
+
+/// The processes with an audio session making sound now, each with its parent and Store package; for the app the
+/// station follows, also what its sound rule picks.
+fn sounding(id: &str) -> String {
+    let procs = processes();
+    let exe = |pid: u32| procs.iter().find(|p| p.pid == pid).map_or("?", |p| p.exe.as_str());
+    let mut list: Vec<String> = unsafe { sounding_pids() }.into_iter().map(|pid| {
+        let parent = procs.iter().find(|p| p.pid == pid).map_or(0, |p| p.parent);
+        let pkg = package_of(pid).map(|f| format!(", package {f}")).unwrap_or_default();
+        format!("{} (pid {pid}, parent {}{pkg})", exe(pid), exe(parent))
+    }).collect();
+    if list.is_empty() { list.push("none".into()); }
+    let mut s = list.join(", ");
+    let p = active();
+    if p.is_session(id) {
+        let low = p.lowered_in(&procs);
+        s += &format!("; {}'s rule lowers {} process(es) and captures the tree of {}", p.name, low.len(),
+            p.root_in(&procs).map_or("none".to_string(), |r| format!("{} (pid {r})", exe(r))));
+    }
+    s
+}
+
+/// Processes with an audio session in the active state (making sound), on any output device.
+unsafe fn sounding_pids() -> Vec<u32> {
+    use windows::core::Interface;
+    use windows::Win32::Media::Audio::*;
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+    let mut out = Vec::new();
+    let Ok(en) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else { return out };
+    let Ok(col) = en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else { return out };
+    for i in 0..col.GetCount().unwrap_or(0) {
+        let Ok(dev) = col.Item(i) else { continue };
+        let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { continue };
+        let Ok(se) = mgr.GetSessionEnumerator() else { continue };
+        for j in 0..se.GetCount().unwrap_or(0) {
+            let Ok(c) = se.GetSession(j) else { continue };
+            if c.GetState().map_or(true, |st| st != AudioSessionStateActive) { continue; }
+            let Ok(c2) = c.cast::<IAudioSessionControl2>() else { continue };
+            let pid = c2.GetProcessId().unwrap_or(0);
+            if pid != 0 && !out.contains(&pid) { out.push(pid); }
+        }
+    }
+    out
+}
+
+/// A process's Store package family (None: not a packaged app, or not readable).
+fn package_of(pid: u32) -> Option<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS};
+    use windows_sys::Win32::Storage::Packaging::Appx::GetPackageFamilyName;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() { return None; }
+        let mut buf = [0u16; 256];
+        let mut n = buf.len() as u32;
+        let r = GetPackageFamilyName(h, &mut n, buf.as_mut_ptr());
+        CloseHandle(h);
+        // n counts the terminating zero
+        (r == ERROR_SUCCESS && n > 1 && n as usize <= buf.len()).then(|| String::from_utf16_lossy(&buf[..n as usize - 1]))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -191,5 +342,75 @@ mod tests {
         assert_eq!(SPOTIFY.volume_file, "vi_radio_spotify_volume.txt");
         assert_eq!(SPOTIFY.devices_file, "vi_radio_spotify_devices.txt");
         assert_eq!(active().key, "spotify");
+    }
+
+    #[test]
+    fn apps_logged_once_and_their_sound_a_moment_after_they_play() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let s = |id: &str, playing: bool| (id.to_string(), playing);
+        let mut a = Apps::new();
+        // first look: every app there, once
+        assert_eq!(a.step(&[s("Spotify.exe", false), s("Chrome", false)], t0),
+                   vec![AppEvent::New("Spotify.exe".into()), AppEvent::New("Chrome".into())]);
+        assert!(a.step(&[s("Spotify.exe", false), s("Chrome", false)], t0 + Duration::from_millis(250)).is_empty());
+        // Spotify plays: its sound looked at SOUND_LOOK later, once
+        let t1 = t0 + Duration::from_secs(10);
+        assert!(a.step(&[s("Spotify.exe", true)], t1).is_empty());
+        assert!(a.step(&[s("Spotify.exe", true)], t1 + Duration::from_millis(1999)).is_empty());
+        assert_eq!(a.step(&[s("Spotify.exe", true)], t1 + SOUND_LOOK), vec![AppEvent::Sound("Spotify.exe".into())]);
+        assert!(a.step(&[s("Spotify.exe", true)], t1 + Duration::from_secs(60)).is_empty());
+        // a new app that plays at once: named now, its sound later
+        let t2 = t0 + Duration::from_secs(100);
+        assert_eq!(a.step(&[s("Deezer.62021768415AF_q7m17pa7q8kj0!Deezer.Music", true)], t2),
+                   vec![AppEvent::New("Deezer.62021768415AF_q7m17pa7q8kj0!Deezer.Music".into())]);
+        assert_eq!(a.step(&[s("Deezer.62021768415AF_q7m17pa7q8kj0!Deezer.Music", true)], t2 + SOUND_LOOK),
+                   vec![AppEvent::Sound("Deezer.62021768415AF_q7m17pa7q8kj0!Deezer.Music".into())]);
+        // stopped before its sound is looked at (the station pauses a Spotify that played when the game started): nothing
+        // then, and looked at again the next time it plays
+        let mut b = Apps::new();
+        assert_eq!(b.step(&[s("Spotify.exe", true)], t0), vec![AppEvent::New("Spotify.exe".into())]);
+        assert!(b.step(&[s("Spotify.exe", false)], t0 + SOUND_LOOK).is_empty());
+        assert!(b.step(&[s("Spotify.exe", false)], t0 + Duration::from_secs(30)).is_empty());
+        let t3 = t0 + Duration::from_secs(40);
+        assert!(b.step(&[s("Spotify.exe", true)], t3).is_empty());
+        assert_eq!(b.step(&[s("Spotify.exe", true)], t3 + SOUND_LOOK), vec![AppEvent::Sound("Spotify.exe".into())]);
+        assert!(b.step(&[s("Spotify.exe", true)], t3 + Duration::from_secs(60)).is_empty());
+        // bounded: APPS_LINES in all, the last saying so, then nothing
+        let mut a = Apps::new();
+        let many: Vec<(String, bool)> = (0..40).map(|i| (format!("app{i}"), false)).collect();
+        let first = a.step(&many, t0);
+        assert_eq!(first.len(), APPS_LINES);
+        assert_eq!(first.last(), Some(&AppEvent::Full));
+        assert!(a.step(&[s("another", true)], t0 + Duration::from_secs(5)).is_empty());
+    }
+
+    /// cargo test --lib player::tests::apps_now -- --ignored --nocapture: the media sessions and the processes making
+    /// sound on this PC, as the log would show them (reads only).
+    #[test]
+    #[ignore]
+    fn apps_now() {
+        use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager as Manager;
+        unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED); }
+        let ss = Manager::RequestAsync().unwrap().join().unwrap().GetSessions().unwrap();
+        for i in 0..ss.Size().unwrap() {
+            let id = ss.GetAt(i).unwrap().SourceAppUserModelId().unwrap().to_string();
+            println!("session: {} ({}){}", shown(&id), kind(&id), if active().is_session(&id) { "; followed" } else { "" });
+            println!("  sound: {}", sounding(&id));
+        }
+        if ss.Size().unwrap() == 0 { println!("no media sessions; sound: {}", sounding("")); }
+        // the Store package lookup, on whatever packaged processes run (Windows' own shell hosts are packaged)
+        let pk: Vec<String> = processes().iter().filter_map(|p| package_of(p.pid).map(|f| format!("{} -> {f}", p.exe))).take(3).collect();
+        println!("packaged processes: {pk:?}");
+    }
+
+    #[test]
+    fn app_id_kinds() {
+        assert_eq!(kind("Spotify.exe"), "exe name");
+        assert_eq!(kind("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"), "Store app, package SpotifyAB.SpotifyMusic_zpdnekdrzrea0");
+        assert_eq!(kind("Chrome"), "app name");
+        assert_eq!(kind(r"{6D809377-6AF0-444B-8957-A3773F02200E}\VideoLAN\VLC\vlc.exe"), "path");
+        assert_eq!(kind(r"C:\Users\Bob\AppData\Local\App\app.exe"), "path");
+        assert_eq!(shown("Chrome"), "Chrome");
     }
 }
