@@ -54,6 +54,18 @@ static ARTIST_KEY: AtomicUsize = AtomicUsize::new(0);
 static TITLE_OBJ: AtomicUsize = AtomicUsize::new(0);
 static ARTIST_OBJ: AtomicUsize = AtomicUsize::new(0);
 static NAME_OBJ: AtomicUsize = AtomicUsize::new(0);
+/// Every app's name (player.rs PLAYERS order), setup::NAME_MAX apart, written once at install: a switch points our name
+/// object at another (one aligned pointer write), so a name the game may be reading is never rewritten.
+static NAMES: AtomicUsize = AtomicUsize::new(0);
+const _: () = assert!(crate::player::PLAYERS.len() * crate::setup::NAME_MAX <= 0x1000);
+
+/// The station follows app `i` of player.rs PLAYERS now (link.rs switch_to): our station name reads its name.
+pub fn show_name(i: usize) {
+    let (o, names) = (NAME_OBJ.load(Ordering::SeqCst), NAMES.load(Ordering::SeqCst));
+    if o == 0 || names == 0 || i >= crate::player::PLAYERS.len() { return; }
+    // SAFETY: o is our name object {vtable, char*} in our own page (install), 8-aligned; the game reads the char*
+    unsafe { (*((o + 8) as *const AtomicUsize)).store(names + i * crate::setup::NAME_MAX, Ordering::SeqCst); }
+}
 /// The template station's name key (its wheel row's text key; set by setup::install_row): see resolve_hook.
 pub static MODEL_NAME_KEY: AtomicU32 = AtomicU32::new(0);
 pub static TITLE_BUF: AtomicUsize = AtomicUsize::new(0);
@@ -242,6 +254,12 @@ pub unsafe fn install(image: usize, name_buf: usize) -> Result<(usize, usize, us
     ARTIST_KEY.store(joaat("vi_radio_song_artist") as usize, Ordering::SeqCst);
     TITLE_OBJ.store(tobj, Ordering::SeqCst); ARTIST_OBJ.store(aobj, Ordering::SeqCst); GEN.store(data + GEN_OFF, Ordering::SeqCst);
     NAME_OBJ.store(nobj, Ordering::SeqCst);
+    // the names a switch of app shows (player = auto); none: the station keeps the first app's name
+    let names = VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as usize;
+    if names != 0 {
+        for (i, p) in crate::player::PLAYERS.iter().enumerate() { crate::setup::write_name(names + i * crate::setup::NAME_MAX, p.name); }
+    }
+    NAMES.store(names, Ordering::SeqCst);
     // code: trampolines + thunks within rel32 reach of the image
     let page = hook::near_page(image).ok_or("no free page near the image")?;
     let mut at = page;

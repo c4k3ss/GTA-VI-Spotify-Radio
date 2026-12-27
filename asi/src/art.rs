@@ -39,6 +39,15 @@ impl Art {
         Art { on, key: String::new(), started: None, next: 0, last_err: String::new(), decoded: None }
     }
 
+    /// The station follows another app (link.rs switch_to): its song's cover is read anew, also when its song has the
+    /// same key as the last app's.
+    pub fn restart(&mut self) {
+        self.key.clear();
+        self.started = None;
+        self.next = 0;
+        self.decoded = None;
+    }
+
     /// A read is due now (the link loop wakes up for it). Only in the song's read window: a tick that never gets to
     /// tick() (Spotify closed) does not keep the loop awake after it.
     pub fn due(&self) -> bool {

@@ -225,18 +225,21 @@ impl Loud {
         let path = crate::our_dir().join("vi_radio_loudness.txt");
         let kept = std::fs::read_to_string(&path).map(|t| parse(&t)).unwrap_or_default();
         let mut on = on;
-        if !crate::player::active().local_files {
-            // an app with no local files of ours (player.rs): its songs are measured for the log only, never changed
-            on = false;
+        // decided for Spotify's local files also when the station starts with another app (player = auto may switch to
+        // Spotify later): an app with no local files of ours (player.rs) never has a song that is one (link.rs), so its
+        // songs are measured for the log only, never changed
+        let here = crate::player::active().local_files;
+        if !here {
             log(&format!("loud: {app}'s songs are measured for the log and play as {app} gives them", app = crate::player::name()));
-        } else if !on {
-            log("loud: normalize_local_files = false: local files play as Spotify gives them");
+        }
+        if !on {
+            if here { log("loud: normalize_local_files = false: local files play as Spotify gives them"); }
         } else {
             let prefs = spotify_prefs().unwrap_or_default();
             if prefs.lines().any(|l| l.trim() == "audio.normalize_v2=false") {
                 on = false;
-                log("loud: Spotify's loudness normalization is off: local files are left as they are too");
-            } else {
+                if here { log("loud: Spotify's loudness normalization is off: local files are left as they are too"); }
+            } else if here {
                 let level = prefs.lines().find_map(|l| l.trim().strip_prefix("audio.loudness.environment=")).unwrap_or("not set");
                 log(&format!("loud: local files go to {target:.1} LUFS ({} measured before, {} from their files; Spotify's \
                     volume level setting: {level})", kept.len(), kept.values().filter(|k| k.file).count()));
@@ -295,6 +298,20 @@ impl Loud {
             self.kept.insert(self.cur.clone(), Kept { lufs, secs, file: false });
             self.save();
         }
+    }
+
+    /// The station follows another app (link.rs switch_to): the last song's measurement ends, and no local-file gain stays
+    /// on the new app's sound until its first song is known (an app may show no title for a while).
+    pub fn switched(&mut self) {
+        self.finish();
+        self.cur.clear();
+        self.title.clear();
+        self.known = Some(false);
+        let mut st = state();
+        st.local = Some(false);
+        st.start_db = 0.0;
+        st.kept = false;
+        retarget(&st);
     }
 
     fn save(&self) {

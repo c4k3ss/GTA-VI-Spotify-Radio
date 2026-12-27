@@ -4,14 +4,15 @@
 //! controls (link.rs), the sound is captured from the app's processes (beat.rs) and put through the game (inject.rs),
 //! and the dance follows that sound.
 //!
-//! Spotify behaves exactly as in v0.3.x: the same matches, the same processes, the same files. Deezer and Spotifast
-//! are the next entries; `player = auto` keeps to Spotify until automatic picking is in, so they are picked by name
-//! only (`player = deezer`, `player = spotifast`). Apple Music comes next, then the automatic choice.
+//! Spotify behaves exactly as in v0.3.x: the same matches, the same processes, the same files.
 //!
-//! The active player is process-wide (an index into PLAYERS), set once at start-up from `player` in vi_radio.toml before
-//! the station's name is written (lib.rs); the link, beat and close threads all read it.
+//! The active player is process-wide (an index into PLAYERS). It is set at start-up from `player` in vi_radio.toml before
+//! the station's name is written (lib.rs); the link, beat and close threads all read it. With `player = auto` (the
+//! default) the station follows the app played last (Picker): the link thread switches it (link.rs switch_to), after
+//! the app it leaves has its volume back (inject.rs switch_player).
 use crate::log;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 /// Which processes make an app's sound: data in its entry, not code per app.
 pub enum Sound {
@@ -123,45 +124,181 @@ pub static APPLE_MUSIC: Player = Player {
     artist_album: true,
 };
 
-/// Every app the station can follow. `player = auto` takes the first (Spotify) for now; the others are picked by name
-/// while they are tested.
+/// Every app the station can follow. `player = auto` (the default) follows the one played last (Picker); an app named
+/// in vi_radio.toml is followed alone.
 pub static PLAYERS: [&Player; 4] = [&SPOTIFY, &DEEZER, &SPOTIFAST, &APPLE_MUSIC];
+/// The automatic choice's order where nothing else decides (indices into PLAYERS): Spotify, Spotifast, Apple Music,
+/// Deezer.
+const AUTO_ORDER: [usize; 4] = [0, 2, 3, 1];
 
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+/// +1 at each switch: a capture belongs to the app followed when it started (beat.rs).
+static GEN: AtomicU32 = AtomicU32::new(0);
+/// `player = auto`: the link thread may switch the app (Picker).
+static AUTO: AtomicBool = AtomicBool::new(false);
 
 /// The app the station follows.
-pub fn active() -> &'static Player { PLAYERS[ACTIVE.load(Ordering::Relaxed).min(PLAYERS.len() - 1)] }
+pub fn active() -> &'static Player { PLAYERS[index()] }
+/// Its index into PLAYERS.
+pub fn index() -> usize { ACTIVE.load(Ordering::SeqCst).min(PLAYERS.len() - 1) }
 /// Its name, for the log lines of the parts every app shares.
 pub fn name() -> &'static str { active().name }
+/// How many switches there have been (read it before active() to tie something to the app followed then).
+pub fn gen() -> u32 { GEN.load(Ordering::SeqCst) }
+/// `player = auto`: the station switches to the app played last.
+pub fn auto() -> bool { AUTO.load(Ordering::Relaxed) }
 
-/// Start-up (lib.rs), before the station's name is written: `player` in vi_radio.toml.
-pub fn init(toml: &str) {
-    let (i, msg) = choose(crate::update::setting(toml, "player").as_deref());
-    ACTIVE.store(i, Ordering::Relaxed);
-    log(&msg);
+/// The station follows another app from now on. inject.rs switch_player only: with the volume lock held and the feed
+/// off, once the app left has its volume back (or its record stays for later, inject.rs restore_parked).
+pub(crate) fn set_active(i: usize) {
+    ACTIVE.store(i.min(PLAYERS.len() - 1), Ordering::SeqCst);
+    GEN.fetch_add(1, Ordering::SeqCst);
 }
 
-/// `player = auto` or not set, `player = "spotify"`: (index into PLAYERS, the log line). A value that names no app
-/// here counts as auto. Spaces (setting() drops them), `_` and `-` don't count: `apple_music`, `Apple Music` and
+/// Start-up (lib.rs), before the station's name is written: `player` in vi_radio.toml. Auto starts with the first app of
+/// AUTO_ORDER that runs (Spotify if none does); the link thread's first look switches at once to one that plays.
+pub fn init(toml: &str) {
+    let (i, auto, msg) = choose(crate::update::setting(toml, "player").as_deref());
+    log(&msg);
+    let i = if auto {
+        let run = first_running(&processes());
+        log(&format!("player: auto starts with {}{}", PLAYERS[run.unwrap_or(i)].name,
+                     if run.is_some() { "" } else { " (none of the apps runs yet)" }));
+        run.unwrap_or(i)
+    } else { i };
+    ACTIVE.store(i, Ordering::SeqCst);
+    AUTO.store(auto, Ordering::Relaxed);
+}
+
+/// The first app of AUTO_ORDER that runs.
+fn first_running(procs: &[Proc]) -> Option<usize> { AUTO_ORDER.iter().copied().find(|&i| PLAYERS[i].root_in(procs).is_some()) }
+
+/// `player = auto` or not set, `player = "spotify"`: (index into PLAYERS, auto, the log line). A value that names no
+/// app here counts as auto. Spaces (setting() drops them), `_` and `-` don't count: `apple_music`, `Apple Music` and
 /// `apple-music` all name Apple Music.
-fn choose(v: Option<&str>) -> (usize, String) {
+fn choose(v: Option<&str>) -> (usize, bool, String) {
     let v: String = v.unwrap_or("").chars().filter(|c| *c != '_' && *c != '-').collect();
     let v = v.as_str();
     if let Some(i) = PLAYERS.iter().position(|p| p.key == v) {
-        return (i, format!("player: {} (player = {v} in vi_radio.toml)", PLAYERS[i].name));
+        return (i, false, format!("player: {} only (player = {v} in vi_radio.toml)", PLAYERS[i].name));
     }
-    // auto: the first app in PLAYERS; the others only by name for now (each until it has passed its test)
-    let i = 0;
-    let others: Vec<&str> = PLAYERS[1..].iter().map(|p| p.key).collect();
-    let auto = if others.is_empty() { format!("{}, the only app this version plays", PLAYERS[i].name) }
-               else { format!("{}; the others only by name for now: player = {}", PLAYERS[i].name, others.join(" | ")) };
+    let names: Vec<&str> = AUTO_ORDER.iter().map(|&i| PLAYERS[i].name).collect();
+    let auto = format!("the app played last: {}", names.join(", "));
     match v {
-        "" | "auto" => (i, format!("player: auto ({auto})")),
+        "" | "auto" => (0, true, format!("player: auto ({auto})")),
         _ => {
             let known: Vec<&str> = PLAYERS.iter().map(|p| p.key).collect();
-            (i, format!("player: `{v}` in vi_radio.toml is not an app this version knows ({}); auto ({auto})", known.join(", ")))
+            (0, true, format!("player: `{v}` in vi_radio.toml is not an app this version knows ({}); auto ({auto})", known.join(", ")))
         }
     }
+}
+
+// ---- player = auto: which app the station follows ----
+
+/// What the link thread saw of one app at a tick.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Seen {
+    /// in Windows' media controls now
+    pub present: bool,
+    /// its media session says Playing
+    pub playing: bool,
+    /// it says Paused, Stopped or Closed (Opened and Changing say neither: a song change)
+    pub stopped: bool,
+    /// its audio sessions have sound (inject.rs peak_of); only looked at for an app other than the followed one that
+    /// says Playing
+    pub sounding: bool,
+}
+
+/// Gone from the media controls this long at most, an app still counts as playing: Deezer leaves them for about a
+/// second at each song change (link.rs SESSION_GAP, the same 3 s).
+const GAP: Duration = Duration::from_secs(3);
+/// Another app must win for this long, at two looks or more, before the station switches to it.
+const CONFIRM: Duration = Duration::from_secs(1);
+
+/// `player = auto`: which app the station follows. The app started last wins. The followed one keeps the station while
+/// it plays (also through a short gap in the media controls); another takes it over by playing, heard on this PC, since
+/// later than the followed one started (or with the followed one not playing). For an app other than the followed one,
+/// "since" is when it was last heard starting: one that plays without being heard here for longer than GAP (a remote
+/// of another device, Spotify Connect) starts anew once its sound is here (playback moved back to it). An app that is
+/// paused or stopped never takes the station from a followed app that is still in the media controls (the station's own
+/// pause when the player tunes away must not hand it to another paused app). Once the followed app has been gone from
+/// them for longer than GAP (closed), the app playing, else the first open one of AUTO_ORDER, takes it at once (the plan:
+/// one app running is picked at once). Otherwise a switch needs the same winner for CONFIRM; the first look (game
+/// start, nothing lowered yet) switches at once.
+pub struct Picker {
+    since: [Option<Instant>; 4],      // playing (heard) since; cleared when paused or stopped, unheard or gone longer than GAP
+    seen_at: [Option<Instant>; 4],    // last seen playing or between songs
+    heard_at: [Option<Instant>; 4],   // last seen playing and heard (the followed app: playing)
+    present_at: [Option<Instant>; 4], // last seen in the media controls
+    started: Option<Instant>,         // the first look
+    pending: Option<(usize, Instant, u32)>,
+    first: bool,
+    other_live: bool,
+}
+
+impl Picker {
+    pub fn new() -> Self {
+        Picker { since: [None; 4], seen_at: [None; 4], heard_at: [None; 4], present_at: [None; 4], started: None, pending: None,
+                 first: true, other_live: false }
+    }
+
+    /// The app to switch to now, if any. `cur`: the followed app (index into PLAYERS).
+    pub fn decide(&mut self, now: Instant, seen: &[Seen; 4], cur: usize) -> Option<usize> {
+        let start = *self.started.get_or_insert(now);
+        let gone = |t: Option<Instant>| t.map_or(true, |t| now.saturating_duration_since(t) > GAP);
+        for (i, s) in seen.iter().enumerate() {
+            if s.present { self.present_at[i] = Some(now); }
+            // the followed app counts as heard while it plays (lowered, the meter can't tell it from silence)
+            if s.playing && (i == cur || s.sounding) {
+                self.since[i].get_or_insert(now);
+                self.seen_at[i] = Some(now);
+                self.heard_at[i] = Some(now);
+            } else if s.playing {
+                // playing, not heard here: its start ends after GAP of that
+                self.seen_at[i] = Some(now);
+                if gone(self.heard_at[i]) { self.since[i] = None; }
+            }
+            else if s.present && s.stopped { self.since[i] = None; }
+            else if s.present { self.seen_at[i] = Some(now); } // between songs: keeps when it started
+            else if gone(self.seen_at[i]) { self.since[i] = None; }
+        }
+        let since = self.since;
+        let live: [bool; 4] = std::array::from_fn(|i| since[i].is_some() && (i == cur || (seen[i].playing && seen[i].sounding)));
+        let rank = |i: usize| AUTO_ORDER.iter().position(|&k| k == i).unwrap_or(AUTO_ORDER.len());
+        // newest start; then the followed app; then AUTO_ORDER
+        let best = (0..4).filter(|&i| live[i]).max_by(|&a, &b| since[a].cmp(&since[b])
+            .then((a == cur).cmp(&(b == cur))).then(rank(b).cmp(&rank(a))));
+        self.other_live = (0..4).any(|i| i != cur && live[i]);
+        let first = std::mem::replace(&mut self.first, false);
+        let pick = best.filter(|&j| j != cur);
+        // the followed app gone from the media controls for longer than GAP (from the first look at the latest)
+        if !seen[cur].present && gone(self.present_at[cur].or(Some(start))) {
+            if let Some(j) = pick.or_else(|| AUTO_ORDER.iter().copied().find(|&i| i != cur && seen[i].present)) {
+                self.pending = None;
+                return Some(j);
+            }
+        }
+        let Some(j) = pick else { self.pending = None; return None };
+        if first { self.pending = None; return Some(j); }
+        match self.pending {
+            Some((k, t0, n)) if k == j => {
+                if n + 1 >= 2 && now.saturating_duration_since(t0) >= CONFIRM { self.pending = None; return Some(j); }
+                self.pending = Some((k, t0, n + 1));
+            }
+            _ => self.pending = Some((j, now, 1)),
+        }
+        None
+    }
+
+    /// At the last look another app played and was heard: the station does not resume the followed one meanwhile (it
+    /// would win back the station by starting anew).
+    pub fn other_live(&self) -> bool { self.other_live }
+
+    /// The station has switched (link.rs): nothing pending.
+    pub fn switched(&mut self) { self.pending = None; self.other_live = false; }
+
+    /// When app `i` started playing (heard), as the picker counts it (for the log).
+    pub fn since(&self, i: usize) -> Option<Instant> { self.since.get(i).copied().flatten() }
 }
 
 /// One process: id, parent's id, exe name.
@@ -437,28 +574,217 @@ mod tests {
     #[test]
     fn setting() {
         let pick = |toml: &str| choose(crate::update::setting(toml, "player").as_deref());
-        assert_eq!(pick("").0, 0);
-        assert_eq!(pick("").1, "player: auto (Spotify; the others only by name for now: player = deezer | spotifast | applemusic)");
-        assert!(pick("player = auto").1.starts_with("player: auto"));
+        assert_eq!((pick("").0, pick("").1), (0, true));
+        assert_eq!(pick("").2, "player: auto (the app played last: Spotify, Spotifast, Apple Music, Deezer)");
+        assert!(pick("player = auto").1 && pick("player = auto").2.starts_with("player: auto"));
         // bare, quoted (as the roadmap writes it), any case and spacing, comments: Spotify by name
         for t in ["player = spotify", "player = \"spotify\"", "player='Spotify'", "  PLAYER=SPOTIFY # mine"] {
-            assert_eq!(pick(t), (0, "player: Spotify (player = spotify in vi_radio.toml)".to_string()), "{t}");
+            assert_eq!(pick(t), (0, false, "player: Spotify only (player = spotify in vi_radio.toml)".to_string()), "{t}");
         }
         // Deezer by name only
         for t in ["player = deezer", "player = \"deezer\"", "PLAYER = Deezer # testing"] {
-            assert_eq!(pick(t), (1, "player: Deezer (player = deezer in vi_radio.toml)".to_string()), "{t}");
+            assert_eq!(pick(t), (1, false, "player: Deezer only (player = deezer in vi_radio.toml)".to_string()), "{t}");
         }
-        assert_eq!(pick("player = spotifast"), (2, "player: Spotifast (player = spotifast in vi_radio.toml)".to_string()));
+        assert_eq!(pick("player = spotifast"), (2, false, "player: Spotifast only (player = spotifast in vi_radio.toml)".to_string()));
         // an app this version does not have: auto, and the log says so
-        let (i, msg) = pick("player = \"tidal\"");
-        assert_eq!(i, 0);
-        assert!(msg.contains("`tidal`") && msg.contains("(spotify, deezer, spotifast, applemusic)") && msg.contains("auto (Spotify"), "{msg}");
+        let (i, auto, msg) = pick("player = \"tidal\"");
+        assert_eq!((i, auto), (0, true));
+        assert!(msg.contains("`tidal`") && msg.contains("(spotify, deezer, spotifast, applemusic)") && msg.contains("auto (the app played last"), "{msg}");
         // Apple Music, however it is written
         for t in ["player = applemusic", "player = apple_music", "player = \"Apple Music\"", "player = apple-music", "PLAYER='Apple_Music'"] {
-            assert_eq!(pick(t), (3, "player: Apple Music (player = applemusic in vi_radio.toml)".to_string()), "{t}");
+            assert_eq!(pick(t), (3, false, "player: Apple Music only (player = applemusic in vi_radio.toml)".to_string()), "{t}");
         }
-        assert_eq!(pick("# player = spotify").1, pick("").1);
+        assert_eq!(pick("# player = spotify").2, pick("").2);
         assert_eq!(pick("player = deezer\nplayer = spotify").0, 0);
+    }
+
+    // Picker: indices into PLAYERS (0 Spotify, 1 Deezer, 2 Spotifast, 3 Apple Music)
+    fn seen(v: &[(usize, &str)]) -> [Seen; 4] {
+        let mut s = [Seen::default(); 4];
+        for &(i, what) in v {
+            s[i] = match what {
+                "playing" => Seen { present: true, playing: true, stopped: false, sounding: true },
+                "unheard" => Seen { present: true, playing: true, stopped: false, sounding: false },
+                "paused" => Seen { present: true, playing: false, stopped: true, sounding: false },
+                "changing" => Seen { present: true, playing: false, stopped: false, sounding: false },
+                _ => unreachable!(),
+            };
+        }
+        s
+    }
+    fn at(t0: Instant, ms: u64) -> Instant { t0 + Duration::from_millis(ms) }
+
+    #[test]
+    fn picker_first_look_switches_at_once_to_the_one_playing() {
+        let t0 = Instant::now();
+        let mut p = Picker::new();
+        assert_eq!(p.decide(t0, &seen(&[(0, "paused"), (1, "playing")]), 0), Some(1));
+        // both playing at the first look: the followed one keeps it
+        let mut p = Picker::new();
+        assert_eq!(p.decide(t0, &seen(&[(0, "playing"), (1, "playing")]), 0), None);
+        assert!(p.other_live());
+        assert_eq!(p.decide(at(t0, 5000), &seen(&[(0, "playing"), (1, "playing")]), 0), None);
+        // nothing plays: stay
+        let mut p = Picker::new();
+        assert_eq!(p.decide(t0, &seen(&[(0, "paused"), (1, "paused"), (3, "changing")]), 0), None);
+    }
+
+    #[test]
+    fn picker_another_app_started_later_takes_over_after_a_second() {
+        let t0 = Instant::now();
+        let mut p = Picker::new();
+        assert_eq!(p.decide(t0, &seen(&[(0, "playing")]), 0), None);
+        let both = seen(&[(0, "playing"), (1, "playing")]);
+        assert_eq!(p.decide(at(t0, 10_000), &both, 0), None); // first win
+        assert_eq!(p.decide(at(t0, 10_250), &both, 0), None); // two looks, not a second yet
+        assert_eq!(p.decide(at(t0, 10_750), &both, 0), None);
+        assert_eq!(p.decide(at(t0, 11_000), &both, 0), Some(1));
+        // and back: Spotify paused by the switch, then played again
+        p.switched();
+        assert_eq!(p.decide(at(t0, 11_250), &seen(&[(0, "paused"), (1, "playing")]), 1), None);
+        assert!(!p.other_live());
+        let back = seen(&[(0, "playing"), (1, "playing")]);
+        assert_eq!(p.decide(at(t0, 20_000), &back, 1), None);
+        assert!(p.other_live());
+        assert_eq!(p.decide(at(t0, 21_000), &back, 1), Some(0));
+    }
+
+    #[test]
+    fn picker_one_look_is_not_a_switch() {
+        let t0 = Instant::now();
+        let mut p = Picker::new();
+        assert_eq!(p.decide(t0, &seen(&[(0, "playing")]), 0), None);
+        assert_eq!(p.decide(at(t0, 10_000), &seen(&[(0, "playing"), (1, "playing")]), 0), None);
+        // the second look, a second after the first: switch
+        assert_eq!(p.decide(at(t0, 11_000), &seen(&[(0, "playing"), (1, "playing")]), 0), Some(1));
+        let mut p = Picker::new();
+        assert_eq!(p.decide(t0, &seen(&[(0, "playing")]), 0), None);
+        assert_eq!(p.decide(at(t0, 10_000), &seen(&[(0, "playing"), (1, "playing")]), 0), None);
+        // the winner stops for a look: the wait starts again
+        assert_eq!(p.decide(at(t0, 10_500), &seen(&[(0, "playing"), (1, "paused")]), 0), None);
+        assert_eq!(p.decide(at(t0, 11_000), &seen(&[(0, "playing"), (1, "playing")]), 0), None);
+        assert_eq!(p.decide(at(t0, 11_500), &seen(&[(0, "playing"), (1, "playing")]), 0), None);
+        assert_eq!(p.decide(at(t0, 12_000), &seen(&[(0, "playing"), (1, "playing")]), 0), Some(1));
+    }
+
+    #[test]
+    fn picker_an_app_not_heard_does_not_take_over() {
+        // Playing in the media controls but no sound on this PC (a remote of another device, a stalled stream)
+        let t0 = Instant::now();
+        let mut p = Picker::new();
+        assert_eq!(p.decide(t0, &seen(&[(0, "playing")]), 0), None);
+        for ms in [5000, 5250, 6000, 9000] {
+            assert_eq!(p.decide(at(t0, ms), &seen(&[(0, "playing"), (1, "unheard")]), 0), None);
+            assert!(!p.other_live());
+        }
+        // the followed app counts without being heard (lowered, it may be all but silent)
+        let mut p = Picker::new();
+        assert_eq!(p.decide(t0, &seen(&[(0, "unheard"), (1, "paused")]), 0), None);
+    }
+
+    #[test]
+    fn picker_paused_apps_never_take_the_station() {
+        // the station paused Spotify (the player tuned away); Deezer is open but paused
+        let t0 = Instant::now();
+        let mut p = Picker::new();
+        assert_eq!(p.decide(t0, &seen(&[(0, "playing"), (1, "paused")]), 0), None);
+        for ms in [1000, 2000, 5000, 60_000] {
+            assert_eq!(p.decide(at(t0, ms), &seen(&[(0, "paused"), (1, "paused")]), 0), None);
+        }
+        // until it plays
+        assert_eq!(p.decide(at(t0, 90_000), &seen(&[(0, "paused"), (1, "playing")]), 0), None);
+        assert_eq!(p.decide(at(t0, 91_000), &seen(&[(0, "paused"), (1, "playing")]), 0), Some(1));
+    }
+
+    #[test]
+    fn picker_a_followed_app_gone_hands_the_station_to_an_open_one() {
+        let t0 = Instant::now();
+        let mut p = Picker::new();
+        assert_eq!(p.decide(t0, &seen(&[(0, "paused"), (1, "paused")]), 0), None);
+        // Spotify closed: within the gap nothing happens (Deezer leaves the media controls for a second at song changes)
+        assert_eq!(p.decide(at(t0, 1000), &seen(&[(1, "paused")]), 0), None);
+        assert_eq!(p.decide(at(t0, 3000), &seen(&[(1, "paused")]), 0), None);
+        // past it, the open app at once, playing or not
+        assert_eq!(p.decide(at(t0, 3250), &seen(&[(1, "paused")]), 0), Some(1));
+        // the one playing first, else AUTO_ORDER (Spotifast before Deezer)
+        let mut p = Picker::new();
+        assert_eq!(p.decide(t0, &seen(&[(0, "paused"), (1, "paused"), (2, "paused")]), 0), None);
+        assert_eq!(p.decide(at(t0, 4000), &seen(&[(1, "paused"), (2, "paused")]), 0), Some(2));
+        let mut p = Picker::new();
+        assert_eq!(p.decide(t0, &seen(&[(0, "paused"), (1, "paused"), (2, "paused")]), 0), None);
+        assert_eq!(p.decide(at(t0, 4000), &seen(&[(1, "playing"), (2, "paused")]), 0), Some(1));
+        // not in the media controls at the first look (Spotify running, its session not there yet): the gap from then
+        let mut p = Picker::new();
+        assert_eq!(p.decide(t0, &seen(&[(3, "paused")]), 0), None);
+        assert_eq!(p.decide(at(t0, 3500), &seen(&[(3, "paused")]), 0), Some(3));
+        // nothing open: stay
+        let mut p = Picker::new();
+        assert_eq!(p.decide(t0, &seen(&[]), 0), None);
+        assert_eq!(p.decide(at(t0, 10_000), &seen(&[]), 0), None);
+    }
+
+    #[test]
+    fn picker_an_app_playing_elsewhere_does_not_take_the_station() {
+        // Spotifast with Spotify open plays through Spotify (measured 2026-12-27): its session shows Spotify's song as
+        // playing, without a stream or sound of its own
+        let t0 = Instant::now();
+        let mut p = Picker::new();
+        for ms in [0, 1000, 2000, 5000, 60_000] {
+            assert_eq!(p.decide(at(t0, ms), &seen(&[(0, "playing"), (2, "unheard")]), 0), None);
+        }
+        // a remote (playing on another device) whose sound comes here after GAP unheard starts anew
+        let mut p = Picker::new();
+        assert_eq!(p.decide(t0, &seen(&[(1, "playing"), (0, "playing")]), 1), None); // both heard at the first look
+        for ms in [1000, 2000, 3000, 3500] {
+            assert_eq!(p.decide(at(t0, ms), &seen(&[(1, "playing"), (0, "unheard")]), 1), None);
+        }
+        assert_eq!(p.decide(at(t0, 10_000), &seen(&[(1, "playing"), (0, "playing")]), 1), None);
+        assert_eq!(p.decide(at(t0, 11_000), &seen(&[(1, "playing"), (0, "playing")]), 1), Some(0));
+        // an app heard all along but started before the followed one: no
+        let mut p = Picker::new();
+        assert_eq!(p.decide(t0, &seen(&[(0, "paused"), (1, "playing")]), 0), Some(1));
+        p.switched();
+        assert_eq!(p.decide(at(t0, 1000), &seen(&[(0, "playing"), (1, "playing")]), 1), None); // Spotify started later: yes
+        assert_eq!(p.decide(at(t0, 2000), &seen(&[(0, "playing"), (1, "playing")]), 1), Some(0));
+        p.switched();
+        // Deezer, heard all along (not paused: not the station's), keeps its old start: no flapping back
+        for ms in [2250, 3000, 5000, 9000] {
+            assert_eq!(p.decide(at(t0, ms), &seen(&[(0, "playing"), (1, "playing")]), 0), None);
+        }
+    }
+
+    #[test]
+    fn picker_keeps_the_app_through_a_song_change() {
+        // Deezer followed, gone from the media controls for a second at a song change; Spotify open
+        let t0 = Instant::now();
+        let mut p = Picker::new();
+        assert_eq!(p.decide(t0, &seen(&[(1, "playing"), (0, "paused")]), 1), None);
+        // Spotify started earlier than Deezer and playing all along on the PC: older, so no
+        let mut p2 = Picker::new();
+        assert_eq!(p2.decide(t0, &seen(&[(1, "playing"), (0, "playing")]), 1), None);
+        for ms in [1000, 1250, 1500, 1750, 2000, 2500, 3000] {
+            assert_eq!(p.decide(at(t0, ms), &seen(&[(0, "paused")]), 1), None);
+            assert_eq!(p2.decide(at(t0, ms), &seen(&[(0, "playing")]), 1), None);
+        }
+        // back, between songs for a look, then playing
+        assert_eq!(p2.decide(at(t0, 3250), &seen(&[(1, "changing"), (0, "playing")]), 1), None);
+        assert_eq!(p2.decide(at(t0, 3500), &seen(&[(1, "playing"), (0, "playing")]), 1), None);
+        assert_eq!(p2.decide(at(t0, 9000), &seen(&[(1, "playing"), (0, "playing")]), 1), None);
+        // gone for longer than the gap: closed, so Spotify (playing, heard) takes the station at once
+        for ms in [10_000, 11_000, 12_000] {
+            assert_eq!(p2.decide(at(t0, ms), &seen(&[(0, "playing")]), 1), None);
+        }
+        assert_eq!(p2.decide(at(t0, 13_000), &seen(&[(0, "playing")]), 1), Some(0));
+    }
+
+    #[test]
+    fn picker_ties_go_to_the_auto_order() {
+        // the followed app paused at the first look, Deezer and Spotifast both playing: Spotifast comes first
+        let t0 = Instant::now();
+        let mut p = Picker::new();
+        assert_eq!(p.decide(t0, &seen(&[(0, "paused"), (1, "playing"), (2, "playing")]), 0), Some(2));
+        let mut p = Picker::new();
+        assert_eq!(p.decide(t0, &seen(&[(0, "paused"), (1, "playing"), (3, "playing")]), 0), Some(3));
     }
 
     #[test]
@@ -700,6 +1026,58 @@ mod tests {
 
     /// cargo test --lib player::tests::app_seen_and_heard -- --ignored --nocapture, outside the game, with the app open
     /// and playing a song; VI_RADIO_PLAYER=deezer for Deezer (Spotify if not set): the media session the station would
+    /// Live, while someone plays and pauses apps: four times a second, every app's state in the media controls and the
+    /// sound level of its sessions (inject.rs peak_of), and what player = auto makes of it (starting with Spotify,
+    /// nothing is paused or lowered). VI_RADIO_SECS sets how long (default 60).
+    /// cargo test --lib heard_and_picked -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn heard_and_picked() {
+        use windows::Media::Control::{GlobalSystemMediaTransportControlsSessionManager as Manager,
+                                      GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status};
+        unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED); }
+        let secs: u64 = std::env::var("VI_RADIO_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(60);
+        let mgr = Manager::RequestAsync().unwrap().join().unwrap();
+        let (mut p, mut cur, t0) = (Picker::new(), 0usize, Instant::now());
+        for n in 0..secs * 4 {
+            let mut seen = [Seen::default(); 4];
+            let mut what: [String; 4] = std::array::from_fn(|_| String::from("-"));
+            let sessions = mgr.GetSessions().unwrap();
+            for i in 0..sessions.Size().unwrap() {
+                let s = sessions.GetAt(i).unwrap();
+                let Ok(id) = s.SourceAppUserModelId() else { continue };
+                let Some(k) = PLAYERS.iter().position(|p| p.is_session(&id.to_string())) else { continue };
+                if seen[k].present { continue; }
+                let st = s.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).map(|s| s.0).unwrap_or(-1);
+                seen[k] = Seen { present: true, playing: st == Status::Playing.0,
+                                 stopped: [Status::Paused.0, Status::Stopped.0, Status::Closed.0].contains(&st), sounding: false };
+                what[k] = format!("st {st}");
+                if n % 4 == 0 {
+                    if let Ok(t) = s.TryGetMediaPropertiesAsync().and_then(|o| o.join()).and_then(|p| p.Title()) {
+                        let t: String = t.to_string().chars().take(24).collect();
+                        what[k] = format!("{} \"{t}\"", what[k]);
+                    }
+                }
+            }
+            for k in 0..4 {
+                let t = Instant::now();
+                let (peak, active) = unsafe { crate::inject::level_of(PLAYERS[k]) };
+                let ms = t.elapsed().as_secs_f64() * 1000.0;
+                seen[k].sounding = seen[k].playing && peak > crate::inject::SOUNDING_PEAK;
+                if seen[k].present || peak > 0.0 || active {
+                    what[k] = format!("{} peak {peak:.1e}{} ({ms:.0} ms)", what[k], if active { " active" } else { "" });
+                }
+            }
+            let pick = p.decide(Instant::now(), &seen, cur);
+            if n % 4 == 0 || pick.is_some() {
+                let line: Vec<String> = (0..4).map(|k| format!("{}{}: {}", if k == cur { "*" } else { "" }, PLAYERS[k].key, what[k])).collect();
+                println!("{:6.2}s  {}{}", t0.elapsed().as_secs_f64(), line.join(" | "), if p.other_live() { "  (other live)" } else { "" });
+            }
+            if let Some(j) = pick { println!("        -> {}", PLAYERS[j].name); p.switched(); cur = j; }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+
     /// follow, the processes its sound comes from and their audio sessions (volumes only read), and that sound captured (a
     /// tempo found in it means real music arrived). From PR #16 (SrCapuchino).
     #[test]

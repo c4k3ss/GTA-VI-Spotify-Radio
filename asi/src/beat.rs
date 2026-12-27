@@ -59,6 +59,8 @@ static THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 /// Spotify (it would be heard nowhere); it is heard from the desktop instead.
 static DEAD: AtomicBool = AtomicBool::new(false);
 static CAPTURE_READY: AtomicBool = AtomicBool::new(false);
+/// The switch count (player::gen) the live capture was started at: it captures that app.
+static CAPTURE_GEN: AtomicU32 = AtomicU32::new(0);
 // An activation may finish after our 30s wait expires. Its callback owns the event and keeps unload blocked.
 static ACTIVATIONS: AtomicU32 = AtomicU32::new(0);
 // Once an activation is abandoned or finalized off-thread, COM cleanup may still execute DLL code after a count
@@ -67,7 +69,11 @@ static UNLOAD_BLOCKED: AtomicBool = AtomicBool::new(false);
 /// Panics in the capture (lib.rs log_panics) restarted with a fresh tracker before it stops for good.
 const RESTARTS: u32 = 3;
 
-pub fn available() -> bool { CAPTURE_READY.load(Ordering::SeqCst) && !DEAD.load(Ordering::SeqCst) }
+/// A capture of the app followed now is live (one started for the app before a switch does not count: link.rs lowers
+/// nothing, so no gain is applied to an app that is not captured).
+pub fn available() -> bool {
+    CAPTURE_READY.load(Ordering::SeqCst) && CAPTURE_GEN.load(Ordering::SeqCst) == crate::player::gen() && !DEAD.load(Ordering::SeqCst)
+}
 
 struct CaptureReady<'a>(&'a AtomicBool);
 impl<'a> CaptureReady<'a> {
@@ -140,10 +146,12 @@ pub fn stop() -> bool {
 
 pub fn running() -> bool { !can_unload() || THREAD.try_lock().map(|t| t.is_some()).unwrap_or(true) }
 
-fn nap(ms: u64) -> bool {
+/// Wait `ms`, cut short by a switch of the app (player::gen no longer `gen`). false = stop.
+fn nap(ms: u64, gen: u32) -> bool {
     let t0 = Instant::now();
     while t0.elapsed() < Duration::from_millis(ms) {
         if STOP.load(Ordering::SeqCst) { return false; }
+        if crate::player::gen() != gen { break; }
         std::thread::sleep(Duration::from_millis(50));
     }
     !STOP.load(Ordering::SeqCst)
@@ -156,20 +164,30 @@ fn run() {
     let mut last_err = String::new();
     let mut announced = 0u32;
     let mut restarts = 0u32;
+    let mut last_gen = crate::player::gen();
     while !STOP.load(Ordering::SeqCst) {
+        // the switch count before the app: a switch after this read only makes the capture below end at once
+        let gen = crate::player::gen();
+        if gen != last_gen {
+            // another app: a new tempo tracker, and its "not running" / "capturing" said anew
+            last_gen = gen;
+            dsp = Dsp::new();
+            announced = 0;
+            last_err.clear();
+        }
         let Some(pid) = crate::player::active().root() else {
             if announced != 1 { log(&format!("beat: {app} is not running; waiting", app = crate::player::name())); announced = 1; }
-            if !nap(2000) { break; }
+            if !nap(2000, gen) { break; }
             continue;
         };
         if announced != pid { log(&format!("beat: capturing {app}'s audio (process tree of pid {pid})", app = crate::player::name())); announced = pid; }
         // a panic in here (logged by the hook) drops the capture's COM objects on the way out; the tracker it left
         // half-updated is replaced
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { capture(pid, &mut dsp) })) {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { capture(pid, gen, &mut dsp) })) {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
                 if e != last_err { log(&format!("beat: capture error: {e}")); last_err = e; }
-                if !nap(2000) { break; }
+                if !nap(2000, gen) { break; }
             }
             Err(_) => {
                 restarts += 1;
@@ -181,7 +199,7 @@ fn run() {
                 }
                 log(&format!("beat: capture restarted after the bug above ({restarts} of {RESTARTS})"));
                 dsp = Dsp::new();
-                if !nap(1000) { break; }
+                if !nap(1000, gen) { break; }
             }
         }
     }
@@ -234,12 +252,13 @@ impl IAgileObject_Impl for Done_Impl {}
 struct BlobVariant { vt: u16, r1: u16, r2: u16, r3: u16, cb: u32, _pad: u32, p: *const u8 }
 
 /// Capture until Spotify exits, an error happens or stop() is called.
-unsafe fn capture(pid: u32, dsp: &mut Dsp) -> Result<(), String> {
+/// `gen`: the switch count the app was taken at (player::gen); the capture ends when it changes.
+unsafe fn capture(pid: u32, gen: u32, dsp: &mut Dsp) -> Result<(), String> {
     let proc_h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
     if proc_h.is_null() { return Err(format!("OpenProcess({pid}) failed")); }
     let ev = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
     let _close = Handles([ev, proc_h]); // also when a panic leaves capture_with (run restarts the capture)
-    capture_with(pid, proc_h as usize, ev as usize, dsp)
+    capture_with(pid, gen, proc_h as usize, ev as usize, dsp)
 }
 
 /// Closes capture()'s handles on every way out of it.
@@ -509,7 +528,7 @@ unsafe fn init_capture(client: &IAudioClient, f: &WAVEFORMATEXTENSIBLE, session:
 /// A refused own session or 7.1 layout was logged (once per game).
 static INIT_SAID: AtomicBool = AtomicBool::new(false);
 
-unsafe fn capture_with(pid: u32, proc_h: usize, ev: usize, dsp: &mut Dsp) -> Result<(), String> {
+unsafe fn capture_with(pid: u32, gen: u32, proc_h: usize, ev: usize, dsp: &mut Dsp) -> Result<(), String> {
     if ev == 0 { return Err("CreateEvent failed".into()); }
     // 7.1 in our own session, then 7.1 in the game's, then stereo the same way (stereo is what every version before
     // v0.3.3-rc.2 asked for; neither refusal has been seen). A client whose Initialize failed is not reused.
@@ -534,6 +553,7 @@ unsafe fn capture_with(pid: u32, proc_h: usize, ev: usize, dsp: &mut Dsp) -> Res
     client.SetEventHandle(HANDLE(ev as *mut _)).map_err(|e| format!("SetEventHandle: {e}"))?;
     let cap: IAudioCaptureClient = client.GetService().map_err(|e| format!("GetService: {e}"))?;
     client.Start().map_err(|e| format!("Start: {e}"))?;
+    CAPTURE_GEN.store(gen, Ordering::SeqCst); // before ready: available() never pairs ready with an older app's count
     let _ready = CaptureReady::new(&CAPTURE_READY); // cleared on errors, normal exit and panic
     let mut res = Ok(());
     let mut mono: Vec<f32> = Vec::with_capacity(4096);
@@ -542,6 +562,7 @@ unsafe fn capture_with(pid: u32, proc_h: usize, ev: usize, dsp: &mut Dsp) -> Res
     let mut levels = ChannelLevels::new(ch);
     let mut center_said = false;
     while !STOP.load(Ordering::SeqCst) {
+        if crate::player::gen() != gen { log("beat: the station follows another app now; this capture ends"); break; }
         if WaitForSingleObject(proc_h as _, 0) == WAIT_OBJECT_0 { log(&format!("beat: {app} exited", app = crate::player::name())); break; }
         WaitForSingleObject(ev as _, 100);
         loop {
@@ -563,7 +584,8 @@ unsafe fn capture_with(pid: u32, proc_h: usize, ev: usize, dsp: &mut Dsp) -> Res
             } else {
                 let s = std::slice::from_raw_parts(data as *const f32, frames as usize * ch);
                 center = front_pair(s, ch, &mut stereo);
-                level_line = levels.push(s, comp);
+                // not the audio of the ramp that push drops (a switch lowers an app that plays: x10000 of it is no level)
+                if !crate::inject::holding(now) { level_line = levels.push(s, comp); }
                 mono.extend(stereo.chunks_exact(2).map(|c| (c[0] * 0.5 + c[1] * 0.5) * comp));
                 around_line = around.push(Some(&stereo), frames as usize, comp, crate::inject::volume_gen());
                 crate::inject::push(Some(&stereo), frames as usize, now);

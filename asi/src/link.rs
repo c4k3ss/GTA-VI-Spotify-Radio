@@ -139,6 +139,10 @@ struct Link {
     art: crate::art::Art,           // the album cover as the wheel icon (vi_radio.toml album_art, default off)
     diag: crate::diag::Diag,        // issue #11's diagnostics (logging only)
     apps: crate::player::Apps,      // the apps in the media controls and what makes their sound (logging only)
+    picker: crate::player::Picker,  // player = auto: which app the station follows
+    peaks: [f32; 4],                // the apps' sound level at the last look (inject.rs peak_of; player = auto)
+    peaks_at: Option<Instant>,
+    held_told: bool,                // the log said the followed app is not resumed while another plays
 }
 
 /// How long a song with no track number is looked for in Spotify's bar as a local file.
@@ -181,7 +185,8 @@ fn run() {
                        last_carrier: f32::NAN.to_bits(), last_sid: 0x10000, pause_on_start: true, continuous: false, start_check: None,
                        was_playing: false, session: false, session_at: None, no_session_told: false, no_session_since: None, loud, local: None, local_until: None,
                        art: crate::art::Art::new(toml_bool(&toml, "album_art").unwrap_or(false)), diag: crate::diag::Diag::new(),
-                       apps: crate::player::Apps::new() };
+                       apps: crate::player::Apps::new(), picker: crate::player::Picker::new(), peaks: [0.0; 4], peaks_at: None,
+                       held_told: false };
     // local files measured before they play (only an app with a local-file index of ours, player.rs)
     if l.loud.is_on() && crate::player::active().local_files { crate::files::start(l.loud.file_keys()); }
     l.pause_on_start = toml_bool(&toml, "pause_on_start").unwrap_or(true);
@@ -354,6 +359,106 @@ impl Link {
         }
     }
 
+    /// player = auto: the app to switch to now, if any (player.rs Picker), from the apps' play states in Windows' media
+    /// controls; whether another app that says Playing is heard is read at most every 0.5 s (inject.rs peak_of).
+    fn pick(&mut self, found: &[Option<Session>; 4]) -> Option<usize> {
+        use crate::player::{Seen, PLAYERS};
+        let cur = crate::player::index();
+        let mut seen = [Seen::default(); 4];
+        let mut states = [None; 4];
+        for (i, s) in found.iter().enumerate() {
+            let Some(s) = s else { continue };
+            let Ok(st) = s.GetPlaybackInfo().and_then(|p| p.PlaybackStatus()) else { continue };
+            states[i] = Some(st);
+            seen[i] = Seen { present: true, playing: st == Status::Playing,
+                             stopped: st == Status::Paused || st == Status::Stopped || st == Status::Closed, sounding: false };
+        }
+        let others = (0..PLAYERS.len()).any(|i| i != cur && seen[i].playing);
+        if others && self.peaks_at.map_or(true, |t| t.elapsed() >= Duration::from_millis(500)) {
+            self.peaks_at = Some(Instant::now());
+            for i in 0..PLAYERS.len() {
+                self.peaks[i] = if i != cur && seen[i].playing { unsafe { crate::inject::peak_of(PLAYERS[i]) } } else { 0.0 };
+            }
+        }
+        for i in 0..PLAYERS.len() { seen[i].sounding = i != cur && seen[i].playing && self.peaks[i] > crate::inject::SOUNDING_PEAK; }
+        let now = Instant::now();
+        let new = self.picker.decide(now, &seen, cur)?;
+        // what decided it, for the log: each app's state, sound level (another app's, if playing) and start
+        let what: Vec<String> = (0..PLAYERS.len()).filter(|&i| states[i].is_some() || i == cur).map(|i| {
+            let st = states[i].map_or("not in the media controls", status_name);
+            let peak = if i != cur && seen[i].playing { format!(", peak {:.1e}", self.peaks[i]) } else { String::new() };
+            let since = self.picker.since(i).map_or(String::new(), |t| format!(", playing {:.1} s", now.saturating_duration_since(t).as_secs_f32()));
+            format!("{}{} {st}{peak}{since}", if i == cur { "*" } else { "" }, PLAYERS[i].name)
+        }).collect();
+        log(&format!("player: {}", what.join("; ")));
+        Some(new)
+    }
+
+    /// player = auto: the station follows app `new` from now on (`old`: the followed app's media session). The feed
+    /// stops first. The app left is paused if it played for the station and is heard on this PC (one playing on another
+    /// device, which it only controls, is left alone), and gets its volume back (after its last sound, if it was
+    /// lowered). Then the new app, its name and logo. Its capture starts on the beat thread, and it is lowered only once
+    /// that capture is live (beat::available), by a later tick.
+    fn switch_to(&mut self, new: usize, old: Option<&Session>) {
+        let from = crate::player::active();
+        let to = crate::player::PLAYERS[new];
+        log(&format!("player: {} -> {} (the app played last)", from.name, to.name));
+        crate::inject::feed_off();
+        let mut paused = false;
+        // an app that only shows the song (Spotifast with Spotify open plays through Spotify; Spotify playing on another
+        // device) has no stream of its own here (measured 2026-12-27) and is left as it is: pausing it would pause the
+        // music where it plays
+        if self.ours_playing && self.last_playing {
+            if let Some(s) = old {
+                // a stream of its own running on this PC, or sound: lowered, it may be all but silent between songs
+                let (peak, active) = unsafe { crate::inject::level_of(from) };
+                if active || peak > crate::inject::SOUNDING_PEAK {
+                    match s.TryPauseAsync().and_then(|op| op.join()) {
+                        Ok(true) => { paused = true; log(&format!("link: {} paused (the station follows {} now)", from.name, to.name)); }
+                        Ok(false) => log(&format!("link: {} refused to pause", from.name)),
+                        Err(e) => log(&format!("link: pausing {} failed: {e}", from.name)),
+                    }
+                } else {
+                    log(&format!("link: {} is not heard on this PC (playing on another device or through another app?): left as it is", from.name));
+                }
+            }
+        }
+        // its last sound would be heard at full volume if the volume went back at once
+        if paused && self.vol.lowered() { std::thread::sleep(crate::inject::PAUSE_TAIL); }
+        self.vol.leave();
+        crate::inject::switch_player(new);
+        self.vol.arrive();
+        songs::show_name(new);
+        crate::icon::show_logo(to.key, to.icon);
+        self.picker.switched();
+        self.peaks = [0.0; 4];
+        self.peaks_at = None;
+        // the new app's song, play state and media session are looked at anew (the start-up pause, if still due, is its)
+        self.raw = (String::new(), String::new(), String::new(), -2);
+        self.all = None;
+        self.read_since = None;
+        self.local = None;
+        self.local_until = None;
+        self.session = false;
+        self.session_at = None;
+        self.no_session_told = false;
+        self.no_session_since = None;
+        self.ours_playing = false;
+        self.was_playing = false;
+        self.last_playing = false;
+        self.left_at = None;
+        self.held_told = false;
+        crate::dance::MUSIC.store(false, Ordering::Relaxed);
+        self.art.restart();
+        // a cover of the app left goes until the new app's is read (it may show no song for a while): its logo meanwhile
+        if crate::icon::art_target().is_some() { crate::icon::show_art(None); }
+        self.loud.switched();
+        unsafe { songs::set_song(to.name, ""); }
+        self.last_song = (to.name.to_string(), String::new());
+        // Spotify's local files measured from their files (files.rs), if the station started with another app
+        if self.loud.is_on() && to.local_files { crate::files::start(self.loud.file_keys()); }
+    }
+
     fn pause_spotify(&mut self) -> windows::core::Result<()> {
         let mgr = match self.mgr.take() { Some(m) => m, None => Manager::RequestAsync()?.join()? };
         let sessions = mgr.GetSessions()?;
@@ -450,13 +555,25 @@ impl Link {
         }
         let Some(mgr) = self.mgr.as_ref() else { return Ok(()) };
         let sessions = mgr.GetSessions()?;
-        let mut spotify: Option<Session> = None;
+        // every app's media session (player.rs is_session); the followed app's is the one used below
+        let mut found: [Option<Session>; 4] = Default::default();
         for i in 0..sessions.Size()? {
             let s = sessions.GetAt(i)?;
-            if s.SourceAppUserModelId().map(|id| crate::player::active().is_session(&id.to_string())).unwrap_or(false) {
-                spotify = Some(s); break;
+            let Ok(id) = s.SourceAppUserModelId() else { continue };
+            let id = id.to_string();
+            if let Some(k) = crate::player::PLAYERS.iter().position(|p| p.is_session(&id)) {
+                if found[k].is_none() { found[k] = Some(s); }
             }
         }
+        // player = auto: the app played last (player.rs Picker); a switch is the whole tick, the next one looks anew
+        if crate::player::auto() && !crate::close::closing() {
+            if let Some(new) = self.pick(&found) {
+                let cur = crate::player::index();
+                self.switch_to(new, found[cur].as_ref());
+                return Ok(());
+            }
+        }
+        let spotify = found[crate::player::index()].take();
         let appeared = !self.session && spotify.is_some();
         self.session = spotify.is_some();
         if self.session { self.no_session_since = None; self.session_at = Some(Instant::now()); }
@@ -553,7 +670,16 @@ impl Link {
         if want && playing { self.ours_playing = true; }
         // closing() again: the media calls above can take a while, and a close meanwhile has put the volume back
         if want && !playing && !crate::close::closing() {
-            s.TryPlayAsync()?.join()?; self.ours_playing = true;
+            // not while another app plays and is heard (player = auto): resumed, this one would win the station back
+            if self.picker.other_live() {
+                if !self.held_told {
+                    self.held_told = true;
+                    log(&format!("link: {app} is paused and another app plays: not resumed (the station follows the app played last)",
+                                 app = crate::player::name()));
+                }
+            } else {
+                s.TryPlayAsync()?.join()?; self.ours_playing = true; self.held_told = false;
+            }
         } else if !want && playing && self.ours_playing && !grace {
             if self.was_playing && !self.pause_on_start {
                 self.ours_playing = false; // keeps playing; its volume comes back (SpotifyVolume, 600 ms)

@@ -103,6 +103,21 @@ static RING: [AtomicU32; NFR * 2] = [const { AtomicU32::new(0) }; NFR * 2];
 static W: AtomicU32 = AtomicU32::new(0);     // frames written (capture thread)
 static R: AtomicU32 = AtomicU32::new(0);     // frames played (mixer)
 static PRIMED: AtomicBool = AtomicBool::new(false);
+/// +1 at each switch of app (switch_player); build() drops what was queued before it, even if no block was built while
+/// the feed was off. FLUSH_SEEN: the count build() last acted on (build() only).
+static FLUSH: AtomicU32 = AtomicU32::new(0);
+static FLUSH_SEEN: AtomicU32 = AtomicU32::new(0);
+/// Held around push()'s last check and its publish of W, and around switch_player's FLUSH step: a packet is published
+/// wholly before a switch (then build() drops it with the flush) or not at all. Taken for a few instructions each.
+static PUBLISH: AtomicBool = AtomicBool::new(false);
+struct Publish;
+impl Publish {
+    fn take() -> Publish {
+        while PUBLISH.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() { std::hint::spin_loop(); }
+        Publish
+    }
+}
+impl Drop for Publish { fn drop(&mut self) { PUBLISH.store(false, Ordering::Release); } }
 static QUEUED: AtomicU32 = AtomicU32::new(0); // frames queued at the last block
 static QAVG: AtomicU32 = AtomicU32::new(0);   // its average (f32 bits; ~1 s), for the dance delay
 
@@ -260,6 +275,10 @@ pub fn take_overlap() -> Option<String> {
 
 pub fn installed() -> bool { INSTALLED.load(Ordering::SeqCst) }
 pub fn feeding() -> bool { FEED.load(Ordering::Relaxed) }
+
+/// Within the hold after lowering (HOLD): push drops what is captured then (Windows still ramps the app's volume down,
+/// so that audio x the capture gain would be far too loud), and beat.rs's levels leave it out the same way.
+pub fn holding(now: f64) -> bool { now < f64::from_bits(HOLD_UNTIL.load(Ordering::Relaxed)) }
 /// Spotify was just lowered (Some(true)) or put back (Some(false)) since the last call; for diag.rs.
 pub fn take_volume_event() -> Option<bool> {
     match VOL_EVENT.swap(0, Ordering::Relaxed) { 1 => Some(true), 2 => Some(false), _ => None }
@@ -288,6 +307,7 @@ pub fn delay_s() -> f64 {
 
 /// Capture thread: one packet, interleaved stereo f32 as captured (None = silent packet of `frames`).
 pub fn push(data: Option<&[f32]>, frames: usize, now: f64) {
+    let flush = FLUSH.load(Ordering::Acquire);
     if !FEED.load(Ordering::Relaxed) || frames == 0 { return; }
     if now < f64::from_bits(HOLD_UNTIL.load(Ordering::Relaxed)) { return; }
     let comp = capture_gain();
@@ -308,6 +328,9 @@ pub fn push(data: Option<&[f32]>, frames: usize, now: f64) {
         RING[at + 1].store(r.to_bits(), Ordering::Relaxed);
         w = w.wrapping_add(1);
     }
+    // a switch of app (or the feed off) while this packet was written: not published, it is the app left's
+    let _p = Publish::take();
+    if !FEED.load(Ordering::SeqCst) || FLUSH.load(Ordering::Acquire) != flush { return; }
     W.store(w, Ordering::Release);
 }
 
@@ -316,11 +339,16 @@ fn too_loud(d: &[f32], comp: f32) -> bool { d.iter().fold(0f32, |m, x| m.max(x.a
 
 /// Build the 256-frame block for one tick from the ring (or silence).
 unsafe fn build(blk: &mut [f32; FRAMES * 3]) {
+    // the station switched apps since the last block: nothing of the app left is played (the count read before the
+    // write position, so that position covers everything published before the switch)
+    let flush = FLUSH.load(Ordering::Acquire);
     let w = W.load(Ordering::Acquire);
     let mut r = R.load(Ordering::Relaxed);
     let mut avail = w.wrapping_sub(r);
     let mut ok = false;
-    if !FEED.load(Ordering::Relaxed) || avail > NFR as u32 {
+    let flushed = flush != FLUSH_SEEN.load(Ordering::Relaxed);
+    if flushed { FLUSH_SEEN.store(flush, Ordering::Relaxed); }
+    if flushed || !FEED.load(Ordering::Relaxed) || avail > NFR as u32 {
         r = w; PRIMED.store(false, Ordering::Relaxed);
     } else {
         if avail > HIGH { r = w.wrapping_sub(PREROLL); avail = PREROLL; SKIPS.fetch_add(1, Ordering::Relaxed); }
@@ -573,6 +601,56 @@ unsafe fn outputs_of(p: &crate::player::Player) -> Vec<Sess> {
     out
 }
 
+/// The loudest of app `p`'s audio sessions now, on any active output device, as Windows' meter reads it (after the
+/// session's volume: lowered, an app still reads far above SOUNDING_PEAK while its music plays; paused, 0). 0 if it has
+/// none. player.rs Picker: is another app heard; link.rs switch_to: is the app left heard on this PC (a remote of
+/// another device is not).
+pub(crate) unsafe fn peak_of(p: &crate::player::Player) -> f32 { level_of(p).0 }
+/// peak_of, and whether any of those sessions has a stream running now (Windows' Active state; a session playing
+/// silence, or a lowered app between songs, is active with next to no peak).
+pub(crate) unsafe fn level_of(p: &crate::player::Player) -> (f32, bool) {
+    use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
+    let pids = pids_of(p);
+    let (mut peak, mut active) = (0f32, false);
+    if pids.is_empty() { return (peak, active); }
+    let Ok(en) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else { return (peak, active) };
+    let Ok(col) = en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else { return (peak, active) };
+    for i in 0..col.GetCount().unwrap_or(0) {
+        let Ok(dev) = col.Item(i) else { continue };
+        let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { continue };
+        let Ok(se) = mgr.GetSessionEnumerator() else { continue };
+        for j in 0..se.GetCount().unwrap_or(0) {
+            let Ok(c) = se.GetSession(j) else { continue };
+            let Ok(c2) = c.cast::<IAudioSessionControl2>() else { continue };
+            if !pids.contains(&c2.GetProcessId().unwrap_or(0)) { continue; }
+            active |= c.GetState().map_or(false, |s| s == AudioSessionStateActive);
+            if let Ok(m) = c.cast::<IAudioMeterInformation>() { peak = peak.max(m.GetPeakValue().unwrap_or(0.0)); }
+        }
+    }
+    (peak, active)
+}
+/// An app's sessions above this peak are heard (-140 dBFS).
+pub(crate) const SOUNDING_PEAK: f32 = 1e-7;
+
+/// The first step of a switch of app (link.rs switch_to): nothing more goes into the game, and nothing captured is raised.
+pub(crate) fn feed_off() {
+    if FEED.swap(false, Ordering::SeqCst) { log("inject: feeding off"); }
+    COMP.store(1f32.to_bits(), Ordering::SeqCst);
+}
+
+/// The station follows another app (link.rs switch_to, after SpotifyVolume::leave): the feed off and the capture gain 1
+/// (nothing captured from the app left is played, nothing from the new one raised before it is lowered), the volume
+/// controls kept for the app left dropped (put_back_gone must never set them from the new app's device file), then the
+/// new app. With the volume lock held, so a lowering or a close's restore runs wholly before or after the switch.
+pub(crate) fn switch_player(new: usize) {
+    let _ops = vol_ops();
+    FEED.store(false, Ordering::SeqCst);
+    COMP.store(1f32.to_bits(), Ordering::SeqCst);
+    { let _p = Publish::take(); FLUSH.fetch_add(1, Ordering::Release); }
+    kept().clear();
+    crate::player::set_active(new);
+}
+
 /// Spotify's volume while it plays through the game. Owned by the link thread.
 pub struct SpotifyVolume {
     /// the volume (and Spotify's own mute) to put back, saved when we first lowered it; None = we have not lowered it
@@ -586,12 +664,18 @@ pub struct SpotifyVolume {
     /// file says now.
     hand_back: bool,
     written: bool,
+    /// when apps the station followed earlier in this game were last looked at (tidy_others)
+    last_tidy: Option<Instant>,
 }
 
 impl SpotifyVolume {
+    fn blank() -> Self {
+        SpotifyVolume { saved: None, restore_due: None, last_check: None, last_settle: None, hand_back: false, written: false, last_tidy: None }
+    }
+
     /// Start of the link thread: a volume left low by a crash is put back.
     pub fn new() -> Self {
-        let mut s = SpotifyVolume { saved: None, restore_due: None, last_check: None, last_settle: None, hand_back: false, written: false };
+        let mut s = SpotifyVolume::blank();
         let lock = FileLock::take();
         // a fork's record for another app in the file of an app not followed now (forks write them into Spotify's): moved
         // to that app's own file first (move_other), so the followed app's record is read below whichever file it was in,
@@ -631,12 +715,72 @@ impl SpotifyVolume {
         s
     }
 
+    /// Lowered by us now.
+    pub fn lowered(&self) -> bool { self.saved.is_some() }
+
+    /// The station is about to follow another app (link.rs switch_to): the feed off and this app's volume back now; the
+    /// state is then new, for the next app. Not put back (the app closed while lowered, a call failed, no lock): its
+    /// record stays in its file and restore_parked tries again every 5 s while this game runs.
+    pub fn leave(&mut self) {
+        FEED.store(false, Ordering::SeqCst);
+        COMP.store(1f32.to_bits(), Ordering::SeqCst);
+        if self.saved.is_some() { self.restore_now(); }
+        if self.saved.is_some() {
+            PARKED.store(true, Ordering::SeqCst);
+            log(&format!("inject: {app}'s volume could not be put back now; {} keeps it, tried again every 5 s",
+                         crate::player::active().volume_file, app = crate::player::name()));
+        }
+        *self = SpotifyVolume::blank();
+    }
+
+    /// The station follows this app now (after switch_player): a record in its file is taken over, so the volume in it
+    /// goes back when the station leaves the app (at once, if the station is not playing). Either this game's, from when
+    /// the station last left it (restore_parked had not put it back yet), or one an ended game left (the app did not
+    /// run at this game's start, restore_left); as new() does with the followed app's at start. Not another running
+    /// game's, nor another app's (a fork's, moved by other_moved before anything is lowered).
+    pub fn arrive(&mut self) {
+        let _ops = vol_ops();
+        let Some(_lock) = FileLock::take() else { return };
+        let Ok(t) = std::fs::read_to_string(vol_file()) else { return };
+        if saved_player(&t).is_some_and(|k| k != crate::player::active().key) { return; }
+        let mine = saved_owner(&t) == Some(std::process::id());
+        if !mine && writer_running(&t, &vol_file()) { return; }
+        let (v, m) = parse_saved(&t);
+        self.saved = Some((v, m));
+        if mine {
+            self.written = saved_hand_back(&t);
+            log(&format!("inject: {app} was still lowered from when the station last followed it; its volume {v:.2} is kept to put back",
+                         app = crate::player::name()));
+        } else {
+            // ours from now on (our pid), until the volume is back
+            self.written = false;
+            let _ = std::fs::write(vol_file(), saved_line(v, m, false));
+            log(&format!("inject: {app} volume was left lowered by an earlier game; {v:.2} is kept to put back", app = crate::player::name()));
+        }
+    }
+
+    /// Apps the station followed earlier in this game and could not put back when it left them (restore_parked), and
+    /// devices other apps are still owed their volume on (restore_left): looked at every 5 s.
+    fn tidy_others(&mut self) {
+        if crate::close::closing() || self.last_tidy.is_some_and(|t| t.elapsed() < Duration::from_secs(5)) { return; }
+        self.last_tidy = Some(Instant::now());
+        let cur = crate::player::active().key;
+        let others: Vec<&crate::player::Player> = crate::player::PLAYERS.iter().copied()
+            .filter(|p| p.key != cur && (vol_file_of(p).exists() || dev_file_of(p).exists())).collect();
+        if others.is_empty() { PARKED.store(false, Ordering::SeqCst); return; }
+        let _ops = vol_ops();
+        let Some(_lock) = FileLock::take() else { return };
+        for p in others { unsafe { if vol_file_of(p).exists() { restore_parked(p); } else { restore_left(p); } } }
+        PARKED.store(still_parked(), Ordering::SeqCst);
+    }
+
     /// Called every link tick: `on` = our station plays and the hook is in; `grace` = the player just left it and
     /// Spotify keeps playing (link.rs GRACE): stay lowered and keep the ring filled, so coming back is instant;
     /// `playing` = Spotify was playing at the last look (decides how long the volume ramp is waited out);
     /// `hand_back` = if the game exits now, Spotify goes on playing on the PC (else it is paused first, close.rs).
     pub fn tick(&mut self, on: bool, grace: bool, playing: bool, hand_back: bool) {
         self.hand_back = hand_back;
+        self.tidy_others();
         let closing = crate::close::closing();
         if let Some((v, m)) = self.saved {
             // not while the game closes: close.rs may just have put the volume back and removed the file
@@ -983,6 +1127,21 @@ unsafe fn restore_left(p: &crate::player::Player) {
         if !back.is_empty() && put_back_of(p, back, (1.0, false)) {
             log(&format!("inject: {} is on a device again that it was left lowered on; volume back there", p.name));
         }
+    }
+}
+/// App `p`, which the station followed earlier in this game and left (link.rs switch_to) without its volume back (it had
+/// closed while lowered, a call failed): its record is this game's. The volume goes back once it has an audio session
+/// again (FileLock and VOL_OPS held; tidy_others, restore_on_close). Records of other games are restore_left's.
+unsafe fn restore_parked(p: &crate::player::Player) {
+    let Ok(t) = std::fs::read_to_string(vol_file_of(p)) else { return };
+    if saved_owner(&t) != Some(std::process::id()) || saved_player(&t).is_some_and(|k| k != p.key) { return; }
+    let sess = outputs_of(p);
+    if sess.is_empty() { return; }
+    let (v, m) = parse_saved(&t);
+    if put_back_of(p, &sess, (v, m)) {
+        let _ = std::fs::remove_file(vol_file_of(p));
+        log(&format!("inject: {} volume back to {v:.2}{} ({} sessions; the station follows {} now)", p.name,
+                     if m { ", muted" } else { "" }, sess.len(), crate::player::name()));
     }
 }
 fn saved_owner(t: &str) -> Option<u32> {
@@ -1634,7 +1793,10 @@ unsafe fn put_back_of<'a>(p: &crate::player::Player, sess: impl IntoIterator<Ite
         let left = still_owed(&owed, &done, &failed);
         if left.len() != owed.len() { let _ = write_devices_of(p, &left); }
     }
-    kept().retain(|k| !done.contains(&k.dev.as_str()) || failed.contains(&k.dev.as_str()));
+    // the kept controls are the followed app's (another app put back mid-game must not drop them)
+    if p.key == crate::player::active().key {
+        kept().retain(|k| !done.contains(&k.dev.as_str()) || failed.contains(&k.dev.as_str()));
+    }
     failed.is_empty()
 }
 
@@ -1718,7 +1880,16 @@ fn vol_ops() -> std::sync::MutexGuard<'static, ()> { VOL_OPS.lock().unwrap_or_el
 
 /// Spotify is lowered by us as far as the volume file says, or a device is still owed its volume (close.rs's hold: is
 /// there anything to wait for).
-pub(crate) fn lowered() -> bool { vol_file().exists() || dev_file().exists() }
+pub(crate) fn lowered() -> bool { vol_file().exists() || dev_file().exists() || PARKED.load(Ordering::SeqCst) }
+/// An app the station left in this game still has its record in its file (restore_parked has not put it back): a close
+/// is held for it too (lowered()). Set by leave(), looked at again by tidy_others.
+static PARKED: AtomicBool = AtomicBool::new(false);
+/// Another app's record in its file is this game's (left without its volume back).
+fn still_parked() -> bool {
+    let cur = crate::player::active().key;
+    crate::player::PLAYERS.iter().any(|p| p.key != cur
+        && std::fs::read_to_string(vol_file_of(p)).is_ok_and(|t| saved_owner(&t) == Some(std::process::id())))
+}
 /// SpotifyVolume::lower is running (it may be about to write the volume file and lower Spotify).
 static LOWERING: AtomicBool = AtomicBool::new(false);
 pub(crate) fn lowering() -> bool { LOWERING.load(Ordering::SeqCst) }
@@ -1729,7 +1900,7 @@ pub(crate) fn lowering() -> bool { LOWERING.load(Ordering::SeqCst) }
 const PAUSE_HELD: Duration = Duration::from_millis(500);
 const PAUSE_UNHELD: Duration = Duration::from_millis(40);
 /// Spotify is still heard for about 0.35 s after it was paused (measured on its audio session, 2026-12-19).
-const PAUSE_TAIL: Duration = Duration::from_millis(450);
+pub(crate) const PAUSE_TAIL: Duration = Duration::from_millis(450);
 
 /// close.rs's thread (COM is up on it), the game window is being closed: if the volume file is there and ours, Spotify
 /// is lowered: put it back now. Spotify still playing for the station (no "handback" in the file) is paused first and,
@@ -1739,6 +1910,11 @@ const PAUSE_TAIL: Duration = Duration::from_millis(450);
 pub(crate) fn restore_on_close(held: bool) -> bool {
     let _ops = vol_ops();
     let Some(lock) = FileLock::take() else { return false };
+    // apps the station left earlier in this game without their volume back (restore_parked), or still owed it on a device
+    // (restore_left); nothing to do without files
+    for p in crate::player::PLAYERS.iter().filter(|p| p.key != crate::player::active().key) {
+        if vol_file_of(p).exists() { unsafe { restore_parked(p); } } else if dev_file_of(p).exists() { unsafe { restore_left(p); } }
+    }
     let Ok(t) = std::fs::read_to_string(vol_file()) else {
         // not lowered now: only devices still owed their volume, on those Spotify is on
         if !vol_file().exists() { unsafe { settle_locked(); } }

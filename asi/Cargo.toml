@@ -35,7 +35,9 @@ windows = { version = "0.62", features = ["Media_Control", "Foundation_Collectio
   "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_System_Ole", "Win32_UI_Accessibility",
   "Win32_Networking_WinHttp", "Win32_Media_MediaFoundation", "Graphics_Imaging", "Storage_Streams",
   # audio device names (diag.rs)
-  "Win32_UI_Shell_PropertiesSystem"] }
+  "Win32_UI_Shell_PropertiesSystem",
+  # an app's sound level (inject.rs peak_of: player = auto picks an app that is heard)
+  "Win32_Media_Audio_Endpoints"] }
 windows-core = "0.62"
 # self-update (update.rs): the release JSON and the download's SHA-256
 serde_json = "1"

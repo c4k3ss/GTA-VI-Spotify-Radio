@@ -16,7 +16,7 @@
 //! submitted draw might still use. Function addresses are this build's.
 use crate::game::*;
 use crate::{hook, log, probe};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::System::Memory::{VirtualAlloc, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE};
@@ -50,6 +50,19 @@ pub const W: usize = 256; pub const H: usize = 256; pub const PIXELS: usize = W 
 /// Desired content: the base Spotify texture or a cover. The slot itself always holds ICON_TEX.
 pub static TEX: AtomicUsize = AtomicUsize::new(0);
 pub static ICON_TEX: AtomicUsize = AtomicUsize::new(0);
+/// The followed app's logo (player.rs icon) as a texture, shown whenever no cover is: at first our slot's own texture
+/// (ICON_TEX, over the pixels of the app followed at install, ICON_FOR); after a switch (player = auto) another, made
+/// like a cover over pixels of its own (logo()).
+static LOGO_TEX: AtomicUsize = AtomicUsize::new(0);
+/// The app (index into player.rs PLAYERS) whose logo ICON_BUF holds.
+static ICON_FOR: AtomicUsize = AtomicUsize::new(0);
+/// A logo asked for (link.rs switch_to): the app's key and its pixels. keep() makes it.
+static LOGO_WANT: Mutex<Option<(&'static str, Vec<u8>)>> = Mutex::new(None);
+/// The logos made: (app key, pixel buffer, texture). Kept for when the station switches back, never freed (the game may
+/// still hold them).
+static LOGOS: Mutex<Vec<(&'static str, usize, usize)>> = Mutex::new(Vec::new());
+/// icon_rgba.bin is the icon for every app: no logo switches.
+static CUSTOM: AtomicBool = AtomicBool::new(false);
 // Original descriptor record of the stable view, restored when a song has no artwork.
 static ICON_RECORD: AtomicUsize = AtomicUsize::new(0);
 // The descriptor record keep() last left in the stable view (steer_view); 0 = the view is not written to again.
@@ -220,6 +233,45 @@ pub fn show_art(cover: Option<(u64, Vec<u8>)>) {
     if let Ok(mut a) = ART.lock() { a.want = Some(cover); }
 }
 
+/// link.rs switch_to: the station follows app `key` now, its logo (`icon`, a PNG) goes on the wheel where no cover is.
+pub fn show_logo(key: &'static str, icon: &'static [u8]) {
+    if CUSTOM.load(Ordering::SeqCst) { return; }
+    let px = match crate::art::decode_icon(icon) {
+        Ok(Some(px)) if px.len() == PIXELS => px,
+        _ => { log(&format!("icon: the {key} logo could not be read; the icon stays as it is")); return; }
+    };
+    if let Ok(mut w) = LOGO_WANT.lock() { *w = Some((key, px)); }
+}
+
+/// The logo show_logo asked for, made into a texture (or the one made before for that app), then on the wheel unless a
+/// cover is. Never over a buffer the wheel shows: each logo has its own.
+unsafe fn logo(image: usize) {
+    let Some((key, px)) = LOGO_WANT.lock().ok().and_then(|mut w| w.take()) else { return };
+    let Ok(mut logos) = LOGOS.lock() else { return };
+    let at = logos.iter().position(|l| l.0 == key);
+    let t = match at.map(|i| logos[i]) {
+        Some((_, _, t)) if t != 0 => t,
+        made => {
+            // a buffer of an earlier failed try (never shown) is used again
+            let buf = match made {
+                Some((_, b, _)) => b,
+                None => VirtualAlloc(std::ptr::null(), 0x40000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as usize,
+            };
+            if buf == 0 { log("icon: no memory for a logo"); return; }
+            std::ptr::copy_nonoverlapping(px.as_ptr(), buf as *mut u8, PIXELS);
+            let t = create_over(image, buf, OWN_KEY);
+            let t = if t != 0 && view_record(t) != 0 { t } else { 0 };
+            match at { Some(i) => logos[i].2 = t, None => logos.push((key, buf, t)) }
+            if t == 0 { log(&format!("icon: the {key} logo's texture/view not ready; the wheel keeps what it shows (tried again at the next switch to it)")); return; }
+            t
+        }
+    };
+    LOGO_TEX.store(t, Ordering::SeqCst);
+    let cover = ART.lock().map(|a| a.shown.is_some()).unwrap_or(false);
+    if !cover { TEX.store(t, Ordering::SeqCst); }
+    log(&format!("icon: the {key} logo -> texture {t:#x}{}", if cover { " (shown when no cover is)" } else { "" }));
+}
+
 /// What the wheel shows or is about to: the hash of a cover, or None for the Spotify icon. A cover that could not be
 /// made is not shown, so art.rs asks for it again at its next read.
 pub fn art_target() -> Option<u64> {
@@ -236,7 +288,8 @@ unsafe fn art(image: usize) {
     a.at = Some(Instant::now());
     let Some((hash, px)) = want else {
         a.shown = None;
-        if TEX.swap(icon, Ordering::SeqCst) != icon { log(&format!("icon: no cover: the {} icon again", crate::player::name())); }
+        let logo = match LOGO_TEX.load(Ordering::SeqCst) { 0 => icon, l => l };
+        if TEX.swap(logo, Ordering::SeqCst) != logo { log(&format!("icon: no cover: the {} icon again", crate::player::name())); }
         return;
     };
     a.uses += 1;
@@ -331,6 +384,13 @@ pub unsafe fn keep(image: usize) {
         ICON_RECORD.store(record, Ordering::SeqCst);
         VIEW_RECORD.store(record, Ordering::SeqCst);
         ICON_TEX.store(t, Ordering::SeqCst);
+        LOGO_TEX.store(t, Ordering::SeqCst);
+        if let Ok(mut l) = LOGOS.lock() {
+            // after a remove and a new install: this app's logo is the new texture (the old one stays made, unused)
+            let key = crate::player::PLAYERS[ICON_FOR.load(Ordering::SeqCst)].key;
+            l.retain(|x| x.0 != key);
+            if !CUSTOM.load(Ordering::SeqCst) { l.push((key, buf, t)); }
+        }
         TEX.store(t, Ordering::SeqCst);
         SLOT.store(s, Ordering::SeqCst);
         // the slot is complete before the hooks hand out the entry
@@ -362,6 +422,7 @@ pub unsafe fn keep(image: usize) {
         return;
     }
     art(image);
+    logo(image);
     let content = TEX.load(Ordering::SeqCst);
     let record = if content == t { ICON_RECORD.load(Ordering::SeqCst) } else { view_record(content) };
     let left = VIEW_RECORD.load(Ordering::SeqCst);
@@ -381,7 +442,7 @@ fn load_pixels(path: &std::path::Path) -> Result<Vec<u8>, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
         Err(e) => log(&format!("icon: {}: {e}; using built-in icon", crate::log_path(path))),
     }
-    crate::art::decode_icon(crate::player::active().icon)
+    crate::art::decode_icon(crate::player::PLAYERS[ICON_FOR.load(Ordering::SeqCst)].icon)
         .map_err(|e| format!("built-in icon: {e}"))?
         .ok_or_else(|| "built-in icon: no usable picture".to_string())
 }
@@ -398,7 +459,10 @@ pub unsafe extern "system" fn vi_icon_install(_: *const u64) -> u32 {
         log("icon: already installed"); return 0;
     }
     let path = crate::our_dir().join("icon_rgba.bin");
+    // the app first, then its pixels: a switch after this read only asks for another logo (show_logo)
+    ICON_FOR.store(crate::player::index(), Ordering::SeqCst);
     let data = match load_pixels(&path) { Ok(data) => data, Err(e) => { log(&format!("icon: {e}")); return 3; } };
+    CUSTOM.store(std::fs::metadata(&path).is_ok_and(|m| m.len() == PIXELS as u64), Ordering::SeqCst);
     use sha2::{Digest, Sha256};
     log(&format!("icon: {} pixels SHA-256 {:x}", if path.is_file() { "override/fallback" } else { "built-in" }, Sha256::digest(&data)));
     // the title's thread-local block, as larp makes it before calling title code from its own threads
