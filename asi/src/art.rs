@@ -107,7 +107,12 @@ fn thumbnail(props: &Props) -> windows::core::Result<Option<(u64, IRandomAccessS
 /// Decode the built-in station PNG on the calling thread, preserving its transparency.
 /// The startup thread does not otherwise use COM; balance our initialization after all WinRT objects drop.
 pub(crate) fn decode_icon(bytes: &[u8]) -> windows::core::Result<Option<Vec<u8>>> {
-    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+    use windows::Win32::System::Com::{CoIncrementMTAUsage, CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+    // The process's MTA kept for good (the cookie is never given back). Where this thread's CoUninitialize below is the
+    // MTA's last, COM tears it down while the decoder's own thread-pool work may still run: the unit test crashed so on
+    // a PC without another COM user (#30). In the game other threads keep the MTA anyway.
+    static KEEP_MTA: std::sync::Once = std::sync::Once::new();
+    KEEP_MTA.call_once(|| unsafe { let _ = CoIncrementMTAUsage(); });
     let initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     if initialized == windows::Win32::Foundation::RPC_E_CHANGED_MODE {
         // A development caller may already be STA. Keep its apartment and decode on a fresh MTA worker instead.

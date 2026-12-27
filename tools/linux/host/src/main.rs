@@ -23,6 +23,9 @@ use zbus::{
 };
 
 #[allow(dead_code)]
+#[path = "../../../../asi/src/log_support.rs"]
+mod log_support;
+#[allow(dead_code)]
 #[path = "../../../../asi/src/linux_pause.rs"]
 mod pause_policy;
 use pause_policy::{Action, Playback};
@@ -1579,22 +1582,41 @@ fn recover_volume_on_bus(bus: &Connection, journal: &mut VolumeJournal) -> Resul
     Ok(())
 }
 
+fn format_usage(
+    program: &std::ffi::OsStr,
+    redactor: &log_support::Redactor,
+    help: bool,
+) -> String {
+    let program = redactor.path(Path::new(program));
+    if help {
+        format!(
+            "Usage: {program} BRIDGE_DIRECTORY | --recover-volume\n\
+            --recover-volume: with the game/helper closed, pause Spotify and explicitly restore \
+            a saved startup volume for the same Spotify instance. Never changes output routes.\n\
+            State: $XDG_STATE_HOME/vi-radio (otherwise $HOME/.local/state/vi-radio).\n\
+            A later manual zero cannot be distinguished from the journaled mute."
+        )
+    } else {
+        format!("Usage: {program} BRIDGE_DIRECTORY | --recover-volume | --help")
+    }
+}
+
+fn invalid_bridge_dir(folder: &Path, redactor: &log_support::Redactor) -> String {
+    format!("not a bridge directory: {}", redactor.path(folder))
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let redactor = log_support::Redactor::from_env();
     let mut args = std::env::args_os();
     let program = args.next().unwrap_or_default();
     let Some(folder) = args.next() else {
-        return Err(format!("Usage: {} BRIDGE_DIRECTORY | --recover-volume | --help", program.to_string_lossy()).into());
+        return Err(format_usage(&program, &redactor, false).into());
     };
     if args.next().is_some() {
         return Err("expected exactly one bridge directory".into());
     }
     if folder == "--help" {
-        println!("Usage: {} BRIDGE_DIRECTORY | --recover-volume\n\
-            --recover-volume: with the game/helper closed, pause Spotify and explicitly restore \
-            a saved startup volume for the same Spotify instance. Never changes output routes.\n\
-            State: $XDG_STATE_HOME/vi-radio (otherwise $HOME/.local/state/vi-radio).\n\
-            A later manual zero cannot be distinguished from the journaled mute.",
-            program.to_string_lossy());
+        println!("{}", format_usage(&program, &redactor, true));
         return Ok(());
     }
     if folder == "--recover-volume" {
@@ -1606,7 +1628,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let folder = PathBuf::from(folder);
     if !folder.is_dir() {
-        return Err(format!("not a bridge directory: {}", folder.display()).into());
+        return Err(invalid_bridge_dir(&folder, &redactor).into());
     }
     let shutdown = Arc::new(AtomicBool::new(false));
     signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&shutdown))?;
@@ -1816,5 +1838,34 @@ mod tests {
         fs::remove_file(&path).unwrap();
         fs::remove_dir(&dir).unwrap();
         assert_eq!(request(&path).unwrap(), None);
+    }
+
+    #[test]
+    fn helper_usage_and_bridge_errors_redact_the_home_path() {
+        let redactor = log_support::Redactor::with_profile_home(
+            None,
+            Some("/home/alice"),
+            &["alice"],
+        );
+        let program = std::ffi::OsStr::new(
+            "/home/alice/.local/share/larp/vi-radio-42-7/vi_radio_host",
+        );
+        let usage = format_usage(program, &redactor, false);
+        assert_eq!(
+            usage,
+            "Usage: $HOME/.local/share/larp/vi-radio-42-7/vi_radio_host \
+             BRIDGE_DIRECTORY | --recover-volume | --help"
+        );
+        let help = format_usage(program, &redactor, true);
+        assert!(help.starts_with(
+            "Usage: $HOME/.local/share/larp/vi-radio-42-7/vi_radio_host \
+             BRIDGE_DIRECTORY | --recover-volume\n"
+        ));
+        assert!(help.contains("State: $XDG_STATE_HOME/vi-radio (otherwise $HOME/.local/state/vi-radio)."));
+        assert!(!usage.contains("alice") && !help.contains("alice"));
+        assert_eq!(
+            invalid_bridge_dir(Path::new("/home/alice/My Games/not a bridge"), &redactor),
+            "not a bridge directory: $HOME/My Games/not a bridge"
+        );
     }
 }

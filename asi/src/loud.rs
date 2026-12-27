@@ -294,7 +294,7 @@ impl Loud {
     }
 
     fn save(&self) {
-        if let Err(e) = save(&self.path, &self.kept) { log(&format!("loud: cannot save {}: {e}", self.path.display())); }
+        if let Err(e) = save(&self.path, &self.kept) { log(&format!("loud: cannot save {}: {e}", crate::log_path(&self.path))); }
     }
 
     /// Local files are normalized (normalize_local_files, and Spotify's own normalization on).

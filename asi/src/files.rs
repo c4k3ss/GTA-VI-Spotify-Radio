@@ -243,7 +243,7 @@ fn scan(known: &mut HashSet<String>) {
             Err(e) if e == STOPPED => break,
             Err(e) => {
                 bad += 1;
-                if bad <= 3 { log(&format!("files: cannot measure {path}: {e}")); }
+                if bad <= 3 { log(&format!("files: cannot measure {}: {e}", crate::log_path(std::path::Path::new(&path)))); }
                 failed.insert(key);
             }
         }
