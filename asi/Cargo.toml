@@ -22,6 +22,8 @@ windows-sys = { version = "0.59", features = [
   "Win32_Devices_HumanInterfaceDevice", "Win32_UI_Input", "Win32_Storage_FileSystem", "Win32_System_IO",
   # Windows' call ducking setting, for issue #11's diagnostics (diag.rs)
   "Win32_System_Registry",
+  # a process's parent as the process itself records it (player.rs, Sound::Tree)
+  "Wdk_System_Threading",
   # the console closed or Ctrl+C in it: Spotify's volume back first (close.rs)
   "Win32_System_Console",
   # a process's Store package, for the log of the apps in Windows' media controls (player.rs)

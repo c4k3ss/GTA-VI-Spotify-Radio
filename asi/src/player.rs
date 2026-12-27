@@ -4,9 +4,9 @@
 //! controls (link.rs), the sound is captured from the app's processes (beat.rs) and put through the game (inject.rs),
 //! and the dance follows that sound.
 //!
-//! Spotify behaves exactly as in v0.3.x: the same matches, the same processes, the same files. Deezer is the second
-//! entry; `player = auto` keeps to Spotify until an app has passed its test, so Deezer is picked by name only
-//! (`player = deezer`). More apps come one per pre-release (the roadmap issue on GitHub).
+//! Spotify behaves exactly as in v0.3.x: the same matches, the same processes, the same files. Deezer and Spotifast
+//! are the next entries; `player = auto` keeps to Spotify until automatic picking is in, so they are picked by name
+//! only (`player = deezer`, `player = spotifast`). Apple Music comes next, then the automatic choice.
 //!
 //! The active player is process-wide (an index into PLAYERS), set once at start-up from `player` in vi_radio.toml before
 //! the station's name is written (lib.rs); the link, beat and close threads all read it.
@@ -19,6 +19,11 @@ pub enum Sound {
     /// takes the process tree of the one whose parent has another name (Spotify: Spotify.exe and its child Spotify.exe
     /// renderers).
     Exe(&'static str),
+    /// The same, plus every process those started, and the ones those started in turn: each only if it started after
+    /// the process above it, so a process that merely inherited a reused parent id is not taken (and none is when that
+    /// start time can't be read). Spotifast: spotifast.exe plays through its own soloist.exe child processes, whose
+    /// audio sessions are theirs, not spotifast.exe's. The capture takes the same tree, from the same root as Exe.
+    Tree(&'static str),
 }
 
 pub struct Player {
@@ -73,9 +78,27 @@ pub static DEEZER: Player = Player {
     diagnostics: false,
 };
 
+/// Spotifast (spotifast.exe, an open-source Spotify client; from PR #17 by iamRJANO): in Windows' media controls under
+/// its exe (a path to spotifast.exe), its sound from the soloist.exe processes it starts (spotifast.exe -> soloist.exe
+/// -> soloist.exe), so its rule takes the tree. It plays Spotify's catalogue through Spotify Connect (Premium only), so
+/// with the official app open on the same account one of the two can be a remote for the other. None of Spotify's
+/// extras: those read the official app's window and files.
+pub static SPOTIFAST: Player = Player {
+    key: "spotifast",
+    name: "Spotifast",
+    session: "spotifast",
+    sound: Sound::Tree("spotifast.exe"),
+    volume_file: "vi_radio_spotifast_volume.txt",
+    devices_file: "vi_radio_spotifast_devices.txt",
+    icon: include_bytes!("../../assets/icon_spotifast.png"),
+    all_artists: false,
+    local_files: false,
+    diagnostics: false,
+};
+
 /// Every app the station can follow. `player = auto` takes the first (Spotify) for now; the others are picked by name
 /// while they are tested.
-pub static PLAYERS: [&Player; 2] = [&SPOTIFY, &DEEZER];
+pub static PLAYERS: [&Player; 3] = [&SPOTIFY, &DEEZER, &SPOTIFAST];
 
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
@@ -136,21 +159,83 @@ pub fn processes() -> Vec<Proc> {
     out
 }
 
+/// An open process: while it is held its id can't be given to another process.
+struct Held(windows_sys::Win32::Foundation::HANDLE);
+impl Drop for Held { fn drop(&mut self) { unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0); } } }
+
+/// A process opened and held, when it started (FILETIME; 0 = unknown) and its parent's id as the process itself records
+/// it (a snapshot's entry may describe an earlier process that had the id). None: gone, or not readable.
+fn open_held(pid: u32) -> Option<(Held, u64, u32)> {
+    use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_BASIC_INFORMATION,
+                                                PROCESS_QUERY_LIMITED_INFORMATION};
+    if pid == 0 { return None; }
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() { return None; }
+        let held = Held(h);
+        let z = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let (mut c, mut e, mut k, mut u) = (z, z, z, z);
+        let t = if GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u) != 0 { (c.dwHighDateTime as u64) << 32 | c.dwLowDateTime as u64 }
+                else { 0 };
+        let mut info: PROCESS_BASIC_INFORMATION = std::mem::zeroed();
+        let mut n = 0u32;
+        let st = NtQueryInformationProcess(h, ProcessBasicInformation, &mut info as *mut _ as *mut core::ffi::c_void,
+                                           std::mem::size_of::<PROCESS_BASIC_INFORMATION>() as u32, &mut n);
+        if st < 0 { return None; }
+        Some((held, t, info.InheritedFromUniqueProcessId as u32))
+    }
+}
+
+/// `roots` and the processes they started, and so on down (Sound::Tree; from PR #17). `open`: a process held open, its
+/// start (0 = unknown) and its own record of its parent. Each one taken stays held until the walk ends, so the id a child
+/// names as its parent is that process's and no later one's. A child counts only if the process itself names that parent
+/// (a snapshot entry whose process ended and whose id went to another doesn't) and it started no earlier than the parent
+/// (an older process whose parent had the id before), both starts known.
+fn with_descendants<H>(procs: &[Proc], roots: &[u32], open: impl Fn(u32) -> Option<(H, u64, u32)>) -> Vec<u32> {
+    let mut held: Vec<H> = Vec::new();
+    let mut out: Vec<(u32, u64)> = Vec::new();
+    for &r in roots {
+        // lowered by its name whatever happens; its children only if it is open and its start known
+        match open(r) { Some((h, t, _)) => { held.push(h); out.push((r, t)); } None => out.push((r, 0)) }
+    }
+    let mut i = 0;
+    while i < out.len() {
+        let (parent, born) = out[i];
+        i += 1;
+        if born == 0 { continue; } // when the parent started is unknown, none of its children can be told apart
+        for p in procs.iter().filter(|p| p.parent == parent && p.pid != 0 && p.pid != parent) {
+            if out.iter().any(|o| o.0 == p.pid) { continue; }
+            let Some((h, t, own_parent)) = open(p.pid) else { continue };
+            if own_parent == parent && t != 0 && t >= born { held.push(h); out.push((p.pid, t)); }
+        }
+    }
+    drop(held);
+    out.into_iter().map(|o| o.0).collect()
+}
+
 impl Player {
-    /// A media session's app id is this app's.
-    pub fn is_session(&self, app_id: &str) -> bool { app_id.to_lowercase().contains(self.session) }
+    /// A media session's app id is this app's. An id that is a path (an app outside the Store, Spotifast's) counts by
+    /// its file name only, so a folder in it (named after the user, say) can't make it another app's.
+    pub fn is_session(&self, app_id: &str) -> bool {
+        app_id.rsplit(['\\', '/']).next().unwrap_or(app_id).to_lowercase().contains(self.session)
+    }
 
     /// The processes whose audio sessions are lowered while the station plays it.
-    pub fn lowered_in(&self, procs: &[Proc]) -> Vec<u32> {
+    pub fn lowered_in(&self, procs: &[Proc]) -> Vec<u32> { self.lowered_with(procs, open_held) }
+
+    fn lowered_with<H>(&self, procs: &[Proc], open: impl Fn(u32) -> Option<(H, u64, u32)>) -> Vec<u32> {
         match self.sound {
-            Sound::Exe(exe) => procs.iter().filter(|p| p.exe.eq_ignore_ascii_case(exe)).map(|p| p.pid).collect(),
+            Sound::Exe(exe) => named(procs, exe),
+            Sound::Tree(exe) => with_descendants(procs, &named(procs, exe), open),
         }
     }
 
     /// The process whose tree the capture takes.
     pub fn root_in(&self, procs: &[Proc]) -> Option<u32> {
         match self.sound {
-            Sound::Exe(exe) => {
+            Sound::Exe(exe) | Sound::Tree(exe) => {
                 let mine: Vec<&Proc> = procs.iter().filter(|p| p.exe.eq_ignore_ascii_case(exe)).collect();
                 mine.iter().find(|p| !mine.iter().any(|q| q.pid == p.parent)).map(|p| p.pid)
             }
@@ -160,6 +245,9 @@ impl Player {
     pub fn pids(&self) -> Vec<u32> { self.lowered_in(&processes()) }
     pub fn root(&self) -> Option<u32> { self.root_in(&processes()) }
 }
+
+/// The processes with this exe name (any case).
+fn named(procs: &[Proc], exe: &str) -> Vec<u32> { procs.iter().filter(|p| p.exe.eq_ignore_ascii_case(exe)).map(|p| p.pid).collect() }
 
 // ---- which apps testers have, and which processes make their sound (logging only) ----
 
@@ -321,7 +409,7 @@ mod tests {
     fn setting() {
         let pick = |toml: &str| choose(crate::update::setting(toml, "player").as_deref());
         assert_eq!(pick("").0, 0);
-        assert_eq!(pick("").1, "player: auto (Spotify; the others only by name for now: player = deezer)");
+        assert_eq!(pick("").1, "player: auto (Spotify; the others only by name for now: player = deezer | spotifast)");
         assert!(pick("player = auto").1.starts_with("player: auto"));
         // bare, quoted (as the roadmap writes it), any case and spacing, comments: Spotify by name
         for t in ["player = spotify", "player = \"spotify\"", "player='Spotify'", "  PLAYER=SPOTIFY # mine"] {
@@ -331,10 +419,11 @@ mod tests {
         for t in ["player = deezer", "player = \"deezer\"", "PLAYER = Deezer # testing"] {
             assert_eq!(pick(t), (1, "player: Deezer (player = deezer in vi_radio.toml)".to_string()), "{t}");
         }
+        assert_eq!(pick("player = spotifast"), (2, "player: Spotifast (player = spotifast in vi_radio.toml)".to_string()));
         // an app this version does not have: auto, and the log says so
         let (i, msg) = pick("player = \"tidal\"");
         assert_eq!(i, 0);
-        assert!(msg.contains("`tidal`") && msg.contains("(spotify, deezer)") && msg.contains("auto (Spotify"), "{msg}");
+        assert!(msg.contains("`tidal`") && msg.contains("(spotify, deezer, spotifast)") && msg.contains("auto (Spotify"), "{msg}");
         assert_eq!(pick("# player = spotify").1, pick("").1);
         assert_eq!(pick("player = deezer\nplayer = spotify").0, 0);
     }
@@ -346,6 +435,9 @@ mod tests {
         assert!(SPOTIFY.is_session("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"));
         assert!(!SPOTIFY.is_session("Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic"));
         assert!(!SPOTIFY.is_session("Chrome"));
+        // an id that is a path: its file name (a v0.3.x Spotify id is never a path)
+        assert!(SPOTIFY.is_session(r"C:\Users\x\AppData\Roaming\Spotify\Spotify.exe"));
+        assert!(!SPOTIFY.is_session(r"C:\Users\spotifyfan\AppData\Local\Programs\Spotifast\spotifast.exe"));
         let procs = [
             p(4, 0, "System"),
             p(100, 50, "explorer.exe"),
@@ -382,6 +474,60 @@ mod tests {
         assert_eq!(DEEZER.lowered_in(&procs), vec![500, 501, 502]);
         assert_eq!(DEEZER.root_in(&procs), Some(500));
         assert_eq!(SPOTIFY.lowered_in(&procs), vec![200]);
+    }
+
+    #[test]
+    fn spotifast_matches_and_takes_its_tree() {
+        // in the media controls under its exe's path (PR #17), whatever the folders are called
+        assert!(SPOTIFAST.is_session(r"C:\Users\x\AppData\Local\Programs\Spotifast\spotifast.exe"));
+        assert!(SPOTIFAST.is_session("spotifast.exe"));
+        assert!(!SPOTIFAST.is_session("Spotify.exe") && !SPOTIFAST.is_session("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"));
+        assert!(!SPOTIFAST.is_session(r"C:\Spotifast\tools\other.exe"));
+        // the 2026-12-17 tree from PR #17: spotifast.exe -> soloist.exe -> conhost.exe, soloist.exe
+        let procs = [p(10944, 4, "explorer.exe"), p(8704, 10944, "spotifast.exe"), p(24648, 8704, "soloist.exe"),
+                     p(18744, 24648, "conhost.exe"), p(23672, 24648, "soloist.exe"),
+                     p(600, 8704, "old.exe"),     // started before spotifast.exe: its parent id was reused
+                     p(601, 600, "oldchild.exe"), // started later, but under a process that isn't ours
+                     p(700, 8704, "unknown.exe"), // a child whose start can't be read
+                     p(200, 10944, "Spotify.exe")];
+        let t = |pid: u32| -> u64 { match pid { 8704 => 1000, 24648 => 1010, 18744 => 1011, 23672 => 1012, 600 => 500,
+                                                601 => 2000, 700 => 0, _ => 1 } };
+        // each process as it is now: its start and its own record of its parent (the snapshot's here)
+        let live = |pid: u32| procs.iter().find(|p| p.pid == pid).map(|p| ((), t(pid), p.parent));
+        let mut got = SPOTIFAST.lowered_with(&procs, live); got.sort();
+        assert_eq!(got, vec![8704, 18744, 23672, 24648], "children started after their parent only");
+        assert_eq!(SPOTIFAST.root_in(&procs), Some(8704));
+        // its own start unknown, or it can't be opened: itself only
+        assert_eq!(SPOTIFAST.lowered_with(&procs, |pid| live(pid).map(|(h, t, pp)| (h, if pid == 8704 { 0 } else { t }, pp))), vec![8704]);
+        assert_eq!(SPOTIFAST.lowered_with(&procs, |pid| if pid == 8704 { None } else { live(pid) }), vec![8704]);
+        // soloist.exe 24648 ended after the snapshot and its id went to another process (started later, so its start
+        // alone would pass): that one names another parent, so neither it nor what the snapshot lists under it is taken
+        let mut got = SPOTIFAST.lowered_with(&procs, |pid| if pid == 24648 { Some(((), 5000, 777)) } else { live(pid) }); got.sort();
+        assert_eq!(got, vec![8704], "a reused id is not a child");
+        // a child that can't be opened: neither it nor its children
+        let mut got = SPOTIFAST.lowered_with(&procs, |pid| if pid == 24648 { None } else { live(pid) }); got.sort();
+        assert_eq!(got, vec![8704]);
+        // not running: nothing, even with soloist.exe around
+        assert!(SPOTIFAST.lowered_with(&procs[2..5], live).is_empty());
+        assert_eq!(SPOTIFAST.root_in(&procs[2..5]), None);
+        // Spotify's rule is unchanged by it
+        assert_eq!(SPOTIFY.lowered_with(&procs, live), vec![200]);
+    }
+
+    #[test]
+    fn a_process_read_as_the_tree_rule_reads_it() {
+        // this test process: open, its start known, and its own record of its parent the snapshot's (the struct and the
+        // call are right, else every child would be dropped)
+        let me = std::process::id();
+        let (_held, t, parent) = open_held(me).expect("this process opens");
+        assert!(t != 0);
+        let procs = processes();
+        assert_eq!(Some(parent), procs.iter().find(|p| p.pid == me).map(|p| p.parent));
+        assert!(open_held(0).is_none());
+        // and as a tree: a rule for this test exe takes this process (and whatever it started)
+        let exe: &'static str = Box::leak(procs.iter().find(|p| p.pid == me).unwrap().exe.clone().into_boxed_str());
+        let rule = Player { sound: Sound::Tree(exe), ..SPOTIFAST };
+        assert!(rule.lowered_in(&procs).contains(&me));
     }
 
     #[test]
@@ -481,7 +627,7 @@ mod tests {
         let props = s.TryGetMediaPropertiesAsync().unwrap().join().unwrap();
         println!("{}: {:?}, {} / {} (album {})", p.name, s.GetPlaybackInfo().unwrap().PlaybackStatus().unwrap(),
                  props.Title().unwrap(), props.Artist().unwrap(), props.AlbumTitle().unwrap());
-        let Sound::Exe(exe) = p.sound;
+        let (Sound::Exe(exe) | Sound::Tree(exe)) = p.sound;
         let root = p.root().unwrap_or_else(|| panic!("no {exe} process"));
         println!("{} sound from the process tree of pid {root} ({} {exe} processes)", p.name, p.pids().len());
         // the volumes inject.rs lowers while the station plays: read only here
