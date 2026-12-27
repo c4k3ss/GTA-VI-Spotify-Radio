@@ -156,7 +156,7 @@ next game start, so no box comes up while you play.
 
 The runtimes (the compatibility layers that run the Xbox game on PC) all run the same game build, and the mod finds the
 game by its code, so it should work on any of them. Only a real run shows it does, and so far only Coroq, Darner, larp,
-Larp-More-Better, VODKA and YOTIKZ have been tried.
+Larp-More-Better, Tequila, VODKA and YOTIKZ have been tried.
 
 | Runtime | Runtime version | Mod version | Result | Report |
 | --- | --- | --- | --- | --- |
@@ -166,6 +166,7 @@ Larp-More-Better, VODKA and YOTIKZ have been tried.
 | larp | 1.3.0 | v0.3.1 | Works; can crash the game after a long session (fixed in v0.3.2-rc.1) | c4k3ss (maintainer) |
 | Larp-More-Better | 0.8.1 | v0.3.3 | Works | [hoeangg](../../issues/41) |
 | Larp-More-Better | 0.6.2 | v0.3.3-rc.2 | Works; boomboxes and portable radios showed the wrong song name (should be fixed in v0.3.3-rc.3) | [A6uh](../../issues/26) |
+| Tequila | 0.7.2 | v0.3.5 | Works (loaded by ViceASI, with BetterSettings) | [RBSyukri](../../issues/51) |
 | VODKA | 0.9.1 | v0.3.4-rc.2 | Works | c4k3ss (maintainer) |
 | VODKA | 0.9.0 | v0.3.4-rc.2 | Works | c4k3ss (maintainer) |
 | VODKA | 0.8.1 | v0.3.4-rc.1 | Works | c4k3ss (maintainer) |
