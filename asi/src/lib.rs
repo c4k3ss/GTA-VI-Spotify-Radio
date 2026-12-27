@@ -40,6 +40,7 @@ pub mod close;
 pub mod pad;
 pub mod player;
 mod hidpad;
+mod notices;
 
 /// The game build every address in this DLL is for: the Xbox Series master build 1.0.2.1 (larp maps it as
 /// larp-image-b99f876b74d4a77f.dll; other runtimes as <runtime>-image-<hash>.dll). Its PE header says this; it is only
