@@ -29,10 +29,11 @@
 > This branch integrates upstream **v0.3.4** and documentation through `bc7a703`,
 > retaining the Linux playback/recovery fixes from #42/#43 and extending log
 > privacy to Wine/Linux. Windows-only playback features stay on the Windows path.
-> **This integration has not been tested in game.** Earlier Linux builds had
-> player-confirmed audio, metadata, icon/covers, menu/map pause, controller skips
-> and clean audio handback on CachyOS, Proton Experimental, LarpCity v1.3.1-linux
-> and ViceHook.
+> **This v0.3.4 integration has been player-tested** on CachyOS, Proton
+> Experimental, LarpCity v1.3.1-linux and ViceHook: audio, song names, changing
+> covers, menu pause/resume, controller skips and output handback on game close
+> worked in the latest run. This is a short functional check, not a guarantee
+> of reliability; see [Linux test results and limitations](tools/linux/README.md#tested-setup).
 > Other Linux runners and distributions are unverified. The latest published binary is
 > [`linux-proton-v0.3.3.2`](https://github.com/vantajem/GTA-VI-Spotify-Radio-Linux/releases/tag/linux-proton-v0.3.3.2)
 > and predates #42/#43 and this integration. Build from source to test those

@@ -41,20 +41,22 @@ No release or account integration is enabled by this source update.
 
 The published `linux-proton-v0.3.3.2` release predates #42/#43 and this
 integration; build from source for these changes.
-See the [integration decisions and validation limits](../../docs/linux-upstream-refresh.md).
 
 ## Tested setup
 
-**The v0.3.4 integration has not been tested in game.** The following results
-are historical, from earlier Linux builds on CachyOS, Proton Experimental,
-LarpCity v1.3.1-linux, ViceHook, GTA VI Xbox Series 1.0.2.1 and native desktop
-Spotify. Player tests confirmed:
+**The v0.3.4 integration was player-tested on 2026-12-27** on CachyOS,
+Proton Experimental, LarpCity v1.3.1-linux, ViceHook, GTA VI Xbox Series
+1.0.2.1 and native desktop Spotify. The latest short run confirmed:
 
 - In-car audio, song metadata, station icon and changing covers.
-- Menu/map pause and resume.
+- Menu pause and resume (map pause was also confirmed on earlier Linux builds).
 - D-pad left + B/X to skip tracks.
-- No brief desktop audio burst on capture, radio-off handback or Alt+F4.
-- Acceptably short pause delay after leaving a car whose radio stops.
+- Closing the game and returning Spotify to desktop output; the helper logged
+  `Spotify output handback settled`.
+
+An earlier run left Spotify routed to the virtual output after exit and needed
+manual rerouting. The latest run completed handback, but this does not establish
+that intermittent exit recovery issues are resolved.
 
 This does not validate other runners. VODKA, Larp-More-Better, other
 distributions, Steam Deck and Flatpak Spotify remain unverified. Windows
