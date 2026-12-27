@@ -405,9 +405,9 @@ impl Link {
         log(&format!("player: {} -> {} (the app played last)", from.name, to.name));
         crate::inject::feed_off();
         let mut paused = false;
-        // an app that only shows the song (Spotifast with Spotify open plays through Spotify; Spotify playing on another
-        // device) has no stream of its own here (measured 2026-12-27) and is left as it is: pausing it would pause the
-        // music where it plays
+        // an app that only shows the song is left as it is: pausing it would pause the music where it plays. Seen
+        // 2026-12-27 both ways between Spotify and Spotifast (one plays, the other shows it): the one showing it had no
+        // stream of its own here. Spotify playing on another device is expected to be the same (not measured)
         if self.ours_playing && self.last_playing {
             if let Some(s) = old {
                 // a stream of its own running on this PC, or sound: lowered, it may be all but silent between songs
