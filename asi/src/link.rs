@@ -169,7 +169,7 @@ impl Link {
 fn run() {
     // Core Audio (inject.rs, Spotify's session volume) needs COM on this thread; WinRT works in the same MTA
     unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED); }
-    let toml = std::fs::read_to_string(crate::our_dir().join("vi_radio.toml")).unwrap_or_default();
+    let toml = read_toml(&crate::our_dir());
     let lufs = toml_num(&toml, "local_files_lufs").filter(|v| (-30.0..=-5.0).contains(v)).unwrap_or(-14.0);
     let loud = crate::loud::Loud::new(toml_bool(&toml, "normalize_local_files").unwrap_or(true), lufs);
     if let Some(db) = volume_db(&toml) {
@@ -887,6 +887,14 @@ pub fn split_features(title: &str) -> (String, Vec<String>) {
     (if t.is_empty() { title.to_string() } else { t }, feats)
 }
 
+/// The text of `dir`'s vi_radio.toml; one that cannot be read is logged and leaves every setting at its default.
+fn read_toml(dir: &std::path::Path) -> String {
+    crate::toml_file::read(dir).unwrap_or_else(|e| {
+        log(&format!("link: vi_radio.toml cannot be read ({e}); the default settings are used"));
+        String::new()
+    })
+}
+
 /// `key = true` / `key = false` (any spacing and case, `#` comments) in vi_radio.toml; None = not set.
 fn toml_bool(toml: &str, key: &str) -> Option<bool> {
     match toml_value(toml, key)?.as_str() { "true" => Some(true), "false" => Some(false), _ => None }
@@ -989,6 +997,22 @@ mod tests {
         assert_eq!(toml_bool("pause_on_start = maybe", "pause_on_start"), None);
         assert_eq!(toml_bool("pause_on_start_x = false", "pause_on_start"), None);
         assert_eq!(toml_bool("pause_on_start = true\npause_on_start = false", "pause_on_start"), Some(false));
+    }
+    #[test]
+    fn settings_file() {
+        use crate::toml_file::tests::{encodings, not_text, temp_dir};
+        let dir = temp_dir("link");
+        assert_eq!(read_toml(&dir), ""); // no file: the defaults
+        for (what, bytes) in encodings("pause_on_start = false\nvolume_db = 4\n") {
+            std::fs::write(dir.join("vi_radio.toml"), bytes).unwrap();
+            let toml = read_toml(&dir);
+            assert_eq!((toml_bool(&toml, "pause_on_start"), volume_db(&toml)), (Some(false), Some(4.0)), "{what}");
+        }
+        for (what, bytes) in not_text() {
+            std::fs::write(dir.join("vi_radio.toml"), bytes).unwrap();
+            assert_eq!(read_toml(&dir), "", "{what}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
     fn features() {

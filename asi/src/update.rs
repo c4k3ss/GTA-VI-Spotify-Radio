@@ -361,7 +361,12 @@ fn run() {
 
 /// Read the settings and check. `interactive` (launch): an update in `ask` mode is asked about.
 fn check_now(dir: &Path, me: &Path, interactive: bool) {
-    let (m, bad) = Modes::parse(&std::fs::read_to_string(dir.join("vi_radio.toml")).unwrap_or_default());
+    let toml = match crate::toml_file::read(dir) {
+        Ok(t) => t,
+        // it may say `auto_update = off`: the default (on) must not take its place
+        Err(e) => { log(&format!("update: vi_radio.toml cannot be read ({e}); not checking")); return; }
+    };
+    let (m, bad) = Modes::parse(&toml);
     for b in bad { log(&format!("update: `{b}` in vi_radio.toml is not on, ask or off; the default is used")); }
     if m.stable == Mode::Off {
         log("update: auto_update = off in vi_radio.toml; not checking");
@@ -807,6 +812,47 @@ mod tests {
         assert_eq!(bad, vec!["auto_update = maybe".to_string(), "auto_update_rc = yes".to_string()]);
         // another key that starts the same is another setting
         assert_eq!(modes("auto_update_rc = on\nauto_updates = off"), m(On, On));
+    }
+
+    /// What check_now logs with `toml` as the vi_radio.toml (None: no file). It never gets to the network: past the
+    /// settings it stops at a vi_radio_update.txt that cannot be read.
+    fn logged_by_check(dir: &Path, toml: Option<&[u8]>) -> String {
+        static ONE: Mutex<()> = Mutex::new(()); // the tests share the log
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let file = dir.join("vi_radio.toml");
+        let _ = std::fs::remove_file(&file);
+        if let Some(t) = toml { std::fs::write(&file, t).unwrap(); }
+        std::fs::create_dir_all(dir.join("vi_radio_update.txt")).unwrap();
+        assert!(State::read(dir).is_err());
+        let whole = || std::fs::read(crate::our_dir().join("vi_radio.log")).unwrap_or_default();
+        let before = whole().len();
+        check_now(dir, &dir.join("vi_radio.asi"), false);
+        // other tests log too, but nothing about checking
+        String::from_utf8_lossy(&whole()[before..]).lines().filter(|l| l.contains("not checking")).map(|l| l[7..].to_string() + "\n").collect()
+    }
+
+    #[test]
+    fn settings_file_decides_about_the_check() {
+        use crate::toml_file::tests::{encodings, temp_dir};
+        let dir = temp_dir("update");
+        let went_on = logged_by_check(&dir, Some(b"auto_update = on\n"));
+        assert!(went_on.starts_with("update: vi_radio_update.txt cannot be read"), "{went_on}");
+        assert_eq!(logged_by_check(&dir, None), went_on, "no file"); // the default is on, and nothing said about the file
+        for (what, bytes) in encodings("auto_update = off\nvolume_db = 4\n") {
+            assert_eq!(logged_by_check(&dir, Some(&bytes)), "update: auto_update = off in vi_radio.toml; not checking\n", "{what}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn no_check_with_an_unreadable_settings_file() {
+        use crate::toml_file::tests::{not_text, temp_dir};
+        let dir = temp_dir("update_unreadable");
+        // it may say off: no check, and one line that says so
+        for (what, bytes) in not_text() {
+            let l = logged_by_check(&dir, Some(&bytes));
+            assert!(l.starts_with("update: vi_radio.toml cannot be read (") && l.lines().count() == 1, "{what}: {l}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn rel(tag: &str, rc: bool) -> Release {
