@@ -1,10 +1,12 @@
 name: Release
 
 # Push a tag like v0.1.0 and this builds the DLL (with assets/icon.png embedded) and attaches to a GitHub
-# release of that tag: vi_radio.zip (vi_radio.asi), the DLL on its own as vi_radio.asi and as
+# release of that tag: vi_radio.zip (vi_radio.asi and the license files), the DLL on its own as vi_radio.asi and as
 # vi_radio.dll (what installed copies of each kind update themselves from, see asi/src/update.rs; copies installed as
-# vi_radio.dll before 0.3 look for that name), vi_radio.pdb (its symbols, for crash reports: larp names the faulting
-# address as vi_radio.asi+0x...) and SHA256SUMS.txt.
+# vi_radio.dll before 0.3 look for that name; the license text is built into the DLL, see asi/src/notices.rs),
+# vi_radio-symbols.zip (vi_radio.pdb, its symbols, for crash reports: larp names the faulting address as
+# vi_radio.asi+0x...; zipped with the license files because the PDB holds Rust's debugger visualizers) and
+# SHA256SUMS.txt.
 
 on:
   push:
@@ -65,8 +67,10 @@ jobs:
           Copy-Item asi/target/release/vi_radio.dll dist/
           Copy-Item asi/target/release/vi_radio.dll dist/vi_radio.asi
           Copy-Item asi/target/release/vi_radio.pdb dist/
-          Compress-Archive -Path dist/vi_radio.asi -DestinationPath vi_radio.zip
-          $lines = foreach ($f in @("vi_radio.zip", "dist/vi_radio.asi", "dist/vi_radio.dll")) {
+          $legal = @("LICENSE", "LICENSE-MIT", "NOTICE.md", "THIRD-PARTY-NOTICES.txt", "BRANDING.md")
+          Compress-Archive -Path (@("dist/vi_radio.asi") + $legal) -DestinationPath vi_radio.zip
+          Compress-Archive -Path (@("dist/vi_radio.pdb") + $legal) -DestinationPath vi_radio-symbols.zip
+          $lines = foreach ($f in @("vi_radio.zip", "dist/vi_radio.asi", "dist/vi_radio.dll", "vi_radio-symbols.zip")) {
             "$((Get-FileHash $f -Algorithm SHA256).Hash.ToLower())  $(Split-Path $f -Leaf)"
           }
           $lines | Out-File -Encoding ascii SHA256SUMS.txt
@@ -90,7 +94,7 @@ jobs:
             vi_radio.zip
             dist/vi_radio.asi
             dist/vi_radio.dll
-            dist/vi_radio.pdb
+            vi_radio-symbols.zip
             SHA256SUMS.txt
 
       # Post the release in Discord: a stable one in #announcements pinging Radio pings, a pre-release (a tag with
