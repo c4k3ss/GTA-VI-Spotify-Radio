@@ -191,11 +191,12 @@ loudness, turn it on.
 ## Tested Layers
 
 The runtimes (the compatibility layers that run the Xbox game on PC) all run the same game build, and the mod finds the
-game by its code, so it should work on any of them. Only a real run shows it does, and so far only Darner, larp,
+game by its code, so it should work on any of them. Only a real run shows it does, and so far only Coroq, Darner, larp,
 Larp-More-Better, VODKA and YOTIKZ have been tried.
 
 | Runtime | Runtime version | Mod version | Result | Report |
 | --- | --- | --- | --- | --- |
+| Coroq | not given | v0.3.5-rc.1 | Works; v0.3.4 had no song text, station name or icon there, since Coroq loads the game at the top of memory (fixed in v0.3.5-rc.1) | [victorsousazor91-svg](../../issues/47) |
 | Darner | 2026.12.24.02 Native | v0.3.4 | Works; controller skips tested with a DualShock 4 over Bluetooth | [A6uh](../../issues/46) |
 | larp | 1.3.0 | v0.3.2 | Works (short session) | c4k3ss (maintainer) |
 | larp | 1.3.0 | v0.3.1 | Works; can crash the game after a long session (fixed in v0.3.2-rc.1) | c4k3ss (maintainer) |
