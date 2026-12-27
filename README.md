@@ -13,6 +13,7 @@
   <a href="#screenshots">Screenshots</a> •
   <a href="#requirements">Requirements</a> •
   <a href="#install">Install</a> •
+  <a href="#other-music-apps">Other Music Apps</a> •
   <a href="#tested-layers">Tested Layers</a> •
   <a href="#what-it-touches">What It Touches</a> •
   <a href="#how-it-works">How It Works</a> •
@@ -23,6 +24,8 @@
 ## Features
 
 * **A station on the wheel** - "Spotify", with its own icon, next to the game's stations
+* **Other music apps** - Deezer, Spotifast and Apple Music too (from v0.4.0): the station takes the app's name and logo,
+  and follows the app you played last
 * **Through the game's audio** - Spotify plays from the car's speakers like any station, with the game's radio volume
   and the car's sound
 * **As loud as the game's stations** - the game sets every song to its own loudness target; your music is matched to
@@ -60,7 +63,7 @@ And with `album_art = true`, showing the cover of the song:
   The DLL finds the game by its code; on any other game build it logs it and changes nothing.
 * The **Spotify desktop app** (Free or Premium), not the web player, with Settings > Display > "Show desktop overlay
   when using media keys" on: the mod finds and controls Spotify through Windows' media controls, which that setting
-  turns off.
+  turns off. Or **Deezer**, **Spotifast** or **Apple Music**: see [Other Music Apps](#other-music-apps).
 * **Windows 11**. Windows 10 is untested: capturing one app's audio needs a recent Windows.
 
 ## Install
@@ -74,7 +77,8 @@ And with `album_art = true`, showing the cover of the song:
    * **Other runtimes** (see [Tested Layers](#tested-layers)): an .asi loader such as [VISE](https://github.com/letilav0/VISE) (its `plugins\`
      folder) or [ViceASI](https://github.com/PEVsufferer/ViceASI) (its own folder, `plugins\` or `scripts\`).
    An older install as `vi_radio.dll` keeps working and updating; delete it if you switch to the .asi.
-4. Start the game, get in a car, open the radio wheel and pick **Spotify**. Spotify can be opened before or after.
+4. Start the game, get in a car, open the radio wheel and pick **Spotify** (named after your app if you use another
+   one, see [Other Music Apps](#other-music-apps)). Spotify can be opened before or after.
 
 Close the game window (its X or Alt+F4): Spotify then gets its volume back at once. After a crash, a forced end of the
 process, or the game ending or restarting itself from its own menu, Spotify stays turned down until the next game
@@ -125,10 +129,11 @@ paused (unless it was already playing before the station took it and `pause_on_s
 Spotify then plays only through the station.
 
 **Album cover:** `album_art = true` in `vi_radio.toml` shows the cover of the song that's playing as the station's icon
-(the one Spotify gives Windows for its media controls, cropped square). A song without a cover shows the Spotify icon.
+(the one Spotify gives Windows for its media controls, cropped square). A song without a cover shows the app's logo.
 
 **Your own icon:** the Spotify icon is built into `vi_radio.asi`; no separate icon file is needed. An optional
-`icon_rgba.bin` next to it overrides the built-in icon, so existing icons keep working. Any square picture works:
+`icon_rgba.bin` next to it overrides the built-in icon, so existing icons keep working; it then stays the same
+whichever app the station plays. Any square picture works:
 with Python and Pillow, run `python tools/make_icon.py picture.png icon_rgba.bin`, then put the file next to
 `vi_radio.asi`. A missing, unreadable or incorrectly sized override falls back to the built-in icon.
 
@@ -152,6 +157,37 @@ next game start, so no box comes up while you play.
 **Something wrong?** [Open a bug report](../../issues/new?template=bug_report.yml) and attach `vi_radio.log` (next to
 `vi_radio.asi`); it says what the mod did.
 
+## Other Music Apps
+
+From v0.4.0 the station also plays **Deezer** (its desktop app), **Spotifast** (an open-source Spotify client, Premium
+only) and **Apple Music** (its Windows app from the Microsoft Store), with that app's name and logo on the wheel.
+Everything above works the same way for them unless it says Spotify only: the music through the game, the song and
+artist on the wheel, the album cover, skipping, following the radio, `continuous_playback`, `pause_on_start`,
+`volume_db`, the dancing, and the volume put back when you close the game.
+
+**Which app it plays:** by default (`player = auto`) the station follows the app you played last. Start a song in
+another app and about a second later the station moves to it: the app you left is paused and gets its volume back. An
+app only takes over once it plays and is heard on your PC, so a paused app, or one that only shows what plays on
+another device, never takes the station. If the app the station follows is closed, the station moves to the one
+playing, or else to the first one open (Spotify, Spotifast, Apple Music, Deezer, in that order), and starts it when you
+tune in. To keep the station on one app whatever else plays, put `player = spotify`, `deezer`, `spotifast` or
+`applemusic` in `vi_radio.toml`.
+
+**Spotify only:** every artist of a song (the other apps show the artist they give Windows' media controls) and the
+loudness matching of local files. For now the other apps play songs as they send them; in our tests they came out
+within about 2 dB of the game's own stations (Apple Music a little quieter). If one has a setting that evens out song
+loudness, turn it on.
+
+**Good to know:**
+
+* **Spotify and Spotifast together** share playback (Spotify Connect): one of them plays the music and the other only
+  shows it. The station follows the one that plays. With `player = spotify` or `player = spotifast`, the music has to
+  play in that app (pick it in the other one's device list).
+* **The station's name** on the radio wheel changes the next time you open the wheel; the logo, the cover and the song
+  change at once.
+* Tested with Deezer's desktop app, Spotifast 0.19 and Apple Music 1.1795. If another version doesn't work,
+  [open a bug report](../../issues/new?template=bug_report.yml) with your `vi_radio.log`.
+
 ## Tested Layers
 
 The runtimes (the compatibility layers that run the Xbox game on PC) all run the same game build, and the mod finds the
@@ -165,6 +201,7 @@ Larp-More-Better, VODKA and YOTIKZ have been tried.
 | larp | 1.3.0 | v0.3.1 | Works; can crash the game after a long session (fixed in v0.3.2-rc.1) | c4k3ss (maintainer) |
 | Larp-More-Better | 0.8.1 | v0.3.3 | Works | [hoeangg](../../issues/41) |
 | Larp-More-Better | 0.6.2 | v0.3.3-rc.2 | Works; boomboxes and portable radios showed the wrong song name (should be fixed in v0.3.3-rc.3) | [A6uh](../../issues/26) |
+| VODKA | 0.9.1 | v0.4.0-rc.1 | Works with Spotify, Deezer, Spotifast and Apple Music; switching between Spotify, Apple Music and Deezer | c4k3ss (maintainer) |
 | VODKA | 0.9.1 | v0.3.4-rc.2 | Works | c4k3ss (maintainer) |
 | VODKA | 0.9.0 | v0.3.4-rc.2 | Works | c4k3ss (maintainer) |
 | VODKA | 0.8.1 | v0.3.4-rc.1 | Works | c4k3ss (maintainer) |
@@ -194,7 +231,9 @@ and tested by [vantajem](../../issues/21). We can't test it ourselves.
   device Spotify plays on is turned down, and `vi_radio_spotify_devices.txt` lists it until its volume is back. That
   works for a headset that was switched off meanwhile too: it has its old volume when it is back. If the game ends any
   other way (a crash, a forced end of the process, the game ending or restarting itself), or Spotify has no
-  sound output at that moment, the next game start puts it back (or raise Spotify in the volume mixer yourself).
+  sound output at that moment, the next game start puts it back (or raise Spotify in the volume mixer yourself). With
+  another music app it is that app's volume, kept in its own `vi_radio_<app>_volume.txt` and
+  `vi_radio_<app>_devices.txt` (`deezer`, `spotifast`, `applemusic`).
 * **The game window's messages**: it watches the thread that owns the game window for the window being closed
   (two Windows message hooks on that one thread; nothing in other programs). While Spotify is turned down, the close
   waits about half a second, so Spotify can be paused and get its volume back first. A console handler does the same
@@ -203,7 +242,10 @@ and tested by [vantajem](../../issues/21). We can't test it ourselves.
   never your microphone or any other app), to play it through the station and to follow its beat for the dancing. Some
   antivirus programs, Kaspersky for one, count any audio recording as microphone access, so they may ask whether the
   game's runtime may use the microphone. That's this capture: allow it, or the station can't play
-  Spotify.
+  Spotify. Another music app's sound is recorded the same way: Deezer's processes, Spotifast's player processes
+  (`soloist.exe`) or Apple Music's audio helper (`AMPLibraryAgent.exe`).
+* **Which music app you're playing** (`player = auto`): it reads each supported app's play state from Windows' media
+  controls, and how loud each one is through Windows' audio meters (read-only), to see which one you play.
 * **Spotify's playback**: it plays and pauses Spotify through Windows' media controls (the ones your keyboard's media
   keys use), pauses a Spotify that was already playing when the game world loads (unless `pause_on_start = false`), and
   reads the song from them and the artists (and whether it is a local file) from Spotify's window (UI Automation,
@@ -225,7 +267,8 @@ and tested by [vantajem](../../issues/21). We can't test it ourselves.
 * **A message box**, only with `auto_update = ask` (or `auto_update_rc = ask`) and only when an update is out: it
   asks at game start whether to update, and says when the update is in place.
 * **Files next to the DLL**: `vi_radio.log` (what it did; look here if something is off), `vi_radio_state.json`,
-  `vi_radio_spotify_volume.txt`, `vi_radio_spotify_devices.txt`, `vi_radio_loudness.txt` (local files measured); after an update `vi_radio.asi.old` and `vi_radio_update.txt` for a while.
+  `vi_radio_spotify_volume.txt`, `vi_radio_spotify_devices.txt`, `vi_radio_loudness.txt` (local files measured), the
+  same two volume files for another music app you use; after an update `vi_radio.asi.old` and `vi_radio_update.txt` for a while.
 
 ## How It Works
 
@@ -271,8 +314,31 @@ them out.
 
 * **[VI-Patch](https://github.com/ZiZc3/VI-Patch)** (PS5): the custom radio's wave player method, found again on the
   Xbox build
+* **[SrCapuchino](https://github.com/SrCapuchino)** ([#16](../../pull/16)): Deezer
+* **[iamRJANO](https://github.com/iamRJANO)** ([#17](../../pull/17)): Spotifast, and following the app that plays
+* **[sebastianv66](https://github.com/sebastianv66)** ([#15](../../pull/15)): Apple Music
+* **[vantajem](https://github.com/vantajem)**: the Linux/Proton version on the [`linux`](../../tree/linux) branch
 
 ## License
 
-[Wavestar Noncommercial License 1.0](LICENSE), see [NOTICE.md](NOTICE.md). Not affiliated with Rockstar Games, Take-Two Interactive or Spotify. Contains no game files or game
+From v0.4.0-rc.1 on, the [Wavestar Noncommercial License 1.0](LICENSE). In short (the license text is what counts):
+
+- **Free for noncommercial use:** use the mod, change it, and share it, changed or not.
+- **Nobody may sell it or charge for it**, changed or not: no paid downloads, no paid memberships or packs that
+  include it, no links that pay per download, and no ad walls in front of the download.
+- **Videos and streams are fine, monetized ones too** (ads, sponsorships, affiliate links, memberships), as long as
+  the mod itself isn't sold or put behind a paid tier.
+- **Sharing it for free is fine even if you earn money elsewhere** (a monetized channel, tips, donations), as long
+  as everyone gets it the same way, getting it never needs a payment, a tip, or a follow or subscription, and you
+  aren't sharing it to advertise or sell another product or service. Promoting your own videos, streams and similar
+  content is fine.
+- **Whoever shares it** includes the license (or its link) and its `Required Notice` line.
+- **A changed version needs its own name**, and its own logo if it has one, and must not pose as the original. It
+  may say it's based on, or works with, this mod ([BRANDING.md](BRANDING.md)).
+
+Releases up to v0.3.5 stay under the [MIT License](LICENSE-MIT), and so does code contributed under it
+([NOTICE.md](NOTICE.md)). How contributions are licensed: [CONTRIBUTING.md](CONTRIBUTING.md). [NOTICE.md](NOTICE.md)
+also lists the logos and images the license doesn't cover.
+
+Not affiliated with Rockstar Games, Take-Two Interactive, Spotify, Deezer or Apple. Contains no game files or game
 code.
