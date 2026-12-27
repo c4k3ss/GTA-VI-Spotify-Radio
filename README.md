@@ -85,8 +85,10 @@ process, or the game ending or restarting itself from its own menu, Spotify stay
 start; raise it in Windows' volume mixer meanwhile.
 
 Settings go in a `vi_radio.toml` text file next to `vi_radio.asi`, one per line, e.g. `album_art = true`. All are
-optional; the ones below are explained where they matter. You make this file yourself, in Notepad for example (UTF-8 and
-UTF-16 both work); if it can't be read, `vi_radio.log` says so, the defaults are used and nothing updates.
+optional; the ones below are explained where they matter. If there's no such file, the mod makes one at the first
+start that lists every setting with a `#` in front (a line starting with `#` does nothing): remove the `#` to use one.
+Edit it in Notepad, for example (UTF-8 and UTF-16 both work); if it can't be read, `vi_radio.log` says so, the defaults
+are used and nothing updates.
 
 Keep Spotify's **Normalize volume** on (Settings > Playback, level *Normal*): songs then come out as loud as the
 game's. With normalization off everything plays louder.

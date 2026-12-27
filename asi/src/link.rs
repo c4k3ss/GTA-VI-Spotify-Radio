@@ -999,6 +999,13 @@ mod tests {
         assert_eq!(toml_bool("pause_on_start = true\npause_on_start = false", "pause_on_start"), Some(false));
     }
     #[test]
+    fn the_settings_template_sets_nothing() {
+        let t = crate::toml_file::TEMPLATE;
+        for k in crate::toml_file::tests::keys_read() {
+            assert_eq!((toml_value(t, &k), crate::update::setting(t, &k)), (None, None), "{k}");
+        }
+    }
+    #[test]
     fn settings_file() {
         use crate::toml_file::tests::{encodings, not_text, temp_dir};
         let dir = temp_dir("link");

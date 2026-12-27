@@ -24,6 +24,8 @@ Merged contributions:
   (#2, #4)
 - Copyright (c) 2026 A6uh: DualShock 4 skips (#23)
 - Copyright (c) 2026 TyuTheSavage: the cloned station's sound ID (#6)
+- Copyright (c) 2026 Papxx: vi_radio.toml read as UTF-16 or with a byte order mark, and no update check when it can't
+  be read (#53)
 
 Contributions that c4k3ss rewrote for this project. The rewritten code was written by c4k3ss but is based on these
 contributions and may contain parts of them:

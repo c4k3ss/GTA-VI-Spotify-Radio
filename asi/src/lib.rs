@@ -371,7 +371,16 @@ fn start_up() -> u32 { unsafe {
     // the station name, then the text lookup's hook that answers it (and the song names, step 4), then our wheel row
     // that hands its key out
     // the app the station follows (player.rs): before its name is written, and before the threads that use it start
-    player::init(&std::fs::read_to_string(our_dir().join("vi_radio.toml")).unwrap_or_default());
+    // no vi_radio.toml yet: one listing every setting, commented out (toml_file.rs), so players find where they go
+    match toml_file::create_if_missing(&our_dir()) {
+        Ok(true) => log("settings: no vi_radio.toml; made one that lists every setting, all commented out (nothing changes)"),
+        Ok(false) => {}
+        Err(e) => log(&format!("settings: no vi_radio.toml, and making one failed ({e}); the defaults are used")),
+    }
+    player::init(&toml_file::read(&our_dir()).unwrap_or_else(|e| {
+        log(&format!("player: vi_radio.toml cannot be read ({e}); player = auto"));
+        String::new()
+    }));
     setup::write_name(clone + setup::NAME_OFF, player::active().name);
     let (tbuf, abuf, sgen) = match songs::install(base, clone + setup::NAME_OFF) {
         Ok(x) => x,
