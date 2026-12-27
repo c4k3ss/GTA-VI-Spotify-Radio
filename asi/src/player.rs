@@ -46,6 +46,9 @@ pub struct Player {
     pub local_files: bool,
     /// Issue #11's diagnostics: the app's settings file and its own volume slider (diag.rs).
     pub diagnostics: bool,
+    /// The media controls' artist field can hold "Artist \u{2014} Album" (Apple Music): split there, the album taken
+    /// from it when the album field is empty (link.rs split_artist_album).
+    pub artist_album: bool,
 }
 
 pub static SPOTIFY: Player = Player {
@@ -59,6 +62,7 @@ pub static SPOTIFY: Player = Player {
     all_artists: true,
     local_files: true,
     diagnostics: true,
+    artist_album: false,
 };
 
 /// Deezer's desktop app (from PR #16 by SrCapuchino, who tested its Microsoft Store version 8.0.10): its media session's
@@ -76,6 +80,7 @@ pub static DEEZER: Player = Player {
     all_artists: false,
     local_files: false,
     diagnostics: false,
+    artist_album: false,
 };
 
 /// Spotifast (spotifast.exe, an open-source Spotify client; from PR #17 by iamRJANO): in Windows' media controls under
@@ -94,11 +99,33 @@ pub static SPOTIFAST: Player = Player {
     all_artists: false,
     local_files: false,
     diagnostics: false,
+    artist_album: false,
+};
+
+/// Apple Music's Windows app (Microsoft Store; PR #15 by sebastianv66): its media session's app id is
+/// AppleInc.AppleMusicWin_nzyj5cx40ttqa!App, and its artist field holds "Artist \u{2014} Album" with the album field
+/// empty. Its sound comes from a helper, AMPLibraryAgent.exe, which Windows starts (its parent is svchost.exe, not
+/// AppleMusic.exe); the window process has no audio session (seen 2026-12-27, version 1.1795, normal and Lossless songs,
+/// the same AMPLibraryAgent.exe across songs). Its rule takes AMPLibraryAgent.exe and what it starts: exactly the tree
+/// the capture takes, so nothing is captured that isn't also lowered (PR #15 saw protected songs play through Windows'
+/// mfpmp.exe; one started by AMPLibraryAgent.exe is in both).
+pub static APPLE_MUSIC: Player = Player {
+    key: "applemusic",
+    name: "Apple Music",
+    session: "appleinc.applemusicwin",
+    sound: Sound::Tree("AMPLibraryAgent.exe"),
+    volume_file: "vi_radio_applemusic_volume.txt",
+    devices_file: "vi_radio_applemusic_devices.txt",
+    icon: include_bytes!("../../assets/icon_applemusic.png"),
+    all_artists: false,
+    local_files: false,
+    diagnostics: false,
+    artist_album: true,
 };
 
 /// Every app the station can follow. `player = auto` takes the first (Spotify) for now; the others are picked by name
 /// while they are tested.
-pub static PLAYERS: [&Player; 3] = [&SPOTIFY, &DEEZER, &SPOTIFAST];
+pub static PLAYERS: [&Player; 4] = [&SPOTIFY, &DEEZER, &SPOTIFAST, &APPLE_MUSIC];
 
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
@@ -115,9 +142,11 @@ pub fn init(toml: &str) {
 }
 
 /// `player = auto` or not set, `player = "spotify"`: (index into PLAYERS, the log line). A value that names no app
-/// here counts as auto.
+/// here counts as auto. Spaces (setting() drops them), `_` and `-` don't count: `apple_music`, `Apple Music` and
+/// `apple-music` all name Apple Music.
 fn choose(v: Option<&str>) -> (usize, String) {
-    let v = v.unwrap_or("");
+    let v: String = v.unwrap_or("").chars().filter(|c| *c != '_' && *c != '-').collect();
+    let v = v.as_str();
     if let Some(i) = PLAYERS.iter().position(|p| p.key == v) {
         return (i, format!("player: {} (player = {v} in vi_radio.toml)", PLAYERS[i].name));
     }
@@ -409,7 +438,7 @@ mod tests {
     fn setting() {
         let pick = |toml: &str| choose(crate::update::setting(toml, "player").as_deref());
         assert_eq!(pick("").0, 0);
-        assert_eq!(pick("").1, "player: auto (Spotify; the others only by name for now: player = deezer | spotifast)");
+        assert_eq!(pick("").1, "player: auto (Spotify; the others only by name for now: player = deezer | spotifast | applemusic)");
         assert!(pick("player = auto").1.starts_with("player: auto"));
         // bare, quoted (as the roadmap writes it), any case and spacing, comments: Spotify by name
         for t in ["player = spotify", "player = \"spotify\"", "player='Spotify'", "  PLAYER=SPOTIFY # mine"] {
@@ -423,7 +452,11 @@ mod tests {
         // an app this version does not have: auto, and the log says so
         let (i, msg) = pick("player = \"tidal\"");
         assert_eq!(i, 0);
-        assert!(msg.contains("`tidal`") && msg.contains("(spotify, deezer, spotifast)") && msg.contains("auto (Spotify"), "{msg}");
+        assert!(msg.contains("`tidal`") && msg.contains("(spotify, deezer, spotifast, applemusic)") && msg.contains("auto (Spotify"), "{msg}");
+        // Apple Music, however it is written
+        for t in ["player = applemusic", "player = apple_music", "player = \"Apple Music\"", "player = apple-music", "PLAYER='Apple_Music'"] {
+            assert_eq!(pick(t), (3, "player: Apple Music (player = applemusic in vi_radio.toml)".to_string()), "{t}");
+        }
         assert_eq!(pick("# player = spotify").1, pick("").1);
         assert_eq!(pick("player = deezer\nplayer = spotify").0, 0);
     }
@@ -515,6 +548,38 @@ mod tests {
     }
 
     #[test]
+    fn apple_music_matches() {
+        // the Store app's media session (PR #15), and no other Apple or music app
+        assert!(APPLE_MUSIC.is_session("AppleInc.AppleMusicWin_nzyj5cx40ttqa!App"));
+        assert!(APPLE_MUSIC.is_session("appleinc.applemusicwin_nzyj5cx40ttqa!app"));
+        assert!(!APPLE_MUSIC.is_session("AppleInc.iTunes_nzyj5cx40ttqa!iTunes"));
+        assert!(!APPLE_MUSIC.is_session("Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic"));
+        assert!(!APPLE_MUSIC.is_session("Spotify.exe"));
+        for p in [&SPOTIFY, &DEEZER, &SPOTIFAST] { assert!(!p.is_session("AppleInc.AppleMusicWin_nzyj5cx40ttqa!App"), "{}", p.key); }
+        // its processes as seen 2026-12-27: the window under explorer.exe, the helper under svchost.exe; a protected-media
+        // process the helper starts is lowered (and captured) with it, the window and anything else are not
+        let procs = [p(13196, 4, "explorer.exe"), p(46952, 13196, "AppleMusic.exe"), p(1936, 800, "svchost.exe"),
+                     p(7360, 1936, "AMPLibraryAgent.exe"), p(9100, 7360, "mfpmp.exe"), p(9200, 1936, "mfpmp.exe")];
+        let t = |pid: u32| -> u64 { match pid { 7360 => 1000, 9100 => 2000, 9200 => 3000, _ => 1 } };
+        let live = |pid: u32| procs.iter().find(|p| p.pid == pid).map(|p| ((), t(pid), p.parent));
+        let mut got = APPLE_MUSIC.lowered_with(&procs, live); got.sort();
+        assert_eq!(got, vec![7360, 9100]);
+        assert_eq!(APPLE_MUSIC.root_in(&procs), Some(7360));
+        // the window alone (the helper not started yet): nothing to lower or capture
+        assert!(APPLE_MUSIC.lowered_with(&procs[..2], live).is_empty());
+        assert_eq!(APPLE_MUSIC.root_in(&procs[..2]), None);
+    }
+
+    #[test]
+    fn every_app_has_its_own_icon() {
+        // a real logo each (the user's rule): no app shows another's
+        for (i, a) in PLAYERS.iter().enumerate() {
+            for b in &PLAYERS[i + 1..] { assert!(a.icon != b.icon, "{} and {} share an icon", a.key, b.key); }
+            assert!(a.icon.starts_with(b"\x89PNG"), "{}", a.key);
+        }
+    }
+
+    #[test]
     fn a_process_read_as_the_tree_rule_reads_it() {
         // this test process: open, its start known, and its own record of its parent the snapshot's (the struct and the
         // call are right, else every child would be dropped)
@@ -597,9 +662,40 @@ mod tests {
             println!("  sound: {}", sounding(&id));
         }
         if ss.Size().unwrap() == 0 { println!("no media sessions; sound: {}", sounding("")); }
+        unsafe { audio_sessions_now(); }
         // the Store package lookup, on whatever packaged processes run (Windows' own shell hosts are packaged)
         let pk: Vec<String> = processes().iter().filter_map(|p| package_of(p.pid).map(|f| format!("{} -> {f}", p.exe))).take(3).collect();
         println!("packaged processes: {pk:?}");
+    }
+
+    /// Every audio session on every output: its process (exe, parent, Store package), state and Windows' session
+    /// identifier (a packaged app's holds its app id after `#!#`, as PR #15 saw for Apple Music's mfpmp.exe).
+    unsafe fn audio_sessions_now() {
+        use windows::core::Interface;
+        use windows::Win32::Media::Audio::*;
+        use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
+        let procs = processes();
+        let exe = |pid: u32| procs.iter().find(|p| p.pid == pid).map_or("?".to_string(), |p| p.exe.clone());
+        let parent = |pid: u32| procs.iter().find(|p| p.pid == pid).map_or(0, |p| p.parent);
+        let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap();
+        let col = en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE).unwrap();
+        println!("audio sessions:");
+        for i in 0..col.GetCount().unwrap_or(0) {
+            let Ok(dev) = col.Item(i) else { continue };
+            let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { continue };
+            let Ok(se) = mgr.GetSessionEnumerator() else { continue };
+            for j in 0..se.GetCount().unwrap_or(0) {
+                let Ok(c) = se.GetSession(j) else { continue };
+                let Ok(c2) = c.cast::<IAudioSessionControl2>() else { continue };
+                let pid = c2.GetProcessId().unwrap_or(0);
+                let id = c2.GetSessionIdentifier().map(|p| { let s = p.to_string().unwrap_or_default(); CoTaskMemFree(Some(p.0 as *const _)); s })
+                    .unwrap_or_default();
+                let st = c.GetState().map_or("?", |s| if s == AudioSessionStateActive { "active" } else if s == AudioSessionStateInactive { "inactive" } else { "expired" });
+                let pp = parent(pid);
+                println!("  device {i}: {} (pid {pid}, parent {} pid {pp}, package {}) {st}: {}", exe(pid), exe(pp),
+                         package_of(pid).unwrap_or_else(|| "none".into()), id.split('|').nth(1).unwrap_or(&id));
+            }
+        }
     }
 
     /// cargo test --lib player::tests::app_seen_and_heard -- --ignored --nocapture, outside the game, with the app open
@@ -627,6 +723,9 @@ mod tests {
         let props = s.TryGetMediaPropertiesAsync().unwrap().join().unwrap();
         println!("{}: {:?}, {} / {} (album {})", p.name, s.GetPlaybackInfo().unwrap().PlaybackStatus().unwrap(),
                  props.Title().unwrap(), props.Artist().unwrap(), props.AlbumTitle().unwrap());
+        // the exact characters beyond ASCII in the artist field (Apple Music's separator, artist_album)
+        let odd: Vec<String> = props.Artist().unwrap().to_string().chars().filter(|c| !c.is_ascii()).map(|c| format!("U+{:04X}", c as u32)).collect();
+        if !odd.is_empty() { println!("non-ASCII in the artist field: {}", odd.join(" ")); }
         let (Sound::Exe(exe) | Sound::Tree(exe)) = p.sound;
         let root = p.root().unwrap_or_else(|| panic!("no {exe} process"));
         println!("{} sound from the process tree of pid {root} ({} {exe} processes)", p.name, p.pids().len());

@@ -543,6 +543,8 @@ impl Link {
         let title = props.Title()?.to_string();
         let artist = props.Artist()?.to_string();
         let album = props.AlbumTitle().map(|s| s.to_string()).unwrap_or_default();
+        // before anything is keyed on them (the song, its text, cover and loudness)
+        let (artist, album) = if crate::player::active().artist_album { split_artist_album(&artist, &album) } else { (artist, album) };
         let track_no = props.TrackNumber().unwrap_or(-1);
         self.last_playing = playing;
         crate::dance::MUSIC.store(playing, Ordering::Relaxed); // Lucia and Jason only dance while there is music
@@ -630,6 +632,18 @@ impl Link {
             if grace { " (grace)" } else { "" }, crate::player::active().key, status_name(status)));
         Ok(())
     }
+}
+
+/// An artist field of "Artist \u{2014} Album" (player.rs artist_album; from PR #15 by sebastianv66): the artist, and the
+/// album when the album field is empty. Any other artist field as it is.
+fn split_artist_album(artist: &str, album: &str) -> (String, String) {
+    if let Some((a, rest)) = artist.split_once(" \u{2014} ") {
+        let (a, rest) = (a.trim(), rest.trim());
+        if !a.is_empty() && !rest.is_empty() {
+            return (a.to_string(), if album.trim().is_empty() { rest.to_string() } else { album.to_string() });
+        }
+    }
+    (artist.to_string(), album.to_string())
 }
 
 /// Immediately usable session metadata, with the full artist list substituted when it becomes available.
@@ -783,6 +797,22 @@ fn session_counts(seen: bool, since_seen: Option<Duration>, running: impl FnOnce
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apple_music_artist_and_album() {
+        let s = |a: &str, b: &str| split_artist_album(a, b);
+        let v = |a: &str, b: &str| (a.to_string(), b.to_string());
+        // the same song keys the same whether the album field came empty or filled
+        assert_eq!(s("The Weeknd \u{2014} After Hours", ""), v("The Weeknd", "After Hours"));
+        assert_eq!(s("The Weeknd \u{2014} After Hours", "After Hours"), v("The Weeknd", "After Hours"));
+        assert_eq!(s("Drake & 21 Savage \u{2014} Her Loss", ""), v("Drake & 21 Savage", "Her Loss"));
+        // nothing to split: as it is
+        assert_eq!(s("Daft Punk", "Discovery"), v("Daft Punk", "Discovery"));
+        assert_eq!(s("Jay-Z", ""), v("Jay-Z", ""));
+        assert_eq!(s("A - B", ""), v("A - B", ""));
+        assert_eq!(s(" \u{2014} Album", ""), v(" \u{2014} Album", ""));
+        assert_eq!(s("", ""), v("", ""));
+    }
 
     #[test]
     fn a_short_gap_in_the_media_controls_is_a_song_change() {
