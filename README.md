@@ -34,7 +34,6 @@
 > covers, menu pause/resume, controller skips and output handback on game close
 > worked in the latest run. This is a short functional check, not a guarantee
 > of reliability; see [Linux test results and limitations](tools/linux/README.md#tested-setup).
-> The subsequent v0.3.5 hook-allocation fix has not been tested in game on Linux.
 > Other Linux runners and distributions are unverified. The latest published binary is
 > [`linux-proton-v0.3.3.2`](https://github.com/vantajem/GTA-VI-Spotify-Radio-Linux/releases/tag/linux-proton-v0.3.3.2)
 > and predates #42/#43 and this integration. Build from source to test those

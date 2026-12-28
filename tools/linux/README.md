@@ -12,8 +12,8 @@ and any save/session protections.
 
 The v0.3.5 hook-allocation fix (`355f689`, #47) searches below the game image
 when no nearby memory is available above it. This fixes missing station icons
-and song names on Coroq. Linux playback, routing and recovery are unchanged;
-the fix has not yet been tested in game on Linux. The branch remains MIT.
+and song names on Coroq. Linux playback, routing and recovery are unchanged.
+The branch remains MIT.
 
 Integrated from upstream v0.3.4 (`e0b16ef`) and main (`bc7a703`):
 
