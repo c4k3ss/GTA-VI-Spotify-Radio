@@ -708,7 +708,7 @@ impl SpotifyVolume {
         }
         // the other apps: one the station followed in an earlier game may have been left lowered then (restore_left)
         if lock.is_some() {
-            for p in crate::player::PLAYERS.iter().filter(|p| p.key != crate::player::active().key) { unsafe { restore_left(p); } }
+            for p in crate::player::PLAYERS.iter().filter(|p| p.key != crate::player::active().key) { unsafe { restore_left(p, false); } }
         }
         drop(lock);
         if s.saved.is_some() { s.restore_now(); }
@@ -759,8 +759,9 @@ impl SpotifyVolume {
         }
     }
 
-    /// Apps the station followed earlier in this game and could not put back when it left them (restore_parked), and
-    /// devices other apps are still owed their volume on (restore_left): looked at every 5 s.
+    /// Apps the station followed earlier in this game and could not put back when it left them (restore_parked), apps an
+    /// ended game left lowered that had no audio session at this game's start, and devices other apps are still owed their
+    /// volume on (restore_left): looked at every 5 s (restore_other).
     fn tidy_others(&mut self) {
         if crate::close::closing() || self.last_tidy.is_some_and(|t| t.elapsed() < Duration::from_secs(5)) { return; }
         self.last_tidy = Some(Instant::now());
@@ -770,7 +771,7 @@ impl SpotifyVolume {
         if others.is_empty() { PARKED.store(false, Ordering::SeqCst); return; }
         let _ops = vol_ops();
         let Some(_lock) = FileLock::take() else { return };
-        for p in others { unsafe { if vol_file_of(p).exists() { restore_parked(p); } else { restore_left(p); } } }
+        for p in others { unsafe { restore_other(p); } }
         PARKED.store(still_parked(), Ordering::SeqCst);
     }
 
@@ -1096,10 +1097,12 @@ fn writer_running(t: &str, file: &std::path::Path) -> bool {
     }
 }
 
-/// Start of the link thread, FileLock held, nothing lowered yet (put_back_of's kept controls are empty): app `p`, not the
-/// one followed now, was left lowered by an earlier game that followed it (`player` changed since, or a fork's record was
-/// moved to its file, move_other). Its volume goes back if it runs; else its files stay and the next game start tries again.
-unsafe fn restore_left(p: &crate::player::Player) {
+/// FileLock held; app `p`, not the one followed now (put_back_of leaves the followed app's kept controls alone), was left
+/// lowered by an earlier game that followed it (`player` changed since, or a fork's record was moved to its file,
+/// move_other). Its volume goes back if it has an audio session; else its files stay. Tried at the start of the link
+/// thread (`retry` false: a failure is logged), then every 5 s while this game runs and once at its close (`retry` true,
+/// restore_other: quiet until it works), so an app that did not run at the start gets its volume back once it plays.
+unsafe fn restore_left(p: &crate::player::Player, retry: bool) {
     let lowered = vol_file_of(p).exists();
     if !lowered && !dev_file_of(p).exists() { return; }
     if lowered {
@@ -1114,9 +1117,10 @@ unsafe fn restore_left(p: &crate::player::Player) {
             let _ = std::fs::remove_file(vol_file_of(p));
             log(&format!("inject: {} was left lowered by an earlier game; volume back to {v:.2}{} ({} sessions)", p.name,
                          if m { ", muted" } else { "" }, sess.len()));
-        } else {
-            log(&format!("inject: {} was left lowered by an earlier game and {}; the next game start tries again (or raise it \
-                          in Windows' volume mixer)", p.name, if sess.is_empty() { "has no audio session now" } else { "a call failed" }));
+        } else if !retry {
+            log(&format!("inject: {} was left lowered by an earlier game and {}; tried again every 5 s while the game runs, \
+                          and at the next game start (or raise it in Windows' volume mixer)", p.name,
+                         if sess.is_empty() { "has no audio session now" } else { "a call failed" }));
         }
     } else {
         // only devices still owed (gone when its volume went back): those it is on now get their volume. (A game lowering
@@ -1127,6 +1131,18 @@ unsafe fn restore_left(p: &crate::player::Player) {
         if !back.is_empty() && put_back_of(p, back, (1.0, false)) {
             log(&format!("inject: {} is on a device again that it was left lowered on; volume back there", p.name));
         }
+    }
+}
+/// App `p`, not the one followed now, has a volume or device file (FileLock and VOL_OPS held; tidy_others,
+/// restore_on_close): a record of this game (restore_parked), one an ended game left (restore_left; one that a game
+/// running now is writing it skips), or only devices it is owed its volume on (restore_left).
+unsafe fn restore_other(p: &crate::player::Player) {
+    match std::fs::read_to_string(vol_file_of(p)) {
+        Ok(t) if saved_owner(&t) == Some(std::process::id()) => restore_parked(p),
+        Ok(_) => restore_left(p, true),
+        // unreadable now: tried again in 5 s
+        Err(_) if vol_file_of(p).exists() => {}
+        Err(_) => restore_left(p, true),
     }
 }
 /// App `p`, which the station followed earlier in this game and left (link.rs switch_to) without its volume back (it had
@@ -1910,10 +1926,10 @@ pub(crate) const PAUSE_TAIL: Duration = Duration::from_millis(450);
 pub(crate) fn restore_on_close(held: bool) -> bool {
     let _ops = vol_ops();
     let Some(lock) = FileLock::take() else { return false };
-    // apps the station left earlier in this game without their volume back (restore_parked), or still owed it on a device
-    // (restore_left); nothing to do without files
+    // apps the station left earlier in this game without their volume back, ones an ended game left lowered, or ones still
+    // owed it on a device (restore_other); nothing to do without files
     for p in crate::player::PLAYERS.iter().filter(|p| p.key != crate::player::active().key) {
-        if vol_file_of(p).exists() { unsafe { restore_parked(p); } } else if dev_file_of(p).exists() { unsafe { restore_left(p); } }
+        if vol_file_of(p).exists() || dev_file_of(p).exists() { unsafe { restore_other(p); } }
     }
     let Ok(t) = std::fs::read_to_string(vol_file()) else {
         // not lowered now: only devices still owed their volume, on those Spotify is on
