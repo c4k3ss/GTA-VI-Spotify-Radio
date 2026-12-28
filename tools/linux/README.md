@@ -1,6 +1,6 @@
 # Spotify Radio on Linux / Proton
 
-This branch integrates upstream v0.3.4 and documentation through `bc7a703`,
+This branch integrates upstream v0.3.5 and documentation through `b8f305e`,
 with the Linux fixes from upstream #42 and #43. It builds a Windows x64 ASI
 for the runner, embedding a native Linux helper. The ASI starts that helper
 through Wine; inside Steam Runtime it uses
@@ -9,6 +9,11 @@ startup script or Spotify API key is needed. Keep your normal game launcher
 and any save/session protections.
 
 ## Upstream integration
+
+The v0.3.5 hook-allocation fix (`355f689`, #47) searches below the game image
+when no nearby memory is available above it. This fixes missing station icons
+and song names on Coroq. Linux playback, routing and recovery are unchanged.
+The branch remains MIT.
 
 Integrated from upstream v0.3.4 (`e0b16ef`) and main (`bc7a703`):
 

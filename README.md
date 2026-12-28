@@ -26,7 +26,7 @@
 > save-mount/session-lock rules. Download the [Linux/Proton release](https://github.com/vantajem/GTA-VI-Spotify-Radio-Linux/releases),
 > not the Windows release linked below, or build the opt-in feature from this branch.
 > See [Linux setup and limitations](tools/linux/README.md).
-> This branch integrates upstream **v0.3.4** and documentation through `bc7a703`,
+> This branch integrates upstream **v0.3.5** and documentation through `b8f305e`,
 > retaining the Linux playback/recovery fixes from #42/#43 and extending log
 > privacy to Wine/Linux. Windows-only playback features stay on the Windows path.
 > **This v0.3.4 integration has been player-tested** on CachyOS, Proton
@@ -194,11 +194,13 @@ not Linux/Proton validation for the corresponding runners.**
 
 | Runtime | Runtime version | Mod version | Result | Report |
 | --- | --- | --- | --- | --- |
+| Coroq | not given | v0.3.5-rc.1 | Works; v0.3.4 had no song text, station name or icon there, since Coroq loads the game at the top of memory (fixed in v0.3.5-rc.1) | [victorsousazor91-svg](../../issues/47) |
 | Darner | 2026.12.24.02 Native | v0.3.4 | Works; controller skips tested with a DualShock 4 over Bluetooth | [A6uh](../../issues/46) |
 | larp | 1.3.0 | v0.3.2 | Works (short session) | c4k3ss (maintainer) |
 | larp | 1.3.0 | v0.3.1 | Works; can crash the game after a long session (fixed in v0.3.2-rc.1) | c4k3ss (maintainer) |
 | Larp-More-Better | 0.8.1 | v0.3.3 | Works | [hoeangg](../../issues/41) |
 | Larp-More-Better | 0.6.2 | v0.3.3-rc.2 | Works; boomboxes and portable radios showed the wrong song name (should be fixed in v0.3.3-rc.3) | [A6uh](../../issues/26) |
+| Tequila | 0.7.2 | v0.3.5 | Works (loaded by ViceASI, with BetterSettings) | [RBSyukri](../../issues/51) |
 | VODKA | 0.9.1 | v0.3.4-rc.2 | Works | c4k3ss (maintainer) |
 | VODKA | 0.9.0 | v0.3.4-rc.2 | Works | c4k3ss (maintainer) |
 | VODKA | 0.8.1 | v0.3.4-rc.1 | Works | c4k3ss (maintainer) |

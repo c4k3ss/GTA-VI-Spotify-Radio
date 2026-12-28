@@ -5,20 +5,41 @@ use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualProtect, VirtualQu
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-/// One RWX page allocated in the first free region after the image (same trick as tools/silence.py).
+/// One RWX page within rel32 reach of the whole image: the first free region after the image (same trick as
+/// tools/silence.py), or, when there is none (a runtime that maps the image just under the top of the address space,
+/// like Coroq, #47), the nearest free 64 KB block before it.
 pub fn near_page(image: usize) -> Option<usize> {
+    // Measured from the image start. The image is about 0xb10_0000 bytes, so a page up to REACH before it is still
+    // within 2 GB of the image's last byte.
+    const REACH: usize = 0x7000_0000;
+    const GRAN: usize = 0x10000;
+    let alloc = |at: usize| unsafe { VirtualAlloc(at as *const _, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) } as usize;
     unsafe {
-        let mut a = image;
+        let len = std::mem::size_of::<MEMORY_BASIC_INFORMATION>();
         let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
-        while a < image + 0x7000_0000 {
-            if VirtualQuery(a as *const _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) == 0 { return None; }
+        let mut a = image;
+        while a < image + REACH {
+            if VirtualQuery(a as *const _, &mut mbi, len) == 0 { break; } // past the top of the address space
             let b = mbi.BaseAddress as usize;
             if mbi.State == MEM_FREE && mbi.RegionSize >= 0x20000 {
-                let want = (b + 0xffff) & !0xffff;
-                let p = VirtualAlloc(want as *const _, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
-                if !p.is_null() { return Some(p as usize); }
+                let want = (b + GRAN - 1) & !(GRAN - 1);
+                if want < image + REACH { let p = alloc(want); if p != 0 { return Some(p); } }
             }
             a = b + mbi.RegionSize;
+        }
+        // Before the image, nearest first. A taken block is skipped whole: its allocation base is 64 KB aligned.
+        // `want` never reaches 0, where VirtualAlloc would pick any address.
+        let lo = image.saturating_sub(REACH);
+        let mut want = (image & !(GRAN - 1)).checked_sub(GRAN)?;
+        while want >= lo && want >= GRAN {
+            if VirtualQuery(want as *const _, &mut mbi, len) == 0 { return None; }
+            if mbi.State == MEM_FREE {
+                let p = alloc(want);
+                if p != 0 { return Some(p); }
+                want -= GRAN;
+            } else {
+                want = ((mbi.AllocationBase as usize) & !(GRAN - 1)).min(want).checked_sub(GRAN)?;
+            }
         }
         None
     }
@@ -406,6 +427,31 @@ mod tests {
             assert!(mine.lock().unwrap().is_empty());
             assert!(other.lock().unwrap().is_empty());
         }
+    }
+
+    /// #47: an image mapped just under the top of the address space (Coroq) has no room after it. The page comes from
+    /// before it instead, past a block that is taken, and stays in rel32 reach of the image's last byte.
+    #[test]
+    fn near_page_falls_back_below_a_high_image() {
+        use windows_sys::Win32::System::Memory::{VirtualFree, MEM_RELEASE, PAGE_NOACCESS};
+        const TOP: usize = 0x7fff_ffff_0000; // end of user space
+        const SIZE: usize = 0xb10_0000;
+        // one free 64 KB granule left above the image: too small for the search after it (it wants 128 KB)
+        let image = TOP - 0x1_0000 - SIZE;
+        let taken = image - 0x10_0000;
+        let reserve = |at: usize, n: usize| unsafe { VirtualAlloc(at as *const _, n, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+        let free = |p: usize| if p != 0 { unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE); } };
+        let (a, b) = (reserve(image, SIZE), reserve(taken, 0x10_0000));
+        if a != image || b != taken {
+            free(a); free(b);
+            panic!("could not reserve the top of the address space ({a:#x}, {b:#x})");
+        }
+        let p = near_page(image);
+        free(a); free(b);
+        let p = p.expect("a page before the image");
+        free(p);
+        assert!(p < taken, "page {p:#x} should be before the taken block at {taken:#x}");
+        assert!(image + SIZE - p < 0x8000_0000, "page {p:#x} is out of rel32 reach");
     }
 
     extern "system" fn plus_2000(x: u32) -> u32 { x + 2000 }
