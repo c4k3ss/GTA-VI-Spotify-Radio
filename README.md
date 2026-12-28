@@ -195,7 +195,7 @@ loudness, turn it on.
 
 The runtimes (the compatibility layers that run the Xbox game on PC) all run the same game build, and the mod finds the
 game by its code, so it should work on any of them. Only a real run shows it does, and so far only Coroq, Darner, larp,
-Larp-More-Better, Tequila, VODKA and YOTIKZ have been tried.
+Larp-More-Better, Tequila, VODKA, VODKA continued and YOTIKZ have been tried.
 
 | Runtime | Runtime version | Mod version | Result | Report |
 | --- | --- | --- | --- | --- |
@@ -207,6 +207,7 @@ Larp-More-Better, Tequila, VODKA and YOTIKZ have been tried.
 | Larp-More-Better | 0.6.2 | v0.3.3-rc.2 | Works; boomboxes and portable radios showed the wrong song name (should be fixed in v0.3.3-rc.3) | [A6uh](../../issues/26) |
 | Tequila | 0.7.2 | v0.3.5 | Works (loaded by ViceASI, with BetterSettings) | [RBSyukri](../../issues/51) |
 | VODKA | 0.9.1 | v0.4.0-rc.1 | Works with Spotify, Deezer, Spotifast and Apple Music; switching between Spotify, Apple Music and Deezer | c4k3ss (maintainer) |
+| VODKA continued | 1.1.3 | v0.4.0-rc.1 | Works with Spotify (loaded by VISE, and from the `mods` folder); Apple Music wasn't found where Windows lists it as AppleMusic.exe (to be fixed in rc.2) | [brandymarx21](../../issues/55) |
 | VODKA | 0.9.1 | v0.3.4-rc.2 | Works | c4k3ss (maintainer) |
 | VODKA | 0.9.0 | v0.3.4-rc.2 | Works | c4k3ss (maintainer) |
 | VODKA | 0.8.1 | v0.3.4-rc.1 | Works | c4k3ss (maintainer) |
