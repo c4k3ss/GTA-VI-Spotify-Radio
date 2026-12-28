@@ -34,6 +34,10 @@ pub struct Player {
     pub name: &'static str,
     /// Matched, lowercase, anywhere in a media session's app id (SourceAppUserModelId).
     pub session: &'static str,
+    /// Also this app's: a media session whose app id is only this exe's file name (any case, a path counting by its
+    /// file name). Apple Music shows up so on some PCs (#55), with no "AppleInc.AppleMusicWin" in it. Whole-name match,
+    /// so another program with the app's name inside its own isn't taken for it.
+    pub session_exe: Option<&'static str>,
     pub sound: Sound,
     /// The volume record and the per-device journal next to the DLL (inject.rs saved_line, DEV_FILE). Spotify's are
     /// v0.3.x's names and stay so: an older version reads them after a downgrade.
@@ -56,6 +60,7 @@ pub static SPOTIFY: Player = Player {
     key: "spotify",
     name: "Spotify",
     session: "spotify",
+    session_exe: None,
     sound: Sound::Exe("Spotify.exe"),
     volume_file: "vi_radio_spotify_volume.txt",
     devices_file: "vi_radio_spotify_devices.txt",
@@ -74,6 +79,7 @@ pub static DEEZER: Player = Player {
     key: "deezer",
     name: "Deezer",
     session: "deezer",
+    session_exe: None,
     sound: Sound::Exe("Deezer.exe"),
     volume_file: "vi_radio_deezer_volume.txt",
     devices_file: "vi_radio_deezer_devices.txt",
@@ -93,6 +99,7 @@ pub static SPOTIFAST: Player = Player {
     key: "spotifast",
     name: "Spotifast",
     session: "spotifast",
+    session_exe: None,
     sound: Sound::Tree("spotifast.exe"),
     volume_file: "vi_radio_spotifast_volume.txt",
     devices_file: "vi_radio_spotifast_devices.txt",
@@ -104,7 +111,8 @@ pub static SPOTIFAST: Player = Player {
 };
 
 /// Apple Music's Windows app (Microsoft Store; PR #15 by sebastianv66): its media session's app id is
-/// AppleInc.AppleMusicWin_nzyj5cx40ttqa!App, and its artist field holds "Artist \u{2014} Album" with the album field
+/// AppleInc.AppleMusicWin_nzyj5cx40ttqa!App, or on some PCs only AppleMusic.exe (#55, the same Store app: its helper
+/// AMPLibraryAgent.exe was in the Store package), and its artist field holds "Artist \u{2014} Album" with the album field
 /// empty. Its sound comes from a helper, AMPLibraryAgent.exe, which Windows starts (its parent is svchost.exe, not
 /// AppleMusic.exe); the window process has no audio session (seen 2026-12-27, version 1.1795, normal and Lossless songs,
 /// the same AMPLibraryAgent.exe across songs). Its rule takes AMPLibraryAgent.exe and what it starts: exactly the tree
@@ -114,6 +122,7 @@ pub static APPLE_MUSIC: Player = Player {
     key: "applemusic",
     name: "Apple Music",
     session: "appleinc.applemusicwin",
+    session_exe: Some("AppleMusic.exe"),
     sound: Sound::Tree("AMPLibraryAgent.exe"),
     volume_file: "vi_radio_applemusic_volume.txt",
     devices_file: "vi_radio_applemusic_devices.txt",
@@ -385,7 +394,8 @@ impl Player {
     /// A media session's app id is this app's. An id that is a path (an app outside the Store, Spotifast's) counts by
     /// its file name only, so a folder in it (named after the user, say) can't make it another app's.
     pub fn is_session(&self, app_id: &str) -> bool {
-        app_id.rsplit(['\\', '/']).next().unwrap_or(app_id).to_lowercase().contains(self.session)
+        let file = app_id.rsplit(['\\', '/']).next().unwrap_or(app_id);
+        file.to_lowercase().contains(self.session) || self.session_exe.is_some_and(|exe| file.eq_ignore_ascii_case(exe))
     }
 
     /// The processes whose audio sessions are lowered while the station plays it.
@@ -882,6 +892,15 @@ mod tests {
         assert!(!APPLE_MUSIC.is_session("Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic"));
         assert!(!APPLE_MUSIC.is_session("Spotify.exe"));
         for p in [&SPOTIFY, &DEEZER, &SPOTIFAST] { assert!(!p.is_session("AppleInc.AppleMusicWin_nzyj5cx40ttqa!App"), "{}", p.key); }
+        // #55: on some PCs its media session's app id is only the exe's name; a path counts by its file name, and only the
+        // whole name counts
+        assert!(APPLE_MUSIC.is_session("AppleMusic.exe"));
+        assert!(APPLE_MUSIC.is_session("applemusic.EXE"));
+        assert!(APPLE_MUSIC.is_session(r"C:\Program Files\WindowsApps\AppleInc.AppleMusicWin_1.1795.0.0_x64__nzyj5cx40ttqa\AppleMusic.exe"));
+        for id in ["AppleMusicRPC.exe", "NotAppleMusic.exe", "AppleMusic.exe.bak", "AppleMusic", r"C:\AppleMusic.exe\Other.exe"] {
+            assert!(!APPLE_MUSIC.is_session(id), "{id}");
+        }
+        for p in [&SPOTIFY, &DEEZER, &SPOTIFAST] { assert!(!p.is_session("AppleMusic.exe"), "{}", p.key); }
         // its processes as seen 2026-12-27: the window under explorer.exe, the helper under svchost.exe; a protected-media
         // process the helper starts is lowered (and captured) with it, the window and anything else are not
         let procs = [p(13196, 4, "explorer.exe"), p(46952, 13196, "AppleMusic.exe"), p(1936, 800, "svchost.exe"),
