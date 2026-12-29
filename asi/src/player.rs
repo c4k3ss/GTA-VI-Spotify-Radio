@@ -66,8 +66,8 @@ pub struct Player {
 /// Firefox Developer Edition, normal and pinned tabs, the window minimized too). Class names and ids, not the tabs'
 /// labels: they don't change with the browser's language.
 pub struct Browser {
-    /// A tab of the tab strip (its class name).
-    pub tab_class: &'static str,
+    /// A tab of the tab strip: its class names (any of them).
+    pub tab_classes: &'static [&'static str],
     /// The button a tab shows while it plays sound ("Mute tab"): Chromium's has this class name...
     pub marker_class: Option<&'static str>,
     /// ... Firefox's this automation id (its class name is empty).
@@ -77,9 +77,12 @@ pub struct Browser {
     pub chromium: bool,
 }
 
-/// Chrome and Edge (and other Chromium browsers): a pinned tab has no close button, so the marker is told by its class.
-pub static CHROMIUM: Browser = Browser { tab_class: "Tab", marker_class: Some("AlertIndicatorButton"), marker_id: None, chromium: true };
-pub static GECKO: Browser = Browser { tab_class: "tabbrowser-tab", marker_class: None, marker_id: Some("main-button"), chromium: false };
+/// Chrome (and other Chromium browsers): a pinned tab has no close button, so the marker is told by its class.
+pub static CHROMIUM: Browser = Browser { tab_classes: &["Tab"], marker_class: Some("AlertIndicatorButton"), marker_id: None, chromium: true };
+/// Edge: Chromium's, but its tabs have a class of their own ("EdgeTab", Edge 159; found in game 2026-12-29, when Edge
+/// was never taken: no tab of Chrome's class); Chrome's too, should a version use it.
+pub static EDGE_TABS: Browser = Browser { tab_classes: &["EdgeTab", "Tab"], marker_class: Some("AlertIndicatorButton"), marker_id: None, chromium: true };
+pub static GECKO: Browser = Browser { tab_classes: &["tabbrowser-tab"], marker_class: None, marker_id: Some("main-button"), chromium: false };
 
 /// The logos (PNG) the apps' entries share: a browser shows its site's.
 const SPOTIFY_ICON: &[u8] = include_bytes!("../../assets/icon.png");
@@ -229,7 +232,7 @@ pub static EDGE: Player = Player {
     local_files: false,
     diagnostics: false,
     artist_album: false,
-    browser: Some(&CHROMIUM),
+    browser: Some(&EDGE_TABS),
 };
 
 /// Firefox (any edition): in Windows' media controls under a code of its install folder (firefox_session), one entry for
@@ -1197,6 +1200,9 @@ mod tests {
 
     #[test]
     fn faces_and_browsers() {
+        // each browser's tab class as measured: Chrome "Tab", Edge "EdgeTab", Firefox "tabbrowser-tab"
+        let classes = |key: &str| PLAYERS.iter().find(|p| p.key == key).and_then(|p| p.browser).map(|b| b.tab_classes).unwrap();
+        assert!(classes("chrome").contains(&"Tab") && classes("edge").contains(&"EdgeTab") && classes("firefox").contains(&"tabbrowser-tab"));
         // the faces a browser shows: Spotify's web player as Spotify, YouTube Music as Pear (its wheel name and logo)
         assert_eq!((PLAYERS[SPOTIFY_FACE].key, PLAYERS[YOUTUBE_MUSIC_FACE].key), ("spotify", "pear"));
         assert_eq!(PLAYERS[YOUTUBE_MUSIC_FACE].name, "YouTube Music");

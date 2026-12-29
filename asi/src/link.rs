@@ -173,6 +173,7 @@ struct Link {
     worst: bool,                    // the followed browser's media controls show another tab (Look::Worst)
     worst_reads: (u64, u32),        // the last tab read looked at, and how many reads in a row showed the worst case
     music_title: String,            // the followed browser's music tab's song, last seen while it played
+    tabs_media: [String; crate::player::COUNT], // per browser: the media controls' song when its tabs were last read
     why_no_control: &'static str,   // why the station may not press the followed browser's media controls (log)
     no_control_told: bool,          // the log said so once
 }
@@ -220,7 +221,7 @@ fn run() {
                        apps: crate::player::Apps::new(), picker: crate::player::Picker::new(), peaks: [0.0; crate::player::COUNT], actives: [false; crate::player::COUNT],
                        peaks_at: None, held_told: false, early_for: None, early_at: None, tabs: crate::tabs::Tabs::new(),
                        sites: [None; crate::player::COUNT], worst: false, worst_reads: (0, 0), music_title: String::new(),
-                       why_no_control: "", no_control_told: false };
+                       tabs_media: std::array::from_fn(|_| String::new()), why_no_control: "", no_control_told: false };
     // local files measured before they play (only an app with a local-file index of ours, player.rs)
     if l.loud.is_on() && crate::player::active().local_files { crate::files::start(l.loud.file_keys()); }
     l.pause_on_start = toml_bool(&toml, "pause_on_start").unwrap_or(true);
@@ -413,7 +414,11 @@ impl Link {
             if PLAYERS[i].browser.is_some() {
                 use crate::tabs::Found;
                 let media_playing = st == Status::Playing;
-                let tabs = if media_playing || i == cur { self.tabs.music(PLAYERS[i], || media_of(s)) } else { Found::NoMusic };
+                let tabs = if media_playing || i == cur { self.tabs.music(PLAYERS[i], || {
+                    let media = media_of(s);
+                    self.tabs_media[i] = media.as_ref().map(|(t, _)| t.clone()).unwrap_or_default();
+                    media
+                }) } else { Found::NoMusic };
                 if let Found::Music(m) = &tabs { self.sites[i] = Some(m.site); }
                 let playing = browser_playing(media_playing, &tabs, i == cur);
                 seen[i].playing = playing;
@@ -576,8 +581,18 @@ impl Link {
     fn look_tabs(&mut self, media: Option<(String, String)>, media_playing: bool) -> Look {
         use crate::tabs::{same, Found};
         let p = crate::player::active();
+        let i = crate::player::index();
         let (media_title, _) = media.clone().unwrap_or_default();
-        let look = match self.tabs.music(p, || media.clone()) {
+        // the media controls show another song than at the last tab read: read the tabs again now, not up to a second
+        // later (tabs.rs READ_EVERY): a video that just took the media controls showed as the song for that second,
+        // with its cover, and a skip would have gone to it (Chrome, 2026-12-29)
+        if let Some((title, _)) = &media {
+            if !same(title, &self.tabs_media[i]) { self.tabs.forget(p.key); self.tabs_media[i] = title.clone(); }
+        }
+        let look = match self.tabs.music(p, || {
+            self.tabs_media[i] = media_title.clone();
+            media.clone()
+        }) {
             Found::Unreadable => Look::Unreadable,
             Found::NoMusic => Look::NoMusic,
             Found::Music(m) => {

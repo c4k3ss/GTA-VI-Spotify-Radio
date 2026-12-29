@@ -303,11 +303,16 @@ unsafe fn init() -> windows::core::Result<Uia> {
     Ok(Uia { uia, cache, walk, all })
 }
 
-/// A browser tab (TabItem of the browser's tab class).
+/// A browser tab (TabItem of one of the browser's tab classes).
 unsafe fn tab_condition(u: &Uia, b: &crate::player::Browser) -> Option<IUIAutomationCondition> {
+    let mut class: Option<IUIAutomationCondition> = None;
+    for &c in b.tab_classes {
+        let one = u.uia.CreatePropertyCondition(UIA_ClassNamePropertyId, &VARIANT::from(c)).ok()?;
+        class = Some(match class { None => one, Some(any) => u.uia.CreateOrCondition(&any, &one).ok()? });
+    }
     u.uia.CreateAndCondition(
         &u.uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_TabItemControlTypeId.0)).ok()?,
-        &u.uia.CreatePropertyCondition(UIA_ClassNamePropertyId, &VARIANT::from(b.tab_class)).ok()?).ok()
+        &class?).ok()
 }
 
 /// Window `hwnd`'s tab strip: the first tab, searched for from the window down in tree order (the strip comes before
@@ -337,7 +342,7 @@ unsafe fn find_strip(u: &Uia, hwnd: isize, b: &crate::player::Browser) -> Result
             let Ok(ct) = k.CachedControlType() else { failed = true; continue };
             if ct == UIA_TabItemControlTypeId {
                 match k.CachedClassName() {
-                    Ok(c) if c.to_string() == b.tab_class => { first = Some(k); break 'search; }
+                    Ok(c) if b.tab_classes.contains(&c.to_string().as_str()) => { first = Some(k); break 'search; }
                     Ok(_) => {}
                     Err(_) => failed = true,
                 }
