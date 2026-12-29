@@ -767,6 +767,9 @@ impl SpotifyVolume {
             let _ = std::fs::write(vol_file(), saved_line(v, m, false));
             log(&format!("inject: {app} volume was left lowered by an earlier game; {v:.2} is kept to put back", app = crate::player::name()));
         }
+        // the app is low already, so lower() logs no change: tell diag.rs it is lowered (else its next line names this app
+        // with the put-back of the one left)
+        VOL_EVENT.store(1, Ordering::Relaxed);
     }
 
     /// Apps the station followed earlier in this game and could not put back when it left them (restore_parked), apps an
