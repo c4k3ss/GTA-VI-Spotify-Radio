@@ -213,7 +213,7 @@ pub struct Seen {
     pub playing: bool,
     /// it says Paused, Stopped or Closed (Opened and Changing say neither: a song change)
     pub stopped: bool,
-    /// its audio sessions have sound (inject.rs peak_of); only looked at for an app other than the followed one that
+    /// its audio sessions have sound (inject.rs level_of); only looked at for an app other than the followed one that
     /// says Playing
     pub sounding: bool,
 }
@@ -302,6 +302,10 @@ impl Picker {
     /// At the last look another app played and was heard: the station does not resume the followed one meanwhile (it
     /// would win back the station by starting anew).
     pub fn other_live(&self) -> bool { self.other_live }
+
+    /// The app about to take the station: it won the last look and waits out CONFIRM (link.rs lowers it early). None once
+    /// the followed app wins again, the winner is not heard, or the station switched.
+    pub fn pending(&self) -> Option<usize> { self.pending.map(|(k, _, _)| k) }
 
     /// The station has switched (link.rs): nothing pending.
     pub fn switched(&mut self) { self.pending = None; self.other_live = false; }
@@ -657,6 +661,33 @@ mod tests {
         assert_eq!(p.decide(at(t0, 20_000), &back, 1), None);
         assert!(p.other_live());
         assert_eq!(p.decide(at(t0, 21_000), &back, 1), Some(0));
+    }
+
+    #[test]
+    fn picker_pending_is_the_app_about_to_take_over() {
+        let t0 = Instant::now();
+        let mut p = Picker::new();
+        assert_eq!(p.decide(t0, &seen(&[(0, "playing")]), 0), None);
+        assert_eq!(p.pending(), None);
+        let both = seen(&[(0, "playing"), (3, "playing")]);
+        assert_eq!(p.decide(at(t0, 10_000), &both, 0), None);
+        assert_eq!(p.pending(), Some(3)); // heard: lowered early from here
+        assert_eq!(p.decide(at(t0, 10_250), &both, 0), None);
+        assert_eq!(p.pending(), Some(3));
+        // it stops: nothing about to take over (its volume goes back)
+        assert_eq!(p.decide(at(t0, 10_500), &seen(&[(0, "playing"), (3, "paused")]), 0), None);
+        assert_eq!(p.pending(), None);
+        // started again and kept on: pending until the switch, then nothing
+        assert_eq!(p.decide(at(t0, 20_000), &both, 0), None);
+        assert_eq!(p.pending(), Some(3));
+        assert_eq!(p.decide(at(t0, 21_000), &both, 0), Some(3));
+        p.switched();
+        assert_eq!(p.pending(), None);
+        // not heard (another device), it is never about to take over
+        let mut p = Picker::new();
+        assert_eq!(p.decide(t0, &seen(&[(0, "playing")]), 0), None);
+        assert_eq!(p.decide(at(t0, 10_000), &seen(&[(0, "playing"), (3, "unheard")]), 0), None);
+        assert_eq!(p.pending(), None);
     }
 
     #[test]
@@ -1046,7 +1077,7 @@ mod tests {
     /// cargo test --lib player::tests::app_seen_and_heard -- --ignored --nocapture, outside the game, with the app open
     /// and playing a song; VI_RADIO_PLAYER=deezer for Deezer (Spotify if not set): the media session the station would
     /// Live, while someone plays and pauses apps: four times a second, every app's state in the media controls and the
-    /// sound level of its sessions (inject.rs peak_of), and what player = auto makes of it (starting with Spotify,
+    /// sound level of its sessions (inject.rs level_of), and what player = auto makes of it (starting with Spotify,
     /// nothing is paused or lowered). VI_RADIO_SECS sets how long (default 60).
     /// cargo test --lib heard_and_picked -- --ignored --nocapture
     #[test]

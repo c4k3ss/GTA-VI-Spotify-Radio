@@ -604,10 +604,8 @@ unsafe fn outputs_of(p: &crate::player::Player) -> Vec<Sess> {
 /// The loudest of app `p`'s audio sessions now, on any active output device, as Windows' meter reads it (after the
 /// session's volume: lowered, an app still reads far above SOUNDING_PEAK while its music plays; paused, 0). 0 if it has
 /// none. player.rs Picker: is another app heard; link.rs switch_to: is the app left heard on this PC (a remote of
-/// another device is not).
-pub(crate) unsafe fn peak_of(p: &crate::player::Player) -> f32 { level_of(p).0 }
-/// peak_of, and whether any of those sessions has a stream running now (Windows' Active state; a session playing
-/// silence, or a lowered app between songs, is active with next to no peak).
+/// another device is not). With it, whether any of those sessions has a stream running now (Windows' Active state; a
+/// session playing silence, or a lowered app between songs, is active with next to no peak).
 pub(crate) unsafe fn level_of(p: &crate::player::Player) -> (f32, bool) {
     use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
     let pids = pids_of(p);
@@ -740,14 +738,26 @@ impl SpotifyVolume {
     /// game's, nor another app's (a fork's, moved by other_moved before anything is lowered).
     pub fn arrive(&mut self) {
         let _ops = vol_ops();
-        let Some(_lock) = FileLock::take() else { return };
+        // lowered early (lower_early): its record is this game's like a parked one, and from now on the followed app's
+        let early = EARLY.swap(0, Ordering::SeqCst) == crate::player::index() + 1;
+        // with the lock busy (another game process at the files) only an early record is read: it is this game's own, which
+        // no other game writes, and without its volume kept nothing would put this app back (tidy_others skips the
+        // followed app)
+        let lock = FileLock::take();
+        if lock.is_none() && !early { return; }
         let Ok(t) = std::fs::read_to_string(vol_file()) else { return };
         if saved_player(&t).is_some_and(|k| k != crate::player::active().key) { return; }
         let mine = saved_owner(&t) == Some(std::process::id());
-        if !mine && writer_running(&t, &vol_file()) { return; }
+        if !mine && (lock.is_none() || writer_running(&t, &vol_file())) { return; }
         let (v, m) = parse_saved(&t);
         self.saved = Some((v, m));
-        if mine {
+        if mine && early {
+            self.written = saved_hand_back(&t);
+            // the new capture is not live yet (lower() then feeds it): kept low meanwhile, not raised after tick()'s
+            // usual 600 ms and lowered again; the station off for longer than this puts it back
+            self.restore_due = Some(Instant::now() + EARLY_SETTLE);
+            log(&format!("inject: {app} was lowered as soon as it was heard; its volume {v:.2} is kept to put back", app = crate::player::name()));
+        } else if mine {
             self.written = saved_hand_back(&t);
             log(&format!("inject: {app} was still lowered from when the station last followed it; its volume {v:.2} is kept to put back",
                          app = crate::player::name()));
@@ -766,8 +776,10 @@ impl SpotifyVolume {
         if crate::close::closing() || self.last_tidy.is_some_and(|t| t.elapsed() < Duration::from_secs(5)) { return; }
         self.last_tidy = Some(Instant::now());
         let cur = crate::player::active().key;
+        // the app lowered early is held low on purpose (lower_early): early_back or arrive decides
+        let held = early().map(|i| crate::player::PLAYERS[i].key);
         let others: Vec<&crate::player::Player> = crate::player::PLAYERS.iter().copied()
-            .filter(|p| p.key != cur && (vol_file_of(p).exists() || dev_file_of(p).exists())).collect();
+            .filter(|p| p.key != cur && Some(p.key) != held && (vol_file_of(p).exists() || dev_file_of(p).exists())).collect();
         if others.is_empty() { PARKED.store(false, Ordering::SeqCst); return; }
         let _ops = vol_ops();
         let Some(_lock) = FileLock::take() else { return };
@@ -947,6 +959,7 @@ impl SpotifyVolume {
     pub fn shutdown(&mut self) {
         FEED.store(false, Ordering::SeqCst);
         if self.saved.is_some() { self.restore_now(); }
+        unsafe { early_back(); }
     }
 }
 
@@ -1880,6 +1893,81 @@ unsafe fn settle_locked() {
     }
 }
 
+// ---- player = auto: the app about to take the station, lowered as soon as it is heard (link.rs) ----
+//
+// The station switches to another app only once that app has played, heard on this PC, for player.rs CONFIRM (a blip
+// must not take the station), and the switch then waits out the app left's last sound (PAUSE_TAIL): about two seconds in
+// which the new app is heard on the PC at its full volume over the station. While the station plays, the app about to
+// take it (player.rs Picker::pending) is lowered as soon as it is heard instead: its first second is then not heard,
+// the two apps never together. Its record and device file are written first, as lower() does (a crash leaves them to
+// restore_left), and the files are this game's like a parked app's: arrive() takes them over when the station switches
+// to it, early_back puts the volume back when it does not, restore_on_close at a close meanwhile.
+
+/// The app lowered early (index into PLAYERS, plus 1; 0 = none). Set by lower_early on the link thread, cleared by
+/// early_back and arrive(); tidy_others leaves its record alone meanwhile.
+static EARLY: AtomicUsize = AtomicUsize::new(0);
+pub(crate) fn early() -> Option<usize> { EARLY.load(Ordering::SeqCst).checked_sub(1) }
+/// How long a switched-to app lowered early stays low while the station waits for its capture (arrive).
+const EARLY_SETTLE: Duration = Duration::from_secs(2);
+
+/// Link thread, player = auto, the followed app lowered for our station: app `i`, another one, is heard and about to take
+/// the station. Lowered now on the device it plays on (plan); true = lowered. Not if another app is lowered early (that
+/// one goes back first: early_back), it has a record already (another game's, or an earlier one's: left to its own code),
+/// nothing of it is up, no lock, a write failed, or the game is closing. FEED, COMP, the kept controls and the followed
+/// app's saved volume are not touched.
+pub(crate) unsafe fn lower_early(i: usize) -> bool {
+    let p = crate::player::PLAYERS[i];
+    if p.key == crate::player::active().key || early().is_some() { return false; }
+    let _ops = vol_ops();
+    // as in lower(): LOWERING before the closing() check, so a close either stops this or waits until it is put back
+    LOWERING.store(true, Ordering::SeqCst);
+    struct Lowering;
+    impl Drop for Lowering { fn drop(&mut self) { LOWERING.store(false, Ordering::SeqCst); } }
+    let _lowering = Lowering;
+    if crate::close::closing() { return false; }
+    let Some(_lock) = FileLock::take() else { return false };
+    if vol_file_of(p).exists() || dev_file_of(p).exists() { return false; }
+    let sess = outputs_of(p);
+    let seen: Vec<Seen> = sess.iter().map(|s| {
+        let muted = s.v.GetMute().map(|b| b.as_bool()).ok();
+        Seen { dev: &s.dev, active: s.active, vol: muted.and_then(|_| s.v.GetMasterVolume().ok()), muted: muted.unwrap_or(false) }
+    }).collect();
+    let todo = plan(&seen);
+    // up and not muted (a muted one is not heard; a low one is not ours to note): what is lowered, and its volume first
+    let down: Vec<(&Sess, f32)> = sess.iter().zip(&seen).zip(&todo)
+        .filter_map(|((s, now), act)| now.vol.filter(|&v| *act == Act::Lower && v > V_LOW * 1.5 && !now.muted).map(|v| (s, v)))
+        .collect();
+    let Some(&(_, v)) = down.first() else { return false };
+    let mut owed = Vec::new();
+    for (s, cur) in &down { note_device(&mut owed, &s.dev, *cur, false, true); }
+    // never lowered without both files; the device file first (as lower() writes it before the volume file)
+    if write_devices_of(p, &owed).is_err() { return false; }
+    // handback: the player started it on the PC, so a game ending before the switch leaves it playing
+    if std::fs::write(vol_file_of(p), saved_line(v, false, true)).is_err() { let _ = write_devices_of(p, &[]); return false; }
+    EARLY.store(i + 1, Ordering::SeqCst);
+    let n = down.iter().filter(|(s, _)| s.v.SetMasterVolume(V_LOW, std::ptr::null()).is_ok()).count();
+    log(&format!("inject: {} heard starting while the station plays {}: lowered to {V_LOW} at once (was {v:.2}, {n} sessions), \
+                  before the station switches to it", p.name, crate::player::name()));
+    true
+}
+
+/// Link thread: the app lowered early did not take the station (it stopped, the followed app won back, another app took
+/// it, our station went off): its volume back now (restore_parked). If that cannot be done now (it has no audio session,
+/// a call failed, no lock), its record stays this game's like a parked app's: tidy_others tries again every 5 s, the
+/// close too.
+pub(crate) unsafe fn early_back() {
+    let Some(i) = early() else { return };
+    let p = crate::player::PLAYERS[i];
+    let _ops = vol_ops();
+    EARLY.store(0, Ordering::SeqCst);
+    if p.key == crate::player::active().key { return; } // the station follows it now: arrive's
+    if let Some(_lock) = FileLock::take() { restore_parked(p); }
+    if vol_file_of(p).exists() {
+        PARKED.store(true, Ordering::SeqCst);
+        log(&format!("inject: {} did not take the station and its volume could not be put back now; tried again every 5 s", p.name));
+    }
+}
+
 // ---- the game is closing (close.rs): Spotify's volume back before the process ends ----
 //
 // A game exit runs none of our code: the runtime ends the process (TerminateProcess; an ExitProcess would end our
@@ -1896,7 +1984,9 @@ fn vol_ops() -> std::sync::MutexGuard<'static, ()> { VOL_OPS.lock().unwrap_or_el
 
 /// Spotify is lowered by us as far as the volume file says, or a device is still owed its volume (close.rs's hold: is
 /// there anything to wait for).
-pub(crate) fn lowered() -> bool { vol_file().exists() || dev_file().exists() || PARKED.load(Ordering::SeqCst) }
+pub(crate) fn lowered() -> bool {
+    vol_file().exists() || dev_file().exists() || PARKED.load(Ordering::SeqCst) || early().is_some()
+}
 /// An app the station left in this game still has its record in its file (restore_parked has not put it back): a close
 /// is held for it too (lowered()). Set by leave(), looked at again by tidy_others.
 static PARKED: AtomicBool = AtomicBool::new(false);

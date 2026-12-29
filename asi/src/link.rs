@@ -46,6 +46,9 @@ const SESSION_GAP: Duration = Duration::from_secs(3);
 const NO_SESSION_TELL: Duration = Duration::from_secs(20);
 /// pause_on_start: only a Spotify seen playing this soon after the link starts (the world just loaded) is paused.
 const START_CHECK: Duration = Duration::from_secs(15);
+/// player = auto: an app lowered early (inject.rs lower_early) and not switched to within this goes back (the switch
+/// normally follows within player.rs CONFIRM; this is for a tick that could not read the media controls for a while).
+const EARLY_MAX: Duration = Duration::from_secs(4);
 static THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 
 pub fn start() {
@@ -140,9 +143,12 @@ struct Link {
     diag: crate::diag::Diag,        // issue #11's diagnostics (logging only)
     apps: crate::player::Apps,      // the apps in the media controls and what makes their sound (logging only)
     picker: crate::player::Picker,  // player = auto: which app the station follows
-    peaks: [f32; 4],                // the apps' sound level at the last look (inject.rs peak_of; player = auto)
+    peaks: [f32; 4],                // the apps' sound level at the last look (inject.rs level_of; player = auto)
+    actives: [bool; 4],             // and whether they had a stream running then (inject.rs level_of)
     peaks_at: Option<Instant>,
     held_told: bool,                // the log said the followed app is not resumed while another plays
+    early_for: Option<usize>,       // player = auto: the app lowered early (inject.rs lower_early), or tried for
+    early_at: Option<Instant>,      // and when it was lowered (EARLY_MAX)
 }
 
 /// How long a song with no track number is looked for in Spotify's bar as a local file.
@@ -185,8 +191,8 @@ fn run() {
                        last_carrier: f32::NAN.to_bits(), last_sid: 0x10000, pause_on_start: true, continuous: false, start_check: None,
                        was_playing: false, session: false, session_at: None, no_session_told: false, no_session_since: None, loud, local: None, local_until: None,
                        art: crate::art::Art::new(toml_bool(&toml, "album_art").unwrap_or(false)), diag: crate::diag::Diag::new(),
-                       apps: crate::player::Apps::new(), picker: crate::player::Picker::new(), peaks: [0.0; 4], peaks_at: None,
-                       held_told: false };
+                       apps: crate::player::Apps::new(), picker: crate::player::Picker::new(), peaks: [0.0; 4], actives: [false; 4],
+                       peaks_at: None, held_told: false, early_for: None, early_at: None };
     // local files measured before they play (only an app with a local-file index of ours, player.rs)
     if l.loud.is_on() && crate::player::active().local_files { crate::files::start(l.loud.file_keys()); }
     l.pause_on_start = toml_bool(&toml, "pause_on_start").unwrap_or(true);
@@ -360,7 +366,8 @@ impl Link {
     }
 
     /// player = auto: the app to switch to now, if any (player.rs Picker), from the apps' play states in Windows' media
-    /// controls; whether another app that says Playing is heard is read at most every 0.5 s (inject.rs peak_of).
+    /// controls; whether another app that says Playing is heard is read at most every 0.2 s (inject.rs level_of), so one
+    /// the player starts is lowered early (early_step) within a tick or two of its first sound.
     fn pick(&mut self, found: &[Option<Session>; 4]) -> Option<usize> {
         use crate::player::{Seen, PLAYERS};
         let cur = crate::player::index();
@@ -374,13 +381,17 @@ impl Link {
                              stopped: st == Status::Paused || st == Status::Stopped || st == Status::Closed, sounding: false };
         }
         let others = (0..PLAYERS.len()).any(|i| i != cur && seen[i].playing);
-        if others && self.peaks_at.map_or(true, |t| t.elapsed() >= Duration::from_millis(500)) {
+        if others && self.peaks_at.map_or(true, |t| t.elapsed() >= Duration::from_millis(200)) {
             self.peaks_at = Some(Instant::now());
             for i in 0..PLAYERS.len() {
-                self.peaks[i] = if i != cur && seen[i].playing { unsafe { crate::inject::peak_of(PLAYERS[i]) } } else { 0.0 };
+                (self.peaks[i], self.actives[i]) =
+                    if i != cur && seen[i].playing { unsafe { crate::inject::level_of(PLAYERS[i]) } } else { (0.0, false) };
             }
         }
-        for i in 0..PLAYERS.len() { seen[i].sounding = i != cur && seen[i].playing && self.peaks[i] > crate::inject::SOUNDING_PEAK; }
+        let held = crate::inject::early();
+        for i in 0..PLAYERS.len() {
+            seen[i].sounding = i != cur && seen[i].playing && heard(self.peaks[i], held == Some(i), self.actives[i]);
+        }
         let now = Instant::now();
         let new = self.picker.decide(now, &seen, cur)?;
         // what decided it, for the log: each app's state, sound level (another app's, if playing) and start
@@ -394,6 +405,29 @@ impl Link {
         Some(new)
     }
 
+    /// player = auto, after pick() decided no switch yet: the app about to take the station (Picker::pending), heard
+    /// while our station plays the followed app (`on`), is lowered now (inject.rs lower_early), not only after the switch;
+    /// one that no longer is (it stopped, the followed app won back, the station went off) gets its volume back. Tried once
+    /// per app while it stays the one about to take it.
+    /// Also run before the media controls are read each tick (with the last look's pending app), so an app lowered early
+    /// goes back when the station goes off, or after EARLY_MAX without a switch, even while they cannot be read.
+    fn early_step(&mut self, on: bool) {
+        let want = if on { self.picker.pending() } else { None };
+        if want.is_some() && want == self.early_for {
+            // held too long without the switch: back, and not lowered again while it stays the one about to take over
+            if self.early_at.is_some_and(|t| t.elapsed() >= EARLY_MAX) {
+                self.early_at = None;
+                if crate::inject::early().is_some() { unsafe { crate::inject::early_back(); } }
+            }
+            return;
+        }
+        if want == self.early_for { return; }
+        if crate::inject::early().is_some() { unsafe { crate::inject::early_back(); } }
+        self.early_for = want;
+        self.early_at = None;
+        if let Some(j) = want { if unsafe { crate::inject::lower_early(j) } { self.early_at = Some(Instant::now()); } }
+    }
+
     /// player = auto: the station follows app `new` from now on (`old`: the followed app's media session). The feed
     /// stops first. The app left is paused if it played for the station and is heard on this PC (one playing on another
     /// device, which it only controls, is left alone), and gets its volume back (after its last sound, if it was
@@ -403,6 +437,10 @@ impl Link {
         let from = crate::player::active();
         let to = crate::player::PLAYERS[new];
         log(&format!("player: {} -> {} (the app played last)", from.name, to.name));
+        // an app lowered early that is not the one switched to (the one switched to is arrive()'s)
+        if crate::inject::early().is_some_and(|e| e != new) { unsafe { crate::inject::early_back(); } }
+        self.early_for = None;
+        self.early_at = None;
         crate::inject::feed_off();
         let mut paused = false;
         // an app that only shows the song is left as it is: pausing it would pause the music where it plays. Seen
@@ -548,6 +586,10 @@ impl Link {
             self.last_stats = Instant::now();
             log(&format!("inject: {}", crate::inject::stats()));
         }
+        // player = auto: the app lowered early, if any, goes back when the station no longer plays the followed app for us
+        // (or after EARLY_MAX), also on a tick that returns below before the media controls are read
+        let early_on = want && inj && session && self.vol.lowered() && crate::player::auto() && !crate::close::closing();
+        self.early_step(early_on);
         if self.mgr.is_none() {
             if Instant::now() < self.next_mgr_try { return Ok(()); }
             self.next_mgr_try = Instant::now() + Duration::from_secs(5);
@@ -572,6 +614,8 @@ impl Link {
                 self.switch_to(new, found[cur].as_ref());
                 return Ok(());
             }
+            // only while the followed app plays for our station, lowered: off it, the new app is the one to hear
+            self.early_step(early_on);
         }
         let spotify = found[crate::player::index()].take();
         let appeared = !self.session && spotify.is_some();
@@ -922,6 +966,10 @@ fn toml_value(toml: &str, key: &str) -> Option<String> {
     })
 }
 
+/// player = auto: another app that says Playing is heard on this PC: its sound is above SOUNDING_PEAK, or it is the app
+/// lowered early (`held`) and has a stream running (`active`): at V_LOW its meter is 80 dB down, so a quiet intro could
+/// read as silence and hand the station back for a moment, raising it and lowering it again.
+fn heard(peak: f32, held: bool, active: bool) -> bool { peak > crate::inject::SOUNDING_PEAK || (held && active) }
 /// The followed app counts as in Windows' media controls: it was at the last look, or `since_seen` (when it was last
 /// there) is within SESSION_GAP and its processes still run (`running`, looked up only then).
 fn session_counts(seen: bool, since_seen: Option<Duration>, running: impl FnOnce() -> bool) -> bool {
@@ -946,6 +994,14 @@ mod tests {
         assert_eq!(s("A - B", ""), v("A - B", ""));
         assert_eq!(s(" \u{2014} Album", ""), v(" \u{2014} Album", ""));
         assert_eq!(s("", ""), v("", ""));
+    }
+
+    #[test]
+    fn another_app_is_heard_by_its_meter_or_held_low_by_its_stream() {
+        assert!(super::heard(1e-5, false, false));
+        assert!(!super::heard(0.0, false, true)); // a running stream alone: only for the app held low early
+        assert!(super::heard(0.0, true, true));
+        assert!(!super::heard(0.0, true, false));
     }
 
     #[test]
