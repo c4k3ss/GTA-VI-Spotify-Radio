@@ -44,9 +44,9 @@ section.
 
 ## Not covered by the license
 
-- **App logos:** the Spotify, Deezer and Apple Music logos (`assets/icon.png`, `assets/icon_deezer.png`,
-  `assets/icon_applemusic.png`, also built into `vi_radio.asi`) are trademarks of their owners. They are included only
-  to show which app the station plays.
+- **App logos:** the Spotify, Deezer, Apple Music and YouTube Music logos (`assets/icon.png`, `assets/icon_deezer.png`,
+  `assets/icon_applemusic.png`, `assets/icon_youtubemusic.png`, also built into `vi_radio.asi`) are trademarks of their
+  owners. They are included only to show which app the station plays.
 - **Spotify-based artwork:** `logo.png`, `docs/images/icon.png` and `docs/images/icon_alt.png` are based on Spotify's
   logo.
 - For both: the project's license doesn't cover them, and this project grants no permission on behalf of their owners.

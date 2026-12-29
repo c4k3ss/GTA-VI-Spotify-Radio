@@ -45,8 +45,8 @@ the original is welcome. That's optional, but keep the license and its `Required
 
 ## Other names and logos
 
-Spotify, Deezer, Apple Music, Spotifast, Grand Theft Auto and GTA are names and logos of their owners. This page
-covers only the Wavestar name and logo.
+Spotify, Deezer, Apple Music, Spotifast, YouTube Music, Pear Desktop, Grand Theft Auto and GTA are names and logos of
+their owners. This page covers only the Wavestar name and logo.
 
 ## What this page is
 

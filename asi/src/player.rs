@@ -133,12 +133,35 @@ pub static APPLE_MUSIC: Player = Player {
     artist_album: true,
 };
 
+/// Pear Desktop (pear-devs/pear-desktop, formerly th-ch/youtube-music; MIT), a desktop app for YouTube Music: in Windows'
+/// media controls under its old project id com.github.th-ch.youtube-music (title, artist, album and cover), its sound
+/// from YouTube Music.exe processes (a Chromium app: the audio comes from its AudioService helper, a child of the main
+/// YouTube Music.exe). The portable version runs from a folder of its own in %TEMP%, started by YouTube-Music-<ver>.exe,
+/// so the main process's parent has another name and the capture takes its tree, as with Spotify. Measured 2026-12-29
+/// with the portable 3.12.1 only. The wheel shows YouTube Music's name and logo (the service it plays).
+pub static PEAR: Player = Player {
+    key: "pear",
+    name: "YouTube Music",
+    session: "com.github.th-ch.youtube-music",
+    session_exe: None,
+    sound: Sound::Exe("YouTube Music.exe"),
+    volume_file: "vi_radio_pear_volume.txt",
+    devices_file: "vi_radio_pear_devices.txt",
+    icon: include_bytes!("../../assets/icon_youtubemusic.png"),
+    all_artists: false,
+    local_files: false,
+    diagnostics: false,
+    artist_album: false,
+};
+
 /// Every app the station can follow. `player = auto` (the default) follows the one played last (Picker); an app named
 /// in vi_radio.toml is followed alone.
-pub static PLAYERS: [&Player; 4] = [&SPOTIFY, &DEEZER, &SPOTIFAST, &APPLE_MUSIC];
+pub static PLAYERS: [&Player; COUNT] = [&SPOTIFY, &DEEZER, &SPOTIFAST, &APPLE_MUSIC, &PEAR];
+/// How many apps there are (the size of the per-app arrays in Picker and link.rs).
+pub const COUNT: usize = 5;
 /// The automatic choice's order where nothing else decides (indices into PLAYERS): Spotify, Spotifast, Apple Music,
-/// Deezer.
-const AUTO_ORDER: [usize; 4] = [0, 2, 3, 1];
+/// Pear (YouTube Music), Deezer.
+const AUTO_ORDER: [usize; COUNT] = [0, 2, 3, 4, 1];
 
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 /// +1 at each switch: a capture belongs to the app followed when it started (beat.rs).
@@ -235,10 +258,10 @@ const CONFIRM: Duration = Duration::from_secs(1);
 /// one app running is picked at once). Otherwise a switch needs the same winner for CONFIRM; the first look (game
 /// start, nothing lowered yet) switches at once.
 pub struct Picker {
-    since: [Option<Instant>; 4],      // playing (heard) since; cleared when paused or stopped, unheard or gone longer than GAP
-    seen_at: [Option<Instant>; 4],    // last seen playing or between songs
-    heard_at: [Option<Instant>; 4],   // last seen playing and heard (the followed app: playing)
-    present_at: [Option<Instant>; 4], // last seen in the media controls
+    since: [Option<Instant>; COUNT],      // playing (heard) since; cleared when paused or stopped, unheard or gone longer than GAP
+    seen_at: [Option<Instant>; COUNT],    // last seen playing or between songs
+    heard_at: [Option<Instant>; COUNT],   // last seen playing and heard (the followed app: playing)
+    present_at: [Option<Instant>; COUNT], // last seen in the media controls
     started: Option<Instant>,         // the first look
     pending: Option<(usize, Instant, u32)>,
     first: bool,
@@ -247,12 +270,12 @@ pub struct Picker {
 
 impl Picker {
     pub fn new() -> Self {
-        Picker { since: [None; 4], seen_at: [None; 4], heard_at: [None; 4], present_at: [None; 4], started: None, pending: None,
+        Picker { since: [None; COUNT], seen_at: [None; COUNT], heard_at: [None; COUNT], present_at: [None; COUNT], started: None, pending: None,
                  first: true, other_live: false }
     }
 
     /// The app to switch to now, if any. `cur`: the followed app (index into PLAYERS).
-    pub fn decide(&mut self, now: Instant, seen: &[Seen; 4], cur: usize) -> Option<usize> {
+    pub fn decide(&mut self, now: Instant, seen: &[Seen; COUNT], cur: usize) -> Option<usize> {
         let start = *self.started.get_or_insert(now);
         let gone = |t: Option<Instant>| t.map_or(true, |t| now.saturating_duration_since(t) > GAP);
         for (i, s) in seen.iter().enumerate() {
@@ -272,12 +295,12 @@ impl Picker {
             else if gone(self.seen_at[i]) { self.since[i] = None; }
         }
         let since = self.since;
-        let live: [bool; 4] = std::array::from_fn(|i| since[i].is_some() && (i == cur || (seen[i].playing && seen[i].sounding)));
+        let live: [bool; COUNT] = std::array::from_fn(|i| since[i].is_some() && (i == cur || (seen[i].playing && seen[i].sounding)));
         let rank = |i: usize| AUTO_ORDER.iter().position(|&k| k == i).unwrap_or(AUTO_ORDER.len());
         // newest start; then the followed app; then AUTO_ORDER
-        let best = (0..4).filter(|&i| live[i]).max_by(|&a, &b| since[a].cmp(&since[b])
+        let best = (0..COUNT).filter(|&i| live[i]).max_by(|&a, &b| since[a].cmp(&since[b])
             .then((a == cur).cmp(&(b == cur))).then(rank(b).cmp(&rank(a))));
-        self.other_live = (0..4).any(|i| i != cur && live[i]);
+        self.other_live = (0..COUNT).any(|i| i != cur && live[i]);
         let first = std::mem::replace(&mut self.first, false);
         let pick = best.filter(|&j| j != cur);
         // the followed app gone from the media controls for longer than GAP (from the first look at the latest)
@@ -589,7 +612,7 @@ mod tests {
     fn setting() {
         let pick = |toml: &str| choose(crate::update::setting(toml, "player").as_deref());
         assert_eq!((pick("").0, pick("").1), (0, true));
-        assert_eq!(pick("").2, "player: auto (the app played last: Spotify, Spotifast, Apple Music, Deezer)");
+        assert_eq!(pick("").2, "player: auto (the app played last: Spotify, Spotifast, Apple Music, YouTube Music, Deezer)");
         assert!(pick("player = auto").1 && pick("player = auto").2.starts_with("player: auto"));
         // bare, quoted (as the roadmap writes it), any case and spacing, comments: Spotify by name
         for t in ["player = spotify", "player = \"spotify\"", "player='Spotify'", "  PLAYER=SPOTIFY # mine"] {
@@ -603,18 +626,22 @@ mod tests {
         // an app this version does not have: auto, and the log says so
         let (i, auto, msg) = pick("player = \"tidal\"");
         assert_eq!((i, auto), (0, true));
-        assert!(msg.contains("`tidal`") && msg.contains("(spotify, deezer, spotifast, applemusic)") && msg.contains("auto (the app played last"), "{msg}");
+        assert!(msg.contains("`tidal`") && msg.contains("(spotify, deezer, spotifast, applemusic, pear)") && msg.contains("auto (the app played last"), "{msg}");
         // Apple Music, however it is written
         for t in ["player = applemusic", "player = apple_music", "player = \"Apple Music\"", "player = apple-music", "PLAYER='Apple_Music'"] {
             assert_eq!(pick(t), (3, false, "player: Apple Music only (player = applemusic in vi_radio.toml)".to_string()), "{t}");
+        }
+        // Pear Desktop by its own name (the wheel says YouTube Music)
+        for t in ["player = pear", "PLAYER = \"Pear\""] {
+            assert_eq!(pick(t), (4, false, "player: YouTube Music only (player = pear in vi_radio.toml)".to_string()), "{t}");
         }
         assert_eq!(pick("# player = spotify").2, pick("").2);
         assert_eq!(pick("player = deezer\nplayer = spotify").0, 0);
     }
 
-    // Picker: indices into PLAYERS (0 Spotify, 1 Deezer, 2 Spotifast, 3 Apple Music)
-    fn seen(v: &[(usize, &str)]) -> [Seen; 4] {
-        let mut s = [Seen::default(); 4];
+    // Picker: indices into PLAYERS (0 Spotify, 1 Deezer, 2 Spotifast, 3 Apple Music, 4 Pear)
+    fn seen(v: &[(usize, &str)]) -> [Seen; COUNT] {
+        let mut s = [Seen::default(); COUNT];
         for &(i, what) in v {
             s[i] = match what {
                 "playing" => Seen { present: true, playing: true, stopped: false, sounding: true },
@@ -661,6 +688,28 @@ mod tests {
         assert_eq!(p.decide(at(t0, 20_000), &back, 1), None);
         assert!(p.other_live());
         assert_eq!(p.decide(at(t0, 21_000), &back, 1), Some(0));
+    }
+
+    #[test]
+    fn picker_every_app_can_take_over_and_be_taken_from() {
+        // each app in PLAYERS, the last one too (a range that stops short of it: Codex, 2026-12-29), takes the station
+        // from Spotify and gives it back, and counts as another one live while it plays
+        for k in 1..COUNT {
+            let t0 = Instant::now();
+            let mut p = Picker::new();
+            assert_eq!(p.decide(t0, &seen(&[(0, "playing")]), 0), None, "{k}");
+            let both = seen(&[(0, "playing"), (k, "playing")]);
+            assert_eq!(p.decide(at(t0, 10_000), &both, 0), None, "{k}");
+            assert!(p.other_live(), "{k}");
+            assert_eq!(p.decide(at(t0, 11_000), &both, 0), Some(k), "{k}");
+            // Spotify paused by the switch, then played again
+            p.switched();
+            assert_eq!(p.decide(at(t0, 11_250), &seen(&[(0, "paused"), (k, "playing")]), k), None, "{k}");
+            assert!(!p.other_live(), "{k}");
+            assert_eq!(p.decide(at(t0, 20_000), &both, k), None, "{k}");
+            assert!(p.other_live(), "{k}");
+            assert_eq!(p.decide(at(t0, 21_000), &both, k), Some(0), "{k}");
+        }
     }
 
     #[test]
@@ -1044,6 +1093,86 @@ mod tests {
         println!("packaged processes: {pk:?}");
     }
 
+    /// cargo test --lib player::tests::media_now -- --ignored --nocapture: for measuring a new player (browsers: Spotify's
+    /// web player, YouTube Music): every media session with its play state and what it says of the song (title, artist,
+    /// album, cover), and every audio session with its process, state and sound level now (reads only).
+    #[test]
+    #[ignore]
+    fn media_now() {
+        use windows::core::Interface;
+        use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager as Manager;
+        use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
+        use windows::Win32::Media::Audio::*;
+        use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+        unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED); }
+        let mgr = Manager::RequestAsync().unwrap().join().unwrap();
+        let ss = mgr.GetSessions().unwrap();
+        let cur = mgr.GetCurrentSession().ok().and_then(|c| c.SourceAppUserModelId().ok()).map(|h| h.to_string());
+        println!("media sessions: {} (Windows' current one: {})", ss.Size().unwrap(), cur.as_deref().unwrap_or("none"));
+        for i in 0..ss.Size().unwrap() {
+            let s = ss.GetAt(i).unwrap();
+            let id = s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default();
+            let st = s.GetPlaybackInfo().and_then(|p| p.PlaybackStatus())
+                .map_or("?", |x| ["closed", "opened", "changing", "stopped", "playing", "paused"].get(x.0 as usize).copied().unwrap_or("?"));
+            println!("  {id} ({}): {st}", kind(&id));
+            match s.TryGetMediaPropertiesAsync().and_then(|op| op.join()) {
+                Ok(p) => {
+                    let t = |r: windows::core::Result<windows::core::HSTRING>| r.map(|h| h.to_string()).unwrap_or_default();
+                    println!("    title {:?} | artist {:?} | album {:?} | album artist {:?} | track {} | cover {}", t(p.Title()), t(p.Artist()),
+                             t(p.AlbumTitle()), t(p.AlbumArtist()), p.TrackNumber().unwrap_or(0), if p.Thumbnail().is_ok() { "yes" } else { "no" });
+                }
+                Err(e) => println!("    no song properties: {e}"),
+            }
+        }
+        unsafe {
+            let procs = processes();
+            let exe = |pid: u32| procs.iter().find(|p| p.pid == pid).map_or("?".to_string(), |p| p.exe.clone());
+            let parent = |pid: u32| procs.iter().find(|p| p.pid == pid).map_or(0, |p| p.parent);
+            let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap();
+            let col = en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE).unwrap();
+            println!("audio sessions (peak = loudest sample now, 0 to 1):");
+            for i in 0..col.GetCount().unwrap_or(0) {
+                let Ok(dev) = col.Item(i) else { continue };
+                let Ok(m) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { continue };
+                let Ok(se) = m.GetSessionEnumerator() else { continue };
+                for j in 0..se.GetCount().unwrap_or(0) {
+                    let Ok(c) = se.GetSession(j) else { continue };
+                    let Ok(c2) = c.cast::<IAudioSessionControl2>() else { continue };
+                    let pid = c2.GetProcessId().unwrap_or(0);
+                    if pid == 0 { continue; } // the system sounds
+                    let st = c.GetState().map_or("?", |s| if s == AudioSessionStateActive { "active" } else if s == AudioSessionStateInactive { "inactive" } else { "expired" });
+                    let peak = c.cast::<IAudioMeterInformation>().ok().and_then(|m| m.GetPeakValue().ok()).unwrap_or(0.0);
+                    let vol = c.cast::<ISimpleAudioVolume>().ok().and_then(|v| v.GetMasterVolume().ok()).unwrap_or(-1.0);
+                    let pp = parent(pid);
+                    println!("  device {i}: {} pid {pid} (parent {} pid {pp}) {st}, peak {peak:.4}, volume {vol:.2}", exe(pid), exe(pp));
+                }
+            }
+            // the browsers' windows: each one's title is its front tab's
+            use windows_sys::Win32::Foundation::{BOOL, HWND as RawHwnd, LPARAM};
+            use windows_sys::Win32::UI::WindowsAndMessaging::*;
+            unsafe extern "system" fn each(h: RawHwnd, lp: LPARAM) -> BOOL {
+                let out = &mut *(lp as *mut Vec<(u32, String)>);
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(h, &mut pid);
+                let mut buf = [0u16; 512];
+                let n = GetWindowTextW(h, buf.as_mut_ptr(), buf.len() as i32);
+                if n > 0 && IsWindowVisible(h) != 0 && GetWindow(h, GW_OWNER).is_null() {
+                    out.push((pid, String::from_utf16_lossy(&buf[..n as usize])));
+                }
+                1
+            }
+            let mut wins: Vec<(u32, String)> = Vec::new();
+            EnumWindows(Some(each), &mut wins as *mut Vec<(u32, String)> as LPARAM);
+            println!("browser windows:");
+            for (pid, title) in wins {
+                let e = exe(pid);
+                if ["firefox.exe", "chrome.exe", "msedge.exe"].iter().any(|b| e.eq_ignore_ascii_case(b)) {
+                    println!("  {e} pid {pid}: {title:?}");
+                }
+            }
+        }
+    }
+
     /// Every audio session on every output: its process (exe, parent, Store package), state and Windows' session
     /// identifier (a packaged app's holds its app id after `#!#`, as PR #15 saw for Apple Music's mfpmp.exe).
     unsafe fn audio_sessions_now() {
@@ -1074,12 +1203,10 @@ mod tests {
         }
     }
 
-    /// cargo test --lib player::tests::app_seen_and_heard -- --ignored --nocapture, outside the game, with the app open
-    /// and playing a song; VI_RADIO_PLAYER=deezer for Deezer (Spotify if not set): the media session the station would
+    /// cargo test --lib heard_and_picked -- --ignored --nocapture
     /// Live, while someone plays and pauses apps: four times a second, every app's state in the media controls and the
     /// sound level of its sessions (inject.rs level_of), and what player = auto makes of it (starting with Spotify,
     /// nothing is paused or lowered). VI_RADIO_SECS sets how long (default 60).
-    /// cargo test --lib heard_and_picked -- --ignored --nocapture
     #[test]
     #[ignore]
     fn heard_and_picked() {
@@ -1090,8 +1217,8 @@ mod tests {
         let mgr = Manager::RequestAsync().unwrap().join().unwrap();
         let (mut p, mut cur, t0) = (Picker::new(), 0usize, Instant::now());
         for n in 0..secs * 4 {
-            let mut seen = [Seen::default(); 4];
-            let mut what: [String; 4] = std::array::from_fn(|_| String::from("-"));
+            let mut seen = [Seen::default(); COUNT];
+            let mut what: [String; COUNT] = std::array::from_fn(|_| String::from("-"));
             let sessions = mgr.GetSessions().unwrap();
             for i in 0..sessions.Size().unwrap() {
                 let s = sessions.GetAt(i).unwrap();
@@ -1109,7 +1236,7 @@ mod tests {
                     }
                 }
             }
-            for k in 0..4 {
+            for k in 0..COUNT {
                 let t = Instant::now();
                 let (peak, active) = unsafe { crate::inject::level_of(PLAYERS[k]) };
                 let ms = t.elapsed().as_secs_f64() * 1000.0;
@@ -1120,7 +1247,7 @@ mod tests {
             }
             let pick = p.decide(Instant::now(), &seen, cur);
             if n % 4 == 0 || pick.is_some() {
-                let line: Vec<String> = (0..4).map(|k| format!("{}{}: {}", if k == cur { "*" } else { "" }, PLAYERS[k].key, what[k])).collect();
+                let line: Vec<String> = (0..COUNT).map(|k| format!("{}{}: {}", if k == cur { "*" } else { "" }, PLAYERS[k].key, what[k])).collect();
                 println!("{:6.2}s  {}{}", t0.elapsed().as_secs_f64(), line.join(" | "), if p.other_live() { "  (other live)" } else { "" });
             }
             if let Some(j) = pick { println!("        -> {}", PLAYERS[j].name); p.switched(); cur = j; }
@@ -1128,6 +1255,8 @@ mod tests {
         }
     }
 
+    /// cargo test --lib player::tests::app_seen_and_heard -- --ignored --nocapture, outside the game, with the app open
+    /// and playing a song; VI_RADIO_PLAYER=deezer for Deezer (Spotify if not set): the media session the station would
     /// follow, the processes its sound comes from and their audio sessions (volumes only read), and that sound captured (a
     /// tempo found in it means real music arrived). From PR #16 (SrCapuchino).
     #[test]

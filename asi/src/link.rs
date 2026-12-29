@@ -143,8 +143,8 @@ struct Link {
     diag: crate::diag::Diag,        // issue #11's diagnostics (logging only)
     apps: crate::player::Apps,      // the apps in the media controls and what makes their sound (logging only)
     picker: crate::player::Picker,  // player = auto: which app the station follows
-    peaks: [f32; 4],                // the apps' sound level at the last look (inject.rs level_of; player = auto)
-    actives: [bool; 4],             // and whether they had a stream running then (inject.rs level_of)
+    peaks: [f32; crate::player::COUNT],                // the apps' sound level at the last look (inject.rs level_of; player = auto)
+    actives: [bool; crate::player::COUNT],             // and whether they had a stream running then (inject.rs level_of)
     peaks_at: Option<Instant>,
     held_told: bool,                // the log said the followed app is not resumed while another plays
     early_for: Option<usize>,       // player = auto: the app lowered early (inject.rs lower_early), or tried for
@@ -191,7 +191,7 @@ fn run() {
                        last_carrier: f32::NAN.to_bits(), last_sid: 0x10000, pause_on_start: true, continuous: false, start_check: None,
                        was_playing: false, session: false, session_at: None, no_session_told: false, no_session_since: None, loud, local: None, local_until: None,
                        art: crate::art::Art::new(toml_bool(&toml, "album_art").unwrap_or(false)), diag: crate::diag::Diag::new(),
-                       apps: crate::player::Apps::new(), picker: crate::player::Picker::new(), peaks: [0.0; 4], actives: [false; 4],
+                       apps: crate::player::Apps::new(), picker: crate::player::Picker::new(), peaks: [0.0; crate::player::COUNT], actives: [false; crate::player::COUNT],
                        peaks_at: None, held_told: false, early_for: None, early_at: None };
     // local files measured before they play (only an app with a local-file index of ours, player.rs)
     if l.loud.is_on() && crate::player::active().local_files { crate::files::start(l.loud.file_keys()); }
@@ -368,11 +368,11 @@ impl Link {
     /// player = auto: the app to switch to now, if any (player.rs Picker), from the apps' play states in Windows' media
     /// controls; whether another app that says Playing is heard is read at most every 0.2 s (inject.rs level_of), so one
     /// the player starts is lowered early (early_step) within a tick or two of its first sound.
-    fn pick(&mut self, found: &[Option<Session>; 4]) -> Option<usize> {
+    fn pick(&mut self, found: &[Option<Session>; crate::player::COUNT]) -> Option<usize> {
         use crate::player::{Seen, PLAYERS};
         let cur = crate::player::index();
-        let mut seen = [Seen::default(); 4];
-        let mut states = [None; 4];
+        let mut seen = [Seen::default(); crate::player::COUNT];
+        let mut states = [None; crate::player::COUNT];
         for (i, s) in found.iter().enumerate() {
             let Some(s) = s else { continue };
             let Ok(st) = s.GetPlaybackInfo().and_then(|p| p.PlaybackStatus()) else { continue };
@@ -469,7 +469,7 @@ impl Link {
         songs::show_name(new);
         crate::icon::show_logo(to.key, to.icon);
         self.picker.switched();
-        self.peaks = [0.0; 4];
+        self.peaks = [0.0; crate::player::COUNT];
         self.peaks_at = None;
         // the new app's song, play state and media session are looked at anew (the start-up pause, if still due, is its)
         self.raw = (String::new(), String::new(), String::new(), -2);
@@ -598,7 +598,7 @@ impl Link {
         let Some(mgr) = self.mgr.as_ref() else { return Ok(()) };
         let sessions = mgr.GetSessions()?;
         // every app's media session (player.rs is_session); the followed app's is the one used below
-        let mut found: [Option<Session>; 4] = Default::default();
+        let mut found: [Option<Session>; crate::player::COUNT] = Default::default();
         for i in 0..sessions.Size()? {
             let s = sessions.GetAt(i)?;
             let Ok(id) = s.SourceAppUserModelId() else { continue };

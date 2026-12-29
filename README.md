@@ -24,8 +24,8 @@
 ## Features
 
 * **A station on the wheel** - "Spotify", with its own icon, next to the game's stations
-* **Other music apps** - Deezer, Spotifast and Apple Music too (from v0.4.0): the station takes the app's name and logo,
-  and follows the app you played last
+* **Other music apps** - Deezer, Spotifast, Apple Music and YouTube Music (through Pear Desktop) too (from v0.4.0): the
+  station takes the app's name and logo, and follows the app you played last
 * **Through the game's audio** - Spotify plays from the car's speakers like any station, with the game's radio volume
   and the car's sound
 * **As loud as the game's stations** - the game sets every song to its own loudness target; your music is matched to
@@ -63,7 +63,8 @@ And with `album_art = true`, showing the cover of the song:
   The DLL finds the game by its code; on any other game build it logs it and changes nothing.
 * The **Spotify desktop app** (Free or Premium), not the web player, with Settings > Display > "Show desktop overlay
   when using media keys" on: the mod finds and controls Spotify through Windows' media controls, which that setting
-  turns off. Or **Deezer**, **Spotifast** or **Apple Music**: see [Other Music Apps](#other-music-apps).
+  turns off. Or **Deezer**, **Spotifast**, **Apple Music** or **YouTube Music** (Pear Desktop): see
+  [Other Music Apps](#other-music-apps).
 * **Windows 11**. Windows 10 is untested: capturing one app's audio needs a recent Windows.
 
 ## Install
@@ -163,7 +164,9 @@ next game start, so no box comes up while you play.
 ## Other Music Apps
 
 From v0.4.0 the station also plays **Deezer** (its desktop app), **Spotifast** (an open-source Spotify client, Premium
-only) and **Apple Music** (its Windows app from the Microsoft Store), with that app's name and logo on the wheel.
+only), **Apple Music** (its Windows app from the Microsoft Store) and **YouTube Music** through
+[Pear Desktop](https://github.com/pear-devs/pear-desktop) (an open-source desktop app for YouTube Music), with that
+app's name and logo on the wheel (YouTube Music's for Pear Desktop).
 Everything above works the same way for them unless it says Spotify only: the music through the game, the song and
 artist on the wheel, the album cover, skipping, following the radio, `continuous_playback`, `pause_on_start`,
 `volume_db`, the dancing, and the volume put back when you close the game.
@@ -172,9 +175,9 @@ artist on the wheel, the album cover, skipping, following the radio, `continuous
 another app and about a second later the station moves to it: the app you left is paused and gets its volume back. An
 app only takes over once it plays and is heard on your PC, so a paused app, or one that only shows what plays on
 another device, never takes the station. If the app the station follows is closed, the station moves to the one
-playing, or else to the first one open (Spotify, Spotifast, Apple Music, Deezer, in that order), and starts it when you
-tune in. To keep the station on one app whatever else plays, put `player = spotify`, `deezer`, `spotifast` or
-`applemusic` in `vi_radio.toml`.
+playing, or else to the first one open (Spotify, Spotifast, Apple Music, Pear Desktop, Deezer, in that order), and
+starts it when you tune in. To keep the station on one app whatever else plays, put `player = spotify`, `deezer`,
+`spotifast`, `applemusic` or `pear` in `vi_radio.toml`.
 
 **Spotify only:** every artist of a song (the other apps show the artist they give Windows' media controls) and the
 loudness matching of local files. For now the other apps play songs as they send them; in our tests they came out
@@ -188,8 +191,8 @@ loudness, turn it on.
   play in that app (pick it in the other one's device list).
 * **The station's name** on the radio wheel changes the next time you open the wheel; the logo, the cover and the song
   change at once.
-* Tested with Deezer's desktop app, Spotifast 0.19 and Apple Music 1.1795. If another version doesn't work,
-  [open a bug report](../../issues/new?template=bug_report.yml) with your `vi_radio.log`.
+* Tested with Deezer's desktop app, Spotifast 0.19, Apple Music 1.1795 and Pear Desktop 3.12.1. If another version
+  doesn't work, [open a bug report](../../issues/new?template=bug_report.yml) with your `vi_radio.log`.
 
 ## Tested Layers
 
@@ -239,7 +242,7 @@ and tested by [vantajem](../../issues/21). We can't test it ourselves.
   other way (a crash, a forced end of the process, the game ending or restarting itself), or Spotify has no
   sound output at that moment, the next game start puts it back (or raise Spotify in the volume mixer yourself). With
   another music app it is that app's volume, kept in its own `vi_radio_<app>_volume.txt` and
-  `vi_radio_<app>_devices.txt` (`deezer`, `spotifast`, `applemusic`).
+  `vi_radio_<app>_devices.txt` (`deezer`, `spotifast`, `applemusic`, `pear`).
 * **The game window's messages**: it watches the thread that owns the game window for the window being closed
   (two Windows message hooks on that one thread; nothing in other programs). While Spotify is turned down, the close
   waits about half a second, so Spotify can be paused and get its volume back first. A console handler does the same
@@ -249,7 +252,7 @@ and tested by [vantajem](../../issues/21). We can't test it ourselves.
   antivirus programs, Kaspersky for one, count any audio recording as microphone access, so they may ask whether the
   game's runtime may use the microphone. That's this capture: allow it, or the station can't play
   Spotify. Another music app's sound is recorded the same way: Deezer's processes, Spotifast's player processes
-  (`soloist.exe`) or Apple Music's audio helper (`AMPLibraryAgent.exe`).
+  (`soloist.exe`), Apple Music's audio helper (`AMPLibraryAgent.exe`) or Pear Desktop's processes (`YouTube Music.exe`).
 * **Which music app you're playing** (`player = auto`): it reads each supported app's play state from Windows' media
   controls, and how loud each one is through Windows' audio meters (read-only), to see which one you play.
 * **Spotify's playback**: it plays and pauses Spotify through Windows' media controls (the ones your keyboard's media
