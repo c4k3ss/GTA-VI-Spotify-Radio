@@ -2079,6 +2079,11 @@ pub(crate) fn pause_playing_spotify(limit: Duration) -> Option<bool> {
             let s = sessions.GetAt(i)?;
             if !s.SourceAppUserModelId().map(|id| crate::player::active().is_session(&id.to_string())).unwrap_or(false) { continue; }
             if s.GetPlaybackInfo()?.PlaybackStatus()? != Status::Playing { return Ok(Some(false)); }
+            // a browser whose media controls show another tab: pausing would pause that tab, its music plays on
+            if !crate::link::control_ok() {
+                log(&format!("close: {app}'s media controls may not be its music tab's; not paused", app = crate::player::name()));
+                return Ok(Some(false));
+            }
             let op = s.TryPauseAsync()?;
             if !done(&|| op.Status().map(|s| s.0)) { return Ok(None); }
             return op.GetResults().map(Some);

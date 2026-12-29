@@ -14,8 +14,8 @@ pub(crate) const TEMPLATE: &str = "\
 #
 # The mod made this file because there was none. It won't replace it; delete it to get a fresh one.
 
-# Which music app the station plays: auto (the app you played last), spotify, deezer, spotifast, applemusic or pear
-# (Pear Desktop, for YouTube Music).
+# Which music app the station plays: auto (the app you played last), spotify, deezer, spotifast, applemusic, pear
+# (Pear Desktop, for YouTube Music), or a browser playing Spotify's web player or YouTube Music: chrome, edge, firefox.
 # player = auto
 
 # The cover of the song that's playing as the station's icon on the wheel.

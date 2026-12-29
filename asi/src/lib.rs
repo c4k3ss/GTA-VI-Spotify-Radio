@@ -28,6 +28,7 @@ pub mod songs;
 pub mod silence;
 pub mod link;
 pub mod artists;
+pub mod tabs;
 pub mod dance;
 pub mod beat;
 pub mod inject;
@@ -381,7 +382,8 @@ fn start_up() -> u32 { unsafe {
         log(&format!("player: vi_radio.toml cannot be read ({e}); player = auto"));
         String::new()
     }));
-    setup::write_name(clone + setup::NAME_OFF, player::active().name);
+    // the wheel's name: the app's, a browser's site's (Spotify until its tabs show one)
+    setup::write_name(clone + setup::NAME_OFF, player::face().name);
     let (tbuf, abuf, sgen) = match songs::install(base, clone + setup::NAME_OFF) {
         Ok(x) => x,
         Err(e) => {

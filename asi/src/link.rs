@@ -50,6 +50,25 @@ const START_CHECK: Duration = Duration::from_secs(15);
 /// normally follows within player.rs CONFIRM; this is for a tick that could not read the media controls for a while).
 const EARLY_MAX: Duration = Duration::from_secs(4);
 static THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+/// The followed app's media controls may be pressed for the station (play, pause, skip): always for an app; for a
+/// browser only while they are its music tab's (look_tabs). Read by the close thread too (inject.rs pause_playing_spotify).
+static CONTROL_OK: AtomicBool = AtomicBool::new(true);
+pub fn control_ok() -> bool { CONTROL_OK.load(Ordering::SeqCst) }
+
+/// The followed browser's music tab at this tick (look_tabs). App: the followed app is no browser.
+enum Look {
+    App,
+    /// Its tabs could not be read: its media controls are used as an app's.
+    Unreadable,
+    /// No tab of Spotify's web player or YouTube Music: nothing for the station to play.
+    NoMusic,
+    Music(crate::tabs::Music),
+    /// One read so far says its media controls show another tab (the worst case is two in a row): the wheel keeps the
+    /// song it shows and nothing is pressed, until the next read tells.
+    Unsure(crate::tabs::Music),
+    /// Its media controls show another tab (a video started after the music): the song comes from the music tab's name.
+    Worst(crate::tabs::Music),
+}
 
 pub fn start() {
     let mut t = match THREAD.lock() { Ok(t) => t, Err(_) => return };
@@ -149,6 +168,13 @@ struct Link {
     held_told: bool,                // the log said the followed app is not resumed while another plays
     early_for: Option<usize>,       // player = auto: the app lowered early (inject.rs lower_early), or tried for
     early_at: Option<Instant>,      // and when it was lowered (EARLY_MAX)
+    tabs: crate::tabs::Tabs,        // the browsers' tabs (tabs.rs)
+    sites: [Option<crate::tabs::Site>; crate::player::COUNT], // per browser: the music site its tabs showed last
+    worst: bool,                    // the followed browser's media controls show another tab (Look::Worst)
+    worst_reads: (u64, u32),        // the last tab read looked at, and how many reads in a row showed the worst case
+    music_title: String,            // the followed browser's music tab's song, last seen while it played
+    why_no_control: &'static str,   // why the station may not press the followed browser's media controls (log)
+    no_control_told: bool,          // the log said so once
 }
 
 /// How long a song with no track number is looked for in Spotify's bar as a local file.
@@ -192,7 +218,9 @@ fn run() {
                        was_playing: false, session: false, session_at: None, no_session_told: false, no_session_since: None, loud, local: None, local_until: None,
                        art: crate::art::Art::new(toml_bool(&toml, "album_art").unwrap_or(false)), diag: crate::diag::Diag::new(),
                        apps: crate::player::Apps::new(), picker: crate::player::Picker::new(), peaks: [0.0; crate::player::COUNT], actives: [false; crate::player::COUNT],
-                       peaks_at: None, held_told: false, early_for: None, early_at: None };
+                       peaks_at: None, held_told: false, early_for: None, early_at: None, tabs: crate::tabs::Tabs::new(),
+                       sites: [None; crate::player::COUNT], worst: false, worst_reads: (0, 0), music_title: String::new(),
+                       why_no_control: "", no_control_told: false };
     // local files measured before they play (only an app with a local-file index of ours, player.rs)
     if l.loud.is_on() && crate::player::active().local_files { crate::files::start(l.loud.file_keys()); }
     l.pause_on_start = toml_bool(&toml, "pause_on_start").unwrap_or(true);
@@ -373,12 +401,33 @@ impl Link {
         let cur = crate::player::index();
         let mut seen = [Seen::default(); crate::player::COUNT];
         let mut states = [None; crate::player::COUNT];
+        let mut notes = [""; crate::player::COUNT];
         for (i, s) in found.iter().enumerate() {
             let Some(s) = s else { continue };
             let Ok(st) = s.GetPlaybackInfo().and_then(|p| p.PlaybackStatus()) else { continue };
             states[i] = Some(st);
             seen[i] = Seen { present: true, playing: st == Status::Playing,
                              stopped: st == Status::Paused || st == Status::Stopped || st == Status::Closed, sounding: false };
+            // a browser plays for the station only with a playing tab of Spotify's web player or YouTube Music: a video
+            // never takes it. Its tabs are read only while its media controls say Playing (the followed one: always)
+            if PLAYERS[i].browser.is_some() {
+                use crate::tabs::Found;
+                let media_playing = st == Status::Playing;
+                let tabs = if media_playing || i == cur { self.tabs.music(PLAYERS[i], || media_of(s)) } else { Found::NoMusic };
+                if let Found::Music(m) = &tabs { self.sites[i] = Some(m.site); }
+                let playing = browser_playing(media_playing, &tabs, i == cur);
+                seen[i].playing = playing;
+                seen[i].stopped = !playing;
+                // open for the station only with a music tab: a browser with videos alone is no app to fall back to
+                seen[i].present = match &tabs { Found::Music(_) => true, Found::NoMusic => false, Found::Unreadable => i == cur };
+                notes[i] = match &tabs {
+                    Found::Music(m) if m.site == crate::tabs::Site::Spotify => if playing { " (Spotify tab playing)" } else { " (Spotify tab not playing)" },
+                    Found::Music(_) => if playing { " (YouTube Music tab playing)" } else { " (YouTube Music tab not playing)" },
+                    Found::NoMusic if media_playing => " (no music tab playing)",
+                    Found::NoMusic => "",
+                    Found::Unreadable => " (tabs not readable)",
+                };
+            }
         }
         let others = (0..PLAYERS.len()).any(|i| i != cur && seen[i].playing);
         if others && self.peaks_at.map_or(true, |t| t.elapsed() >= Duration::from_millis(200)) {
@@ -399,7 +448,7 @@ impl Link {
             let st = states[i].map_or("not in the media controls", status_name);
             let peak = if i != cur && seen[i].playing { format!(", peak {:.1e}", self.peaks[i]) } else { String::new() };
             let since = self.picker.since(i).map_or(String::new(), |t| format!(", playing {:.1} s", now.saturating_duration_since(t).as_secs_f32()));
-            format!("{}{} {st}{peak}{since}", if i == cur { "*" } else { "" }, PLAYERS[i].name)
+            format!("{}{} {st}{}{peak}{since}", if i == cur { "*" } else { "" }, PLAYERS[i].name, notes[i])
         }).collect();
         log(&format!("player: {}", what.join("; ")));
         Some(new)
@@ -436,6 +485,18 @@ impl Link {
     fn switch_to(&mut self, new: usize, old: Option<&Session>) {
         let from = crate::player::active();
         let to = crate::player::PLAYERS[new];
+        // the app left's media controls may be pressed (a browser's: while they are its music tab's, looked at now: the
+        // last look may be a tick old)
+        let may_pause = match (from.browser.is_some(), old) {
+            (false, _) => true,
+            (true, None) => false,
+            (true, Some(s)) => {
+                let media_playing = s.GetPlaybackInfo().and_then(|p| p.PlaybackStatus()).map_or(false, |st| st == Status::Playing);
+                self.tabs.forget(from.key); // its tabs read now, not a second ago
+                self.look_tabs(media_of(s), media_playing);
+                control_ok()
+            }
+        };
         log(&format!("player: {} -> {} (the app played last)", from.name, to.name));
         // an app lowered early that is not the one switched to (the one switched to is arrive()'s)
         if crate::inject::early().is_some_and(|e| e != new) { unsafe { crate::inject::early_back(); } }
@@ -446,7 +507,9 @@ impl Link {
         // an app that only shows the song is left as it is: pausing it would pause the music where it plays. Seen
         // 2026-12-27 both ways between Spotify and Spotifast (one plays, the other shows it): the one showing it had no
         // stream of its own here. Spotify playing on another device is expected to be the same (not measured)
-        if self.ours_playing && self.last_playing {
+        if self.ours_playing && self.last_playing && !may_pause {
+            log(&format!("link: {} not paused ({}): it plays on", from.name, self.why_no_control));
+        } else if self.ours_playing && self.last_playing {
             if let Some(s) = old {
                 // a stream of its own running on this PC, or sound: lowered, it may be all but silent between songs
                 let (peak, active) = unsafe { crate::inject::level_of(from) };
@@ -466,8 +529,17 @@ impl Link {
         self.vol.leave();
         crate::inject::switch_player(new);
         self.vol.arrive();
-        songs::show_name(new);
-        crate::icon::show_logo(to.key, to.icon);
+        // a browser shows the site its tabs showed (tabs.rs), else Spotify until they show one
+        if to.browser.is_some() { if let Some(site) = self.sites[new] { crate::player::set_face(site.face()); } }
+        let face = crate::player::face();
+        songs::show_name(crate::player::face_index());
+        crate::icon::show_logo(face.key, face.icon);
+        CONTROL_OK.store(true, Ordering::SeqCst);
+        self.worst = false;
+        self.worst_reads = (0, 0);
+        self.music_title.clear();
+        self.why_no_control = "";
+        self.no_control_told = false;
         self.picker.switched();
         self.peaks = [0.0; crate::player::COUNT];
         self.peaks_at = None;
@@ -491,10 +563,85 @@ impl Link {
         // a cover of the app left goes until the new app's is read (it may show no song for a while): its logo meanwhile
         if crate::icon::art_target().is_some() { crate::icon::show_art(None); }
         self.loud.switched();
-        unsafe { songs::set_song(to.name, ""); }
-        self.last_song = (to.name.to_string(), String::new());
+        unsafe { songs::set_song(face.name, ""); }
+        self.last_song = (face.name.to_string(), String::new());
         // Spotify's local files measured from their files (files.rs), if the station started with another app
         if self.loud.is_on() && to.local_files { crate::files::start(self.loud.file_keys()); }
+    }
+
+    /// The followed browser at this tick (tabs.rs; `media`: its media controls' title and artist, `media_playing`: they
+    /// say Playing): which tab plays its music, the wheel's face (the site), whether its media controls may be pressed
+    /// (CONTROL_OK), and the worst case (its media controls show another tab: two reads in a row, so a tab name and
+    /// media controls that change a moment apart at a song change don't count).
+    fn look_tabs(&mut self, media: Option<(String, String)>, media_playing: bool) -> Look {
+        use crate::tabs::{same, Found};
+        let p = crate::player::active();
+        let (media_title, _) = media.clone().unwrap_or_default();
+        let look = match self.tabs.music(p, || media.clone()) {
+            Found::Unreadable => Look::Unreadable,
+            Found::NoMusic => Look::NoMusic,
+            Found::Music(m) => {
+                self.sites[crate::player::index()] = Some(m.site);
+                let face = m.site.face();
+                if face != crate::player::face_index() {
+                    let old = crate::player::face();
+                    crate::player::set_face(face);
+                    let new = crate::player::face();
+                    log(&format!("link: {} plays {}: the wheel shows {}", p.name, m.site.name(), new.name));
+                    songs::show_name(face);
+                    crate::icon::show_logo(new.key, new.icon);
+                    // no song shown yet: the station's name as the song, the new one
+                    if self.last_song.0 == old.name && self.last_song.1.is_empty() {
+                        unsafe { songs::set_song(new.name, ""); }
+                        self.last_song = (new.name.to_string(), String::new());
+                    }
+                }
+                let shows_other = m.shows_other(media_playing);
+                if !shows_other { self.worst_reads = (m.read, 0); }
+                else if self.worst_reads.0 != m.read { self.worst_reads = (m.read, self.worst_reads.1 + 1); }
+                if self.worst_reads.1 >= 2 { Look::Worst(m) } else if shows_other { Look::Unsure(m) } else { Look::Music(m) }
+            }
+        };
+        let worst = matches!(look, Look::Worst(_));
+        if worst != self.worst {
+            self.worst = worst;
+            if worst {
+                log(&format!("link: {}'s media controls show another tab (started after the music?): the song comes from the \
+                              music tab's name, without its cover, and the station does not press play, pause or skip", p.name));
+                // its cover (the media controls' is the other tab's) goes; read anew once they show the music tab again
+                self.art.restart();
+                if crate::icon::art_target().is_some() { crate::icon::show_art(None); }
+            } else {
+                log(&format!("link: {}'s media controls show its music tab again", p.name));
+            }
+        }
+        // the media controls may be pressed: while the music tab plays and they are its own; paused, only once they
+        // show its song (a paused Spotify page names none: the song it played last)
+        let (ok, why) = match &look {
+            Look::App => (true, ""),
+            Look::Unreadable => (false, "its tabs could not be read"),
+            Look::NoMusic => (false, "no tab of Spotify's web player or YouTube Music"),
+            Look::Worst(_) => (false, "its media controls show another tab"),
+            Look::Unsure(_) => (false, "its media controls may show another tab"),
+            Look::Music(m) if m.plays(media_playing) => (true, ""),
+            Look::Music(m) => {
+                let song = if m.title.is_empty() { self.music_title.as_str() } else { m.title.as_str() };
+                if !song.is_empty() && same(&media_title, song) { (true, "") }
+                else { (false, "its media controls may show another tab (play the music in the browser once)") }
+            }
+        };
+        if let Look::Music(m) = &look { if m.plays(media_playing) && !m.title.is_empty() { self.music_title = m.title.clone(); } }
+        if ok { self.no_control_told = false; }
+        CONTROL_OK.store(ok, Ordering::SeqCst);
+        self.why_no_control = why;
+        look
+    }
+
+    /// Says once why the station does not press the followed browser's media controls (`what`: what it would have done).
+    fn no_control(&mut self, what: &str) {
+        if self.no_control_told { return; }
+        self.no_control_told = true;
+        log(&format!("link: {app}: {what} not sent ({why})", app = crate::player::name(), why = self.why_no_control));
     }
 
     fn pause_spotify(&mut self) -> windows::core::Result<()> {
@@ -503,8 +650,12 @@ impl Link {
         for i in 0..sessions.Size()? {
             let s = sessions.GetAt(i)?;
             if s.SourceAppUserModelId().map(|id| crate::player::active().is_session(&id.to_string())).unwrap_or(false) {
-                s.TryPauseAsync()?.join()?;
                 self.ours_playing = false;
+                if !control_ok() {
+                    log(&format!("link: {app} not paused (unload): {why}; it plays on", app = crate::player::name(), why = self.why_no_control));
+                    break;
+                }
+                s.TryPauseAsync()?.join()?;
                 log(&format!("link: {app} paused (unload)", app = crate::player::name()));
                 break;
             }
@@ -618,8 +769,21 @@ impl Link {
             self.early_step(early_on);
         }
         let spotify = found[crate::player::index()].take();
-        let appeared = !self.session && spotify.is_some();
-        self.session = spotify.is_some();
+        // a browser: its music tab (tabs.rs) decides, not its media controls (they may show another tab). With no music
+        // tab it counts as not in the media controls: nothing to play, not lowered (its videos are not the station's)
+        let mut look = Look::App;
+        let mut early_props = None;
+        if crate::player::active().browser.is_none() { CONTROL_OK.store(true, Ordering::SeqCst); }
+        else if let Some(s) = spotify.as_ref() {
+            let media_playing = s.GetPlaybackInfo().and_then(|p| p.PlaybackStatus()).map_or(false, |st| st == Status::Playing);
+            early_props = media_props(s);
+            let media = early_props.as_ref().map(|p| (p.Title().map(|t| t.to_string()).unwrap_or_default(),
+                                                     p.Artist().map(|a| a.to_string()).unwrap_or_default()));
+            look = self.look_tabs(media, media_playing);
+        }
+        let present = spotify.is_some() && !matches!(look, Look::NoMusic);
+        let appeared = !self.session && present;
+        self.session = present;
         if self.session { self.no_session_since = None; self.session_at = Some(Instant::now()); }
         // This tick's volume step ran without the newly appeared session. Keep controller presses queued until the
         // next tick lowers it before any play or skip request. Wanting the station also finishes the startup check.
@@ -652,7 +816,11 @@ impl Link {
             return Ok(());
         };
         let status = s.GetPlaybackInfo()?.PlaybackStatus()?;
-        let mut playing = status == Status::Playing;
+        let mut playing = match &look {
+            Look::App | Look::Unreadable => status == Status::Playing,
+            Look::NoMusic => false,
+            Look::Music(m) | Look::Unsure(m) | Look::Worst(m) => m.plays(status == Status::Playing),
+        };
         // game start (pause_on_start): Spotify playing on the PC is paused once. The first look at its play state
         // decides (before anything else here can fail); a failed or refused pause is tried again until the deadline.
         if let Some(until) = self.start_check {
@@ -661,6 +829,10 @@ impl Link {
             } else if Instant::now() >= until {
                 self.start_check = None;
                 log(&format!("link: {app} was playing when the game started and could not be paused", app = crate::player::name()));
+            } else if !control_ok() {
+                self.start_check = None;
+                log(&format!("link: {app} was playing when the game started: left playing ({why})", app = crate::player::name(),
+                             why = self.why_no_control));
             } else if s.TryPauseAsync()?.join()? {
                 self.start_check = None;
                 playing = false;
@@ -675,6 +847,7 @@ impl Link {
             // checked right before each skip: the calls above (or an earlier skip) take time, the player can tune away
             if !crate::pad::fresh(at) { log(&format!("pad: {what} dropped (pressed too long ago)")); continue; }
             if !want_now() { log(&format!("pad: skip ignored (the game is not playing the {app} station)", app = crate::player::name())); continue; }
+            if !control_ok() { log(&format!("pad: {what} ignored ({why})", why = self.why_no_control)); continue; }
             sent = true;
             let op = match k {
                 crate::pad::Skip::Next => s.TrySkipNextAsync(),
@@ -700,13 +873,31 @@ impl Link {
         // a skip waited: `want` and `playing` above may be stale now (the player tuned away meanwhile); the rest is
         // decided by the next tick from fresh reads
         if sent { return Ok(()); }
-        let props = s.TryGetMediaPropertiesAsync()?.join()?;
-        let title = props.Title()?.to_string();
-        let artist = props.Artist()?.to_string();
-        let album = props.AlbumTitle().map(|s| s.to_string()).unwrap_or_default();
-        // before anything is keyed on them (the song, its text, cover and loudness)
-        let (artist, album) = if crate::player::active().artist_album { split_artist_album(&artist, &album) } else { (artist, album) };
-        let track_no = props.TrackNumber().unwrap_or(-1);
+        // the worst case: the song from the music tab's name (Spotify's with its artists), no cover; no music tab: none
+        let (props, title, artist, album, track_no) = match &look {
+            Look::Worst(m) => (None, m.title.clone(), if m.site == crate::tabs::Site::Spotify { m.artists.clone() } else { String::new() },
+                               String::new(), -1),
+            // unsure which tab the media controls show: no song this tick (the wheel keeps the one it shows)
+            Look::NoMusic | Look::Unsure(_) => (None, String::new(), String::new(), String::new(), -1),
+            // a browser whose song could not be read in time (media_props): none this tick
+            Look::Unreadable | Look::Music(_) if early_props.is_none() => (None, String::new(), String::new(), String::new(), -1),
+            Look::App | Look::Unreadable | Look::Music(_) => {
+                let props = match early_props.take() { Some(p) => p, None => s.TryGetMediaPropertiesAsync()?.join()? };
+                let title = props.Title()?.to_string();
+                let artist = props.Artist()?.to_string();
+                let album = props.AlbumTitle().map(|s| s.to_string()).unwrap_or_default();
+                // before anything is keyed on them (the song, its text, cover and loudness)
+                let (artist, album) = if crate::player::active().artist_album { split_artist_album(&artist, &album) } else { (artist, album) };
+                let track_no = props.TrackNumber().unwrap_or(-1);
+                (Some(props), title, artist, album, track_no)
+            }
+        };
+        // Spotify's web player names all of a song's artists in its tab ("A, B, C"): in the game's style ("A, B & C")
+        let tab_all = match &look {
+            Look::Music(m) | Look::Worst(m) if m.site == crate::tabs::Site::Spotify && !m.artists.is_empty()
+                && crate::tabs::same(&m.title, &title) => Some(tag_artists(&m.artists)),
+            _ => None,
+        };
         self.last_playing = playing;
         crate::dance::MUSIC.store(playing, Ordering::Relaxed); // Lucia and Jason only dance while there is music
         // the station takes Spotify: was it already playing? (pause_on_start = false hands it back so)
@@ -721,6 +912,8 @@ impl Link {
                     log(&format!("link: {app} is paused and another app plays: not resumed (the station follows the app played last)",
                                  app = crate::player::name()));
                 }
+            } else if !control_ok() {
+                self.no_control("play");
             } else {
                 s.TryPlayAsync()?.join()?; self.ours_playing = true; self.held_told = false;
             }
@@ -728,6 +921,9 @@ impl Link {
             if self.was_playing && !self.pause_on_start {
                 self.ours_playing = false; // keeps playing; its volume comes back (SpotifyVolume, 600 ms)
                 log(&format!("link: {app} handed back playing (it was playing before the station took it)", app = crate::player::name()));
+            } else if !control_ok() {
+                self.ours_playing = false; // plays on; its volume comes back
+                log(&format!("link: {app} not paused ({why}): it plays on", app = crate::player::name(), why = self.why_no_control));
             } else {
                 s.TryPauseAsync()?.join()?; self.ours_playing = false;
             }
@@ -739,7 +935,7 @@ impl Link {
             let raw = (title.clone(), artist.clone(), album.clone(), track_no);
             if raw != self.raw {
                 self.raw = raw;
-                self.all = None;
+                self.all = tab_all.clone();
                 // all artists only from an app whose window artists.rs can read (player.rs)
                 self.read_since = crate::player::active().all_artists.then(Instant::now);
                 self.next_read = Instant::now();
@@ -747,8 +943,16 @@ impl Link {
                 self.local_until = Some(Instant::now() + LOCAL_LOOK);
                 self.publish_song(&title, &artist);
             }
+            // the tab's name caught up with the media controls' song
+            if self.all.is_none() && tab_all.is_some() { self.all = tab_all; }
             let key = crate::loud::key(&title, &artist, &album);
-            self.art.tick(&props, &key);
+            if let Some(props) = &props {
+                // a browser's picture may be left over from what played before (art.rs Check)
+                // (the site from its tabs at this tick: the wheel's face can be an older one's while they cannot be read)
+                let check = crate::player::active().browser.map(|_| crate::art::Check {
+                    site: match &look { Look::Music(m) => Some(m.site), _ => None } });
+                self.art.tick(props, &key, check);
+            }
             self.loud.tick(&key, &title, None); // reset before a UI Automation search can stall this thread
             let was_local = self.local;
             // a local file? (loud.rs) A streamed song has a track number (0 for local files, seen 2026-12-10) and links
@@ -970,6 +1174,36 @@ fn toml_value(toml: &str, key: &str) -> Option<String> {
 /// lowered early (`held`) and has a stream running (`active`): at V_LOW its meter is 80 dB down, so a quiet intro could
 /// read as silence and hand the station back for a moment, raising it and lowering it again.
 fn heard(peak: f32, held: bool, active: bool) -> bool { peak > crate::inject::SOUNDING_PEAK || (held && active) }
+/// A media session's song, waited for MEDIA_WAIT at most: a browser that never answers must not hold up this thread
+/// (its volume steps and controls).
+fn media_props(s: &Session) -> Option<windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties> {
+    let op = s.TryGetMediaPropertiesAsync().ok()?;
+    let t0 = Instant::now();
+    while op.Status().ok()?.0 == 0 /* Started */ {
+        if t0.elapsed() > MEDIA_WAIT { return None; }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    op.GetResults().ok()
+}
+const MEDIA_WAIT: Duration = Duration::from_millis(500);
+
+/// A media session's title and artist (tabs.rs: which tab it is).
+fn media_of(s: &Session) -> Option<(String, String)> {
+    let p = media_props(s)?;
+    Some((p.Title().ok()?.to_string(), p.Artist().map(|a| a.to_string()).unwrap_or_default()))
+}
+
+/// A browser plays for the station (player = auto's Seen, and the followed browser): only while a tab of Spotify's web
+/// player or YouTube Music plays (tabs.rs Music::plays); a video never counts. Its tabs unreadable: its media controls'
+/// state for the followed browser (as an app's), not playing for another (most PCs have a browser playing something).
+fn browser_playing(media_playing: bool, tabs: &crate::tabs::Found, followed: bool) -> bool {
+    match tabs {
+        crate::tabs::Found::Music(m) => m.plays(media_playing),
+        crate::tabs::Found::NoMusic => false,
+        crate::tabs::Found::Unreadable => followed && media_playing,
+    }
+}
+
 /// The followed app counts as in Windows' media controls: it was at the last look, or `since_seen` (when it was last
 /// there) is within SESSION_GAP and its processes still run (`running`, looked up only then).
 fn session_counts(seen: bool, since_seen: Option<Duration>, running: impl FnOnce() -> bool) -> bool {
@@ -979,6 +1213,26 @@ fn session_counts(seen: bool, since_seen: Option<Duration>, running: impl FnOnce
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_browser_plays_only_with_its_music_tab() {
+        use crate::tabs::{Found, Music, Site};
+        let m = |playing: bool, others: bool| Found::Music(Music { site: Site::Spotify, playing, title: "A".into(),
+                                                                   artists: "B".into(), others_playing: others,
+                                                                   media_title: "A".into(), read: 1 });
+        // a video alone, or a music tab not playing: never
+        for followed in [false, true] {
+            assert!(!browser_playing(true, &Found::NoMusic, followed));
+            assert!(!browser_playing(true, &m(false, true), followed));
+            assert!(browser_playing(true, &m(true, false), followed));
+            // the music behind a video holding the media controls (paused or playing)
+            assert!(browser_playing(false, &m(true, true), followed));
+        }
+        // tabs not readable: the media controls for the followed browser only
+        assert!(browser_playing(true, &Found::Unreadable, true));
+        assert!(!browser_playing(true, &Found::Unreadable, false));
+        assert!(!browser_playing(false, &Found::Unreadable, true));
+    }
 
     #[test]
     fn apple_music_artist_and_album() {

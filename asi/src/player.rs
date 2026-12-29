@@ -38,6 +38,9 @@ pub struct Player {
     /// file name). Apple Music shows up so on some PCs (#55), with no "AppleInc.AppleMusicWin" in it. Whole-name match,
     /// so another program with the app's name inside its own isn't taken for it.
     pub session_exe: Option<&'static str>,
+    /// Also this app's: a media session whose whole app id this accepts (Firefox's: a code of its install folder, kept in
+    /// the registry; firefox_session).
+    pub session_fn: Option<fn(&str) -> bool>,
     pub sound: Sound,
     /// The volume record and the per-device journal next to the DLL (inject.rs saved_line, DEV_FILE). Spotify's are
     /// v0.3.x's names and stay so: an older version reads them after a downgrade.
@@ -54,21 +57,48 @@ pub struct Player {
     /// The media controls' artist field can hold "Artist \u{2014} Album" (Apple Music): split there, the album taken
     /// from it when the album field is empty (link.rs split_artist_album).
     pub artist_album: bool,
+    /// A web browser: the station plays Spotify's web player or YouTube Music in one of its tabs (tabs.rs), and the wheel
+    /// shows that site's name and logo (face), not the browser's.
+    pub browser: Option<&'static Browser>,
 }
+
+/// How a browser's tabs look through Windows' accessibility interface (tabs.rs; measured 2026-12-29 in Chrome, Edge and
+/// Firefox Developer Edition, normal and pinned tabs, the window minimized too). Class names and ids, not the tabs'
+/// labels: they don't change with the browser's language.
+pub struct Browser {
+    /// A tab of the tab strip (its class name).
+    pub tab_class: &'static str,
+    /// The button a tab shows while it plays sound ("Mute tab"): Chromium's has this class name...
+    pub marker_class: Option<&'static str>,
+    /// ... Firefox's this automation id (its class name is empty).
+    pub marker_id: Option<&'static str>,
+    /// Chromium adds states to a tab's name, each after " - " (" - Audio playing", " - Pinned", Edge's
+    /// " - Memory usage - 231 MB"); Firefox's tab name is the page title alone.
+    pub chromium: bool,
+}
+
+/// Chrome and Edge (and other Chromium browsers): a pinned tab has no close button, so the marker is told by its class.
+pub static CHROMIUM: Browser = Browser { tab_class: "Tab", marker_class: Some("AlertIndicatorButton"), marker_id: None, chromium: true };
+pub static GECKO: Browser = Browser { tab_class: "tabbrowser-tab", marker_class: None, marker_id: Some("main-button"), chromium: false };
+
+/// The logos (PNG) the apps' entries share: a browser shows its site's.
+const SPOTIFY_ICON: &[u8] = include_bytes!("../../assets/icon.png");
 
 pub static SPOTIFY: Player = Player {
     key: "spotify",
     name: "Spotify",
     session: "spotify",
     session_exe: None,
+    session_fn: None,
     sound: Sound::Exe("Spotify.exe"),
     volume_file: "vi_radio_spotify_volume.txt",
     devices_file: "vi_radio_spotify_devices.txt",
-    icon: include_bytes!("../../assets/icon.png"),
+    icon: SPOTIFY_ICON,
     all_artists: true,
     local_files: true,
     diagnostics: true,
     artist_album: false,
+    browser: None,
 };
 
 /// Deezer's desktop app (from PR #16 by SrCapuchino, who tested its Microsoft Store version 8.0.10): its media session's
@@ -80,6 +110,7 @@ pub static DEEZER: Player = Player {
     name: "Deezer",
     session: "deezer",
     session_exe: None,
+    session_fn: None,
     sound: Sound::Exe("Deezer.exe"),
     volume_file: "vi_radio_deezer_volume.txt",
     devices_file: "vi_radio_deezer_devices.txt",
@@ -88,6 +119,7 @@ pub static DEEZER: Player = Player {
     local_files: false,
     diagnostics: false,
     artist_album: false,
+    browser: None,
 };
 
 /// Spotifast (spotifast.exe, an open-source Spotify client; from PR #17 by iamRJANO): in Windows' media controls under
@@ -100,6 +132,7 @@ pub static SPOTIFAST: Player = Player {
     name: "Spotifast",
     session: "spotifast",
     session_exe: None,
+    session_fn: None,
     sound: Sound::Tree("spotifast.exe"),
     volume_file: "vi_radio_spotifast_volume.txt",
     devices_file: "vi_radio_spotifast_devices.txt",
@@ -108,6 +141,7 @@ pub static SPOTIFAST: Player = Player {
     local_files: false,
     diagnostics: false,
     artist_album: false,
+    browser: None,
 };
 
 /// Apple Music's Windows app (Microsoft Store; PR #15 by sebastianv66): its media session's app id is
@@ -123,6 +157,7 @@ pub static APPLE_MUSIC: Player = Player {
     name: "Apple Music",
     session: "appleinc.applemusicwin",
     session_exe: Some("AppleMusic.exe"),
+    session_fn: None,
     sound: Sound::Tree("AMPLibraryAgent.exe"),
     volume_file: "vi_radio_applemusic_volume.txt",
     devices_file: "vi_radio_applemusic_devices.txt",
@@ -131,6 +166,7 @@ pub static APPLE_MUSIC: Player = Player {
     local_files: false,
     diagnostics: false,
     artist_album: true,
+    browser: None,
 };
 
 /// Pear Desktop (pear-devs/pear-desktop, formerly th-ch/youtube-music; MIT), a desktop app for YouTube Music: in Windows'
@@ -144,6 +180,7 @@ pub static PEAR: Player = Player {
     name: "YouTube Music",
     session: "com.github.th-ch.youtube-music",
     session_exe: None,
+    session_fn: None,
     sound: Sound::Exe("YouTube Music.exe"),
     volume_file: "vi_radio_pear_volume.txt",
     devices_file: "vi_radio_pear_devices.txt",
@@ -152,16 +189,82 @@ pub static PEAR: Player = Player {
     local_files: false,
     diagnostics: false,
     artist_album: false,
+    browser: None,
+};
+
+/// Google Chrome: Spotify's web player or YouTube Music in one of its tabs (tabs.rs tells which). In Windows' media
+/// controls as "Chrome": one entry for the whole browser, describing the tab that started playing last (a video started
+/// in another tab takes it over). Every tab plays through one chrome.exe helper (its AudioService, a child of the main
+/// chrome.exe), so the capture and the lowering take the whole browser: another tab's sound too. Measured 2026-12-29.
+pub static CHROME: Player = Player {
+    key: "chrome",
+    name: "Chrome",
+    session: "chrome",
+    session_exe: None,
+    session_fn: None,
+    sound: Sound::Exe("chrome.exe"),
+    volume_file: "vi_radio_chrome_volume.txt",
+    devices_file: "vi_radio_chrome_devices.txt",
+    icon: SPOTIFY_ICON,
+    all_artists: false,
+    local_files: false,
+    diagnostics: false,
+    artist_album: false,
+    browser: Some(&CHROMIUM),
+};
+
+/// Microsoft Edge: as Chrome (Chromium), in Windows' media controls as "MSEdge", its sound from msedge.exe's AudioService
+/// helper. Measured 2026-12-29.
+pub static EDGE: Player = Player {
+    key: "edge",
+    name: "Edge",
+    session: "msedge",
+    session_exe: None,
+    session_fn: None,
+    sound: Sound::Exe("msedge.exe"),
+    volume_file: "vi_radio_edge_volume.txt",
+    devices_file: "vi_radio_edge_devices.txt",
+    icon: SPOTIFY_ICON,
+    all_artists: false,
+    local_files: false,
+    diagnostics: false,
+    artist_album: false,
+    browser: Some(&CHROMIUM),
+};
+
+/// Firefox (any edition): in Windows' media controls under a code of its install folder (firefox_session), one entry for
+/// the whole browser (it stayed on the music when a video started in another tab, 2026-12-29), with no album. Every
+/// tab's sound comes from the main firefox.exe, so the capture and the lowering take the whole browser. Two Firefox
+/// installs running at once are not told apart (the capture takes the first main firefox.exe).
+pub static FIREFOX: Player = Player {
+    key: "firefox",
+    name: "Firefox",
+    session: "",
+    session_exe: None,
+    session_fn: Some(firefox_session),
+    sound: Sound::Exe("firefox.exe"),
+    volume_file: "vi_radio_firefox_volume.txt",
+    devices_file: "vi_radio_firefox_devices.txt",
+    icon: SPOTIFY_ICON,
+    all_artists: false,
+    local_files: false,
+    diagnostics: false,
+    artist_album: false,
+    browser: Some(&GECKO),
 };
 
 /// Every app the station can follow. `player = auto` (the default) follows the one played last (Picker); an app named
 /// in vi_radio.toml is followed alone.
-pub static PLAYERS: [&Player; COUNT] = [&SPOTIFY, &DEEZER, &SPOTIFAST, &APPLE_MUSIC, &PEAR];
+pub static PLAYERS: [&Player; COUNT] = [&SPOTIFY, &DEEZER, &SPOTIFAST, &APPLE_MUSIC, &PEAR, &CHROME, &EDGE, &FIREFOX];
 /// How many apps there are (the size of the per-app arrays in Picker and link.rs).
-pub const COUNT: usize = 5;
+pub const COUNT: usize = 8;
+/// The faces a browser shows (indices into PLAYERS): Spotify's web player as Spotify, YouTube Music as Pear (whose
+/// wheel name and logo are YouTube Music's).
+pub const SPOTIFY_FACE: usize = 0;
+pub const YOUTUBE_MUSIC_FACE: usize = 4;
 /// The automatic choice's order where nothing else decides (indices into PLAYERS): Spotify, Spotifast, Apple Music,
-/// Pear (YouTube Music), Deezer.
-const AUTO_ORDER: [usize; COUNT] = [0, 2, 3, 4, 1];
+/// Pear (YouTube Music), Deezer, then the browsers.
+const AUTO_ORDER: [usize; COUNT] = [0, 2, 3, 4, 1, 5, 6, 7];
 
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 /// +1 at each switch: a capture belongs to the app followed when it started (beat.rs).
@@ -169,8 +272,20 @@ static GEN: AtomicU32 = AtomicU32::new(0);
 /// `player = auto`: the link thread may switch the app (Picker).
 static AUTO: AtomicBool = AtomicBool::new(false);
 
+/// What the wheel shows for the followed app, its name and logo (an index into PLAYERS): the app's own, a browser's
+/// site's (SPOTIFY_FACE or YOUTUBE_MUSIC_FACE; Spotify until tabs.rs sees one). Set with the app (set_active, init)
+/// and by link.rs when a browser's site changes.
+static FACE: AtomicUsize = AtomicUsize::new(0);
+
 /// The app the station follows.
 pub fn active() -> &'static Player { PLAYERS[index()] }
+/// What the wheel shows for it: its name and logo (a browser: its site's).
+pub fn face() -> &'static Player { PLAYERS[face_index()] }
+pub fn face_index() -> usize { FACE.load(Ordering::SeqCst).min(PLAYERS.len() - 1) }
+/// A browser's site (link.rs): the wheel shows that face from now on.
+pub(crate) fn set_face(i: usize) { FACE.store(i.min(PLAYERS.len() - 1), Ordering::SeqCst); }
+/// The face an app starts with: its own, or Spotify's for a browser.
+fn own_face(i: usize) -> usize { if PLAYERS[i].browser.is_some() { SPOTIFY_FACE } else { i } }
 /// Its index into PLAYERS.
 pub fn index() -> usize { ACTIVE.load(Ordering::SeqCst).min(PLAYERS.len() - 1) }
 /// Its name, for the log lines of the parts every app shares.
@@ -184,6 +299,7 @@ pub fn auto() -> bool { AUTO.load(Ordering::Relaxed) }
 /// off, once the app left has its volume back (or its record stays for later, inject.rs restore_parked).
 pub(crate) fn set_active(i: usize) {
     ACTIVE.store(i.min(PLAYERS.len() - 1), Ordering::SeqCst);
+    FACE.store(own_face(i.min(PLAYERS.len() - 1)), Ordering::SeqCst);
     GEN.fetch_add(1, Ordering::SeqCst);
 }
 
@@ -199,11 +315,15 @@ pub fn init(toml: &str) {
         run.unwrap_or(i)
     } else { i };
     ACTIVE.store(i, Ordering::SeqCst);
+    FACE.store(own_face(i), Ordering::SeqCst);
     AUTO.store(auto, Ordering::Relaxed);
 }
 
-/// The first app of AUTO_ORDER that runs.
-fn first_running(procs: &[Proc]) -> Option<usize> { AUTO_ORDER.iter().copied().find(|&i| PLAYERS[i].root_in(procs).is_some()) }
+/// The first app of AUTO_ORDER that runs. Never a browser: one runs nearly always; the station moves to it once it is
+/// heard playing Spotify's web player or YouTube Music (link.rs pick).
+fn first_running(procs: &[Proc]) -> Option<usize> {
+    AUTO_ORDER.iter().copied().find(|&i| PLAYERS[i].browser.is_none() && PLAYERS[i].root_in(procs).is_some())
+}
 
 /// `player = auto` or not set, `player = "spotify"`: (index into PLAYERS, auto, the log line). A value that names no
 /// app here counts as auto. Spaces (setting() drops them), `_` and `-` don't count: `apple_music`, `Apple Music` and
@@ -422,7 +542,9 @@ impl Player {
     /// its file name only, so a folder in it (named after the user, say) can't make it another app's.
     pub fn is_session(&self, app_id: &str) -> bool {
         let file = app_id.rsplit(['\\', '/']).next().unwrap_or(app_id);
-        file.to_lowercase().contains(self.session) || self.session_exe.is_some_and(|exe| file.eq_ignore_ascii_case(exe))
+        (!self.session.is_empty() && file.to_lowercase().contains(self.session))
+            || self.session_exe.is_some_and(|exe| file.eq_ignore_ascii_case(exe))
+            || self.session_fn.is_some_and(|f| f(app_id))
     }
 
     /// The processes whose audio sessions are lowered while the station plays it.
@@ -451,6 +573,46 @@ impl Player {
 
 /// The processes with this exe name (any case).
 fn named(procs: &[Proc], exe: &str) -> Vec<u32> { procs.iter().filter(|p| p.exe.eq_ignore_ascii_case(exe)).map(|p| p.pid).collect() }
+
+/// Firefox's media session: its app id is a code of Firefox's install folder (16 hex digits, CityHash), which Firefox
+/// keeps in the registry as folder -> code under Software\Mozilla\Firefox\TaskBarIDs (HKLM and HKCU; seen 2026-12-29
+/// for Firefox and Firefox Developer Edition). Read again at most once a minute (an install or update meanwhile).
+fn firefox_session(app_id: &str) -> bool {
+    if !firefox_like(app_id) { return false; }
+    static IDS: std::sync::Mutex<Option<(Instant, Vec<String>)>> = std::sync::Mutex::new(None);
+    let Ok(mut ids) = IDS.lock() else { return false };
+    if ids.as_ref().map_or(true, |(t, _)| t.elapsed() >= Duration::from_secs(60)) {
+        *ids = Some((Instant::now(), unsafe { firefox_ids() }));
+    }
+    ids.as_ref().is_some_and(|(_, v)| v.iter().any(|c| c.eq_ignore_ascii_case(app_id)))
+}
+
+/// Written like Firefox's media session id: 16 hex digits.
+fn firefox_like(app_id: &str) -> bool { app_id.len() == 16 && app_id.bytes().all(|b| b.is_ascii_hexdigit()) }
+
+/// The codes under every TaskBarIDs key there is (values: install folder -> code).
+unsafe fn firefox_ids() -> Vec<String> {
+    use windows_sys::Win32::System::Registry::*;
+    let mut out = Vec::new();
+    for (root, key) in [(HKEY_CURRENT_USER, "Software\\Mozilla\\Firefox\\TaskBarIDs"), (HKEY_LOCAL_MACHINE, "Software\\Mozilla\\Firefox\\TaskBarIDs"),
+                        (HKEY_LOCAL_MACHINE, "Software\\WOW6432Node\\Mozilla\\Firefox\\TaskBarIDs")] {
+        let wide: Vec<u16> = key.encode_utf16().chain(Some(0)).collect();
+        let mut h: HKEY = std::ptr::null_mut();
+        if RegOpenKeyExW(root, wide.as_ptr(), 0, KEY_READ, &mut h) != 0 { continue; }
+        for i in 0..1024 {
+            let (mut name, mut data) = ([0u16; 512], [0u16; 64]);
+            let (mut nlen, mut dlen, mut ty) = (name.len() as u32, (data.len() * 2) as u32, 0u32);
+            let r = RegEnumValueW(h, i, name.as_mut_ptr(), &mut nlen, std::ptr::null_mut(), &mut ty, data.as_mut_ptr() as *mut u8, &mut dlen);
+            if r == 259 /* ERROR_NO_MORE_ITEMS */ { break; }
+            if r != 0 || ty != REG_SZ { continue; } // a value too long for these buffers is no code
+            let n = (dlen as usize / 2).min(data.len());
+            let code = String::from_utf16_lossy(&data[..n]).trim_end_matches('\0').to_string();
+            if !out.contains(&code) { out.push(code); }
+        }
+        RegCloseKey(h);
+    }
+    out
+}
 
 // ---- which apps testers have, and which processes make their sound (logging only) ----
 
@@ -612,7 +774,7 @@ mod tests {
     fn setting() {
         let pick = |toml: &str| choose(crate::update::setting(toml, "player").as_deref());
         assert_eq!((pick("").0, pick("").1), (0, true));
-        assert_eq!(pick("").2, "player: auto (the app played last: Spotify, Spotifast, Apple Music, YouTube Music, Deezer)");
+        assert_eq!(pick("").2, "player: auto (the app played last: Spotify, Spotifast, Apple Music, YouTube Music, Deezer, Chrome, Edge, Firefox)");
         assert!(pick("player = auto").1 && pick("player = auto").2.starts_with("player: auto"));
         // bare, quoted (as the roadmap writes it), any case and spacing, comments: Spotify by name
         for t in ["player = spotify", "player = \"spotify\"", "player='Spotify'", "  PLAYER=SPOTIFY # mine"] {
@@ -626,7 +788,7 @@ mod tests {
         // an app this version does not have: auto, and the log says so
         let (i, auto, msg) = pick("player = \"tidal\"");
         assert_eq!((i, auto), (0, true));
-        assert!(msg.contains("`tidal`") && msg.contains("(spotify, deezer, spotifast, applemusic, pear)") && msg.contains("auto (the app played last"), "{msg}");
+        assert!(msg.contains("`tidal`") && msg.contains("(spotify, deezer, spotifast, applemusic, pear, chrome, edge, firefox)") && msg.contains("auto (the app played last"), "{msg}");
         // Apple Music, however it is written
         for t in ["player = applemusic", "player = apple_music", "player = \"Apple Music\"", "player = apple-music", "PLAYER='Apple_Music'"] {
             assert_eq!(pick(t), (3, false, "player: Apple Music only (player = applemusic in vi_radio.toml)".to_string()), "{t}");
@@ -635,6 +797,10 @@ mod tests {
         for t in ["player = pear", "PLAYER = \"Pear\""] {
             assert_eq!(pick(t), (4, false, "player: YouTube Music only (player = pear in vi_radio.toml)".to_string()), "{t}");
         }
+        // the browsers by their own names (the wheel shows the site they play)
+        assert_eq!(pick("player = chrome"), (5, false, "player: Chrome only (player = chrome in vi_radio.toml)".to_string()));
+        assert_eq!(pick("player = \"Edge\""), (6, false, "player: Edge only (player = edge in vi_radio.toml)".to_string()));
+        assert_eq!(pick("player = firefox"), (7, false, "player: Firefox only (player = firefox in vi_radio.toml)".to_string()));
         assert_eq!(pick("# player = spotify").2, pick("").2);
         assert_eq!(pick("player = deezer\nplayer = spotify").0, 0);
     }
@@ -710,6 +876,28 @@ mod tests {
             assert!(p.other_live(), "{k}");
             assert_eq!(p.decide(at(t0, 21_000), &both, k), Some(0), "{k}");
         }
+    }
+
+    #[test]
+    fn picker_a_browser_takes_over_from_its_music_start() {
+        // a browser playing only a video counts as paused (link.rs browser_playing): minutes of it change nothing; its
+        // music tab started, it takes the station a second later, counted from the music's start
+        let t0 = Instant::now();
+        let mut p = Picker::new();
+        assert_eq!(p.decide(t0, &seen(&[(0, "playing"), (5, "paused")]), 0), None);
+        for s in (10..180).step_by(10) {
+            assert_eq!(p.decide(at(t0, s * 1000), &seen(&[(0, "playing"), (5, "paused")]), 0), None);
+            assert!(!p.other_live() && p.pending().is_none());
+        }
+        let both = seen(&[(0, "playing"), (5, "playing")]);
+        assert_eq!(p.decide(at(t0, 180_000), &both, 0), None);
+        assert_eq!(p.decide(at(t0, 180_500), &both, 0), None);
+        assert_eq!(p.decide(at(t0, 181_000), &both, 0), Some(5));
+        p.switched();
+        // its music paused, the video playing on (paused for the station): Spotify played again takes it back
+        assert_eq!(p.decide(at(t0, 181_250), &seen(&[(0, "paused"), (5, "playing")]), 5), None);
+        assert_eq!(p.decide(at(t0, 200_000), &seen(&[(0, "playing"), (5, "paused")]), 5), None);
+        assert_eq!(p.decide(at(t0, 201_000), &seen(&[(0, "playing"), (5, "paused")]), 5), Some(0));
     }
 
     #[test]
@@ -997,11 +1185,45 @@ mod tests {
 
     #[test]
     fn every_app_has_its_own_icon() {
-        // a real logo each (the user's rule): no app shows another's
-        for (i, a) in PLAYERS.iter().enumerate() {
-            for b in &PLAYERS[i + 1..] { assert!(a.icon != b.icon, "{} and {} share an icon", a.key, b.key); }
+        // a real logo each (the user's rule): no app shows another's. A browser shows its site's (face), never its own:
+        // its entry carries Spotify's, the face it starts with
+        let apps: Vec<&&Player> = PLAYERS.iter().filter(|p| p.browser.is_none()).collect();
+        for (i, a) in apps.iter().enumerate() {
+            for b in &apps[i + 1..] { assert!(a.icon != b.icon, "{} and {} share an icon", a.key, b.key); }
             assert!(a.icon.starts_with(b"\x89PNG"), "{}", a.key);
         }
+        for b in PLAYERS.iter().filter(|p| p.browser.is_some()) { assert!(b.icon == PLAYERS[SPOTIFY_FACE].icon, "{}", b.key); }
+    }
+
+    #[test]
+    fn faces_and_browsers() {
+        // the faces a browser shows: Spotify's web player as Spotify, YouTube Music as Pear (its wheel name and logo)
+        assert_eq!((PLAYERS[SPOTIFY_FACE].key, PLAYERS[YOUTUBE_MUSIC_FACE].key), ("spotify", "pear"));
+        assert_eq!(PLAYERS[YOUTUBE_MUSIC_FACE].name, "YouTube Music");
+        for (i, p) in PLAYERS.iter().enumerate() {
+            assert_eq!(own_face(i), if p.browser.is_some() { SPOTIFY_FACE } else { i }, "{}", p.key);
+            assert!(PLAYERS[own_face(i)].browser.is_none());
+        }
+        // every app once in the automatic order, the browsers last
+        let mut order = AUTO_ORDER.to_vec();
+        order.sort();
+        assert_eq!(order, (0..COUNT).collect::<Vec<_>>());
+        let first_browser = AUTO_ORDER.iter().position(|&i| PLAYERS[i].browser.is_some()).unwrap();
+        assert!(AUTO_ORDER[first_browser..].iter().all(|&i| PLAYERS[i].browser.is_some()));
+        // auto never starts with a browser (most PCs run one all day): an app, or Spotify when only browsers run
+        let procs = [p(4, 0, "System"), p(100, 4, "chrome.exe"), p(101, 100, "chrome.exe"), p(200, 4, "firefox.exe"),
+                     p(300, 4, "msedge.exe")];
+        assert_eq!(first_running(&procs), None);
+        let with_deezer = [p(4, 0, "System"), p(100, 4, "chrome.exe"), p(400, 4, "Deezer.exe")];
+        assert_eq!(first_running(&with_deezer), Some(1));
+        // the browsers' media sessions: Chrome "Chrome", Edge "MSEdge", Firefox a code of its install folder
+        assert!(CHROME.is_session("Chrome") && !CHROME.is_session("MSEdge") && !CHROME.is_session("Spotify.exe"));
+        assert!(EDGE.is_session("MSEdge") && !EDGE.is_session("Chrome"));
+        assert!(!FIREFOX.is_session("Chrome") && !FIREFOX.is_session("Spotify.exe") && !FIREFOX.is_session(""));
+        assert!(firefox_like("CA9422711AE1A81C") && firefox_like("308046b0af4a39cb"));
+        assert!(!firefox_like("308046B0AF4A39C") && !firefox_like("308046B0AF4A39CBX") && !firefox_like("CA9422711AE1A81G"));
+        // no other app's session is a Firefox code
+        for p in PLAYERS.iter().filter(|p| p.key != "firefox") { assert!(!firefox_like(p.session), "{}", p.key); }
     }
 
     #[test]
@@ -1026,7 +1248,10 @@ mod tests {
             // move_other (inject.rs) keeps a fork's record as vi_radio_<key>_volume.txt: the entry's own file
             assert_eq!(a.volume_file, format!("vi_radio_{}_volume.txt", a.key));
             assert_eq!(a.devices_file, format!("vi_radio_{}_devices.txt", a.key));
-            for b in PLAYERS.iter().filter(|b| b.key != a.key) {
+            // matched by id text, or (Firefox) by a function
+            assert!(!a.session.is_empty() || a.session_fn.is_some(), "{}", a.key);
+            for b in PLAYERS.iter().filter(|b| b.key != a.key && !b.session.is_empty()) {
+                if a.session.is_empty() { continue; }
                 assert!(!a.session.contains(b.session) && !b.session.contains(a.session), "{} / {}", a.key, b.key);
             }
         }

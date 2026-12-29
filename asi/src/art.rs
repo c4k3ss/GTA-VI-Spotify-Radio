@@ -5,7 +5,16 @@
 //! Spotify can update the thumbnail a moment after the title, so each song's cover is read at once and then several
 //! times in its first seconds (FETCH_AT). A read only decodes when the thumbnail's bytes differ from the last decoded
 //! (a few ms otherwise); a read that gives the cover already shown changes nothing.
+//!
+//! A browser can keep the picture of what played before when a song's cover does not load: Firefox kept a YouTube
+//! video's (336x188) for every song of Spotify's web player on one PC (2026-12-29). A browser's picture is taken as
+//! left over (the logo shows instead) when it cannot be the song's (Check): not square under Spotify's web player,
+//! whose covers all are, or the same bytes as under the other site, still there on the song's last read (YouTube Music
+//! and Spotify never serve the same file, even for the same album; a soundtrack's songs by many artists on one site
+//! share a cover and are fine). A picture once taken as left over under a site stays so there while its bytes stay
+//! the same.
 use crate::log;
+use crate::tabs::Site;
 use std::time::{Duration, Instant};
 use windows::Graphics::Imaging::{
     BitmapAlphaMode, BitmapBounds, BitmapDecoder, BitmapInterpolationMode, BitmapPixelFormat, BitmapTransform,
@@ -31,12 +40,23 @@ pub struct Art {
     next: usize,           // the next FETCH_AT entry for this song
     last_err: String,
     decoded: Option<(u64, u64)>, // the last decoded thumbnail: hash of its bytes, hash of its pixels
+    site: Option<Site>,    // this song's last known browser site: a new site starts a fresh cover read window
+    first: Option<(u64, Site)>, // a browser's picture as first seen: hash of its bytes, the site it was seen under
+    left_over: Vec<(u64, Site)>, // browser pictures taken as left over from earlier media: hash of bytes, under which site
 }
+
+/// What a browser's picture is checked against (link.rs passes one for a browser only): `site`, the music site its
+/// tabs show at this tick (None: not known, e.g. tabs not readable).
+pub struct Check { pub site: Option<Site> }
+
+/// Most left-over pictures remembered (one per media played before, in practice).
+const LEFT_OVER_MAX: usize = 16;
 
 impl Art {
     pub fn new(on: bool) -> Self {
         if on { log("art: album_art = true: the wheel icon shows the song's album cover"); }
-        Art { on, key: String::new(), started: None, next: 0, last_err: String::new(), decoded: None }
+        Art { on, key: String::new(), started: None, next: 0, last_err: String::new(), decoded: None, site: None, first: None,
+              left_over: Vec::new() }
     }
 
     /// The station follows another app (link.rs switch_to): its song's cover is read anew, also when its song has the
@@ -46,6 +66,32 @@ impl Art {
         self.started = None;
         self.next = 0;
         self.decoded = None;
+        self.site = None;
+        self.first = None;
+    }
+
+    /// Whether a browser's picture (`raw`: hash of its bytes) is left over from earlier media rather than the song's,
+    /// and why when it is newly taken so (logged once). `last`: the song's last read; `square`: whether the picture is
+    /// square, asked only under Spotify's web player.
+    fn is_left_over(&mut self, raw: u64, c: &Check, last: bool, square: impl FnOnce() -> bool) -> (bool, Option<&'static str>) {
+        // taken as left over before, under this site (or the site is not known now)
+        if self.left_over.iter().any(|&(r, site)| r == raw && c.site.is_none_or(|s| s == site)) { return (true, None); }
+        let Some(site) = c.site else { return (false, None) };
+        let why = if site == Site::Spotify && !square() {
+            Some("it is not square, as Spotify's covers are")
+        } else {
+            match self.first {
+                // a browser updates the picture a moment after the song: judged on the song's last read only
+                Some((r, s)) if r == raw && s != site => if last { Some("it is the other site's picture") } else { None },
+                Some((r, _)) if r == raw => None,
+                _ => { self.first = Some((raw, site)); None }
+            }
+        };
+        if why.is_some() {
+            if self.left_over.len() >= LEFT_OVER_MAX { self.left_over.remove(0); }
+            self.left_over.push((raw, site));
+        }
+        (why.is_some(), why)
     }
 
     /// A read is due now (the link loop wakes up for it). Only in the song's read window: a tick that never gets to
@@ -55,10 +101,15 @@ impl Art {
             && s.elapsed() < FETCH_AT[FETCH_AT.len() - 1] + Duration::from_secs(1))
     }
 
-    /// Each link tick with the song's media properties (`key`: loud::key of the song).
-    pub fn tick(&mut self, props: &Props, key: &str) {
+    /// Each link tick with the song's media properties (`key`: loud::key of the song; `check`: for a browser, Check).
+    pub fn tick(&mut self, props: &Props, key: &str, check: Option<Check>) {
         if !self.on { return; }
-        if key != self.key {
+        // Tabs can become readable (or switch sites with the same song) after the last scheduled read.
+        if key != self.key { self.site = None; }
+        let site = check.as_ref().and_then(|c| c.site);
+        let new_site = site.is_some() && site != self.site;
+        if site.is_some() { self.site = site; }
+        if key != self.key || new_site {
             self.key = key.to_string();
             self.started = Some(Instant::now());
             self.next = 0;
@@ -74,6 +125,18 @@ impl Art {
         let r = thumbnail(props).and_then(|t| match t {
             None => Ok(None),
             Some((raw, stream)) => {
+                // a browser's picture left over from earlier media: no cover (the logo; at once if the wheel shows it)
+                if let Some(c) = &check {
+                    let (left, why) = self.is_left_over(raw, c, last, || is_square(&stream).unwrap_or(true));
+                    if let Some(why) = why {
+                        log(&format!("art: {}'s picture is left over from what played before ({why}): the logo instead",
+                                     crate::player::name()));
+                    }
+                    if left {
+                        if crate::icon::art_target().is_some() { crate::icon::show_art(None); }
+                        return Ok(None);
+                    }
+                }
                 // the same bytes as the last decode, and that cover on the wheel: nothing to do
                 if self.decoded.is_some_and(|(r, p)| r == raw && crate::icon::art_target() == Some(p)) { return Ok(Some(None)); }
                 Ok(decode(&stream, true)?.map(|px| Some((raw, px))))
@@ -166,6 +229,15 @@ fn decode(stream: &IRandomAccessStream, opaque: bool) -> windows::core::Result<O
     Ok(Some(px))
 }
 
+/// A picture's sides within 2% of each other (Spotify's covers: 300x300, 640x640).
+fn is_square(stream: &IRandomAccessStream) -> windows::core::Result<bool> {
+    stream.Seek(0)?;
+    let dec = BitmapDecoder::CreateAsync(stream)?.join()?;
+    Ok(square_sides(dec.PixelWidth()?, dec.PixelHeight()?))
+}
+
+fn square_sides(w: u32, h: u32) -> bool { w.abs_diff(h) as u64 * 50 <= w.max(h) as u64 }
+
 /// Scale (w, h) so the short side is SIDE, and the middle SIDE x SIDE square of that: (scaled w, scaled h, x, y).
 fn crop(w: u32, h: u32) -> (u32, u32, u32, u32) {
     let short = w.min(h) as u64;
@@ -184,6 +256,43 @@ fn hash(px: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn left_over_pictures() {
+        assert!(square_sides(300, 300) && square_sides(640, 640) && square_sides(300, 296));
+        assert!(!square_sides(336, 188) && !square_sides(480, 360) && !square_sides(188, 336));
+        let (spotify, ytm, unknown) = (Check { site: Some(Site::Spotify) }, Check { site: Some(Site::YouTubeMusic) }, Check { site: None });
+        // as measured: a YouTube video's picture under Spotify's web player songs, at once
+        let mut a = Art::new(false);
+        assert_eq!(a.is_left_over(1, &spotify, false, || false), (true, Some("it is not square, as Spotify's covers are")));
+        assert_eq!(a.is_left_over(1, &spotify, false, || unreachable!()), (true, None)); // stays so, not asked again
+        assert_eq!(a.is_left_over(1, &unknown, false, || unreachable!()), (true, None)); // tabs not readable a moment
+        // under YouTube Music the same picture is not judged by its shape (videos' pictures are wide)
+        assert_eq!(a.is_left_over(1, &ytm, true, || unreachable!()), (false, None));
+        // a soundtrack: songs by many artists with one square cover, on one site: always the song's
+        let mut a = Art::new(false);
+        for _ in 0..3 { assert_eq!(a.is_left_over(2, &spotify, true, || true), (false, None)); }
+        // YouTube Music's cover still there under Spotify's web player: taken as left over on the song's last read
+        let mut a = Art::new(false);
+        assert_eq!(a.is_left_over(3, &ytm, true, || unreachable!()), (false, None));
+        assert_eq!(a.is_left_over(3, &spotify, false, || true), (false, None)); // Spotify's cover may still come
+        assert_eq!(a.is_left_over(3, &spotify, true, || true), (true, Some("it is the other site's picture")));
+        // ...only there: back on YouTube Music it is that song's cover again
+        assert_eq!(a.is_left_over(3, &ytm, true, || unreachable!()), (false, None));
+        // a new picture under Spotify's web player is the song's
+        assert_eq!(a.is_left_over(4, &spotify, true, || true), (false, None));
+        // the site not known: nothing new is judged
+        let mut a = Art::new(false);
+        assert_eq!(a.is_left_over(5, &unknown, true, || unreachable!()), (false, None));
+        assert_eq!(a.first, None);
+        // another app (restart) keeps what was taken as left over, but not the first sighting
+        let mut a = Art::new(false);
+        assert!(a.is_left_over(1, &spotify, false, || false).0);
+        assert_eq!(a.is_left_over(6, &ytm, false, || unreachable!()), (false, None));
+        a.restart();
+        assert_eq!(a.first, None);
+        assert!(a.is_left_over(1, &spotify, false, || unreachable!()).0);
+    }
 
     #[test]
     fn embedded_icon_from_sta() {
@@ -219,7 +328,8 @@ mod tests {
 }
 
 /// Live check (not in the game): VI_ART_OUT=<file> cargo test --lib art::live -- --ignored --nocapture
-/// writes the current Spotify song's cover as 256x256 RGBA.
+/// writes the current Spotify song's cover as 256x256 RGBA. VI_ART_APP=<part of the app id> picks another app's
+/// session (a browser: chrome, msedge, or Firefox's 16-hex id).
 #[cfg(test)]
 mod live {
     #[test]
@@ -230,11 +340,15 @@ mod live {
         let sessions = mgr.GetSessions().unwrap();
         for i in 0..sessions.Size().unwrap() {
             let s = sessions.GetAt(i).unwrap();
-            if !s.SourceAppUserModelId().unwrap().to_string().to_lowercase().contains("spotify") { continue; }
+            let app = std::env::var("VI_ART_APP").unwrap_or_else(|_| "spotify".into()).to_lowercase();
+            if !s.SourceAppUserModelId().unwrap().to_string().to_lowercase().contains(&app) { continue; }
             let p = s.TryGetMediaPropertiesAsync().unwrap().join().unwrap();
             let t0 = std::time::Instant::now();
             let (raw, stream) = super::thumbnail(&p).unwrap().expect("a thumbnail");
             let t1 = t0.elapsed();
+            stream.Seek(0).unwrap();
+            let dec = super::BitmapDecoder::CreateAsync(&stream).unwrap().join().unwrap();
+            println!("source size {}x{}", dec.PixelWidth().unwrap(), dec.PixelHeight().unwrap());
             let px = super::decode(&stream, true).unwrap();
             println!("{} / {}: bytes hash {raw:#x} read in {t1:?}; {:?} decoded in {:?}", p.Title().unwrap(), p.Artist().unwrap(),
                      px.as_ref().map(|v| v.len()), t0.elapsed() - t1);

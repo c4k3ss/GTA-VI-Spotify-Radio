@@ -24,8 +24,9 @@
 ## Features
 
 * **A station on the wheel** - "Spotify", with its own icon, next to the game's stations
-* **Other music apps** - Deezer, Spotifast, Apple Music and YouTube Music (through Pear Desktop) too (from v0.4.0): the
-  station takes the app's name and logo, and follows the app you played last
+* **Other music apps** - Deezer, Spotifast, Apple Music and YouTube Music (through Pear Desktop) too, and Spotify's web
+  player or YouTube Music in Chrome, Edge or Firefox (from v0.4.0): the station takes the app's (or site's) name and
+  logo, and follows the app you played last
 * **Through the game's audio** - Spotify plays from the car's speakers like any station, with the game's radio volume
   and the car's sound
 * **As loud as the game's stations** - the game sets every song to its own loudness target; your music is matched to
@@ -61,10 +62,10 @@ And with `album_art = true`, showing the cover of the song:
 * GTA VI, the Xbox Series build **1.0.2.1**, running on PC under a runtime that loads .asi files, from its own `mods`
   folder or through an .asi loader (see Install). [Tested Layers](#tested-layers) lists the ones tried so far.
   The DLL finds the game by its code; on any other game build it logs it and changes nothing.
-* The **Spotify desktop app** (Free or Premium), not the web player, with Settings > Display > "Show desktop overlay
-  when using media keys" on: the mod finds and controls Spotify through Windows' media controls, which that setting
-  turns off. Or **Deezer**, **Spotifast**, **Apple Music** or **YouTube Music** (Pear Desktop): see
-  [Other Music Apps](#other-music-apps).
+* The **Spotify desktop app** (Free or Premium), with Settings > Display > "Show desktop overlay when using media
+  keys" on: the mod finds and controls Spotify through Windows' media controls, which that setting turns off. Or
+  **Deezer**, **Spotifast**, **Apple Music**, **YouTube Music** (Pear Desktop), or **Spotify's web player** or
+  **YouTube Music** in Chrome, Edge or Firefox: see [Other Music Apps](#other-music-apps).
 * **Windows 11**. Windows 10 is untested: capturing one app's audio needs a recent Windows.
 
 ## Install
@@ -175,14 +176,34 @@ artist on the wheel, the album cover, skipping, following the radio, `continuous
 another app and about a second later the station moves to it: the app you left is paused and gets its volume back. An
 app only takes over once it plays and is heard on your PC, so a paused app, or one that only shows what plays on
 another device, never takes the station. If the app the station follows is closed, the station moves to the one
-playing, or else to the first one open (Spotify, Spotifast, Apple Music, Pear Desktop, Deezer, in that order), and
-starts it when you tune in. To keep the station on one app whatever else plays, put `player = spotify`, `deezer`,
-`spotifast`, `applemusic` or `pear` in `vi_radio.toml`.
+playing, or else to the first one open (Spotify, Spotifast, Apple Music, Pear Desktop, Deezer, in that order; a browser
+only once it plays music), and starts it when you tune in. To keep the station on one app whatever else plays, put
+`player = spotify`, `deezer`, `spotifast`, `applemusic`, `pear`, `chrome`, `edge` or `firefox` in `vi_radio.toml`.
 
 **Spotify only:** every artist of a song (the other apps show the artist they give Windows' media controls) and the
 loudness matching of local files. For now the other apps play songs as they send them; in our tests they came out
 within about 2 dB of the game's own stations (Apple Music a little quieter). If one has a setting that evens out song
 loudness, turn it on.
+
+**In a browser:** Spotify's web player (open.spotify.com) and YouTube Music (music.youtube.com) in **Chrome**, **Edge**
+or **Firefox** play on the station too, with Spotify's or YouTube Music's name and logo on the wheel. Only those two
+sites count: a video or any other tab never takes the station. The mod tells which tab plays the music from the names
+in the browser's tab bar (it never reads a page).
+
+* **The station plays the whole browser.** A browser sends every tab's sound out as one, so a video playing in another
+  tab of the same browser is heard on the station too, and is turned down on your PC while the station plays. If you
+  also watch videos, play the music in a different browser or app (the Spotify app, Pear Desktop): a second window of
+  the same browser doesn't keep the sound apart.
+* **A video started after the music** can take over the browser's media controls (Chrome and Edge give them to the tab
+  that started playing last). Then the station shows the song from the music tab's name, with the logo instead of the
+  cover, and doesn't play, pause or skip (that would act on the video) until the media controls show the music again.
+  YouTube Music's tab names only the song, so the artist is missing then; Spotify's names every artist.
+* **A cover that doesn't load:** a browser can keep the picture of what played before (Firefox kept a YouTube video's
+  for Spotify's web player on one PC). The station shows the logo instead when the picture can't be the song's: a
+  Spotify picture that isn't square (its covers all are), or the other site's picture still there after a switch
+  between YouTube Music and Spotify.
+* Other browsers (Brave, Opera GX, Vivaldi) and YouTube Music installed as an app from Chrome or Edge aren't supported
+  yet: use it in a tab of one of the three.
 
 **Good to know:**
 
@@ -191,8 +212,9 @@ loudness, turn it on.
   play in that app (pick it in the other one's device list).
 * **The station's name** on the radio wheel changes the next time you open the wheel; the logo, the cover and the song
   change at once.
-* Tested with Deezer's desktop app, Spotifast 0.19, Apple Music 1.1795 and Pear Desktop 3.12.1. If another version
-  doesn't work, [open a bug report](../../issues/new?template=bug_report.yml) with your `vi_radio.log`.
+* Tested with Deezer's desktop app, Spotifast 0.19, Apple Music 1.1795, Pear Desktop 3.12.1, Chrome 159, Edge 159 and
+  Firefox Developer Edition 163. If another version doesn't work,
+  [open a bug report](../../issues/new?template=bug_report.yml) with your `vi_radio.log`.
 
 ## Tested Layers
 
@@ -242,7 +264,8 @@ and tested by [vantajem](../../issues/21). We can't test it ourselves.
   other way (a crash, a forced end of the process, the game ending or restarting itself), or Spotify has no
   sound output at that moment, the next game start puts it back (or raise Spotify in the volume mixer yourself). With
   another music app it is that app's volume, kept in its own `vi_radio_<app>_volume.txt` and
-  `vi_radio_<app>_devices.txt` (`deezer`, `spotifast`, `applemusic`, `pear`).
+  `vi_radio_<app>_devices.txt` (`deezer`, `spotifast`, `applemusic`, `pear`, `chrome`, `edge`, `firefox`); a
+  browser's is the whole browser's.
 * **The game window's messages**: it watches the thread that owns the game window for the window being closed
   (two Windows message hooks on that one thread; nothing in other programs). While Spotify is turned down, the close
   waits about half a second, so Spotify can be paused and get its volume back first. A console handler does the same
@@ -253,8 +276,13 @@ and tested by [vantajem](../../issues/21). We can't test it ourselves.
   game's runtime may use the microphone. That's this capture: allow it, or the station can't play
   Spotify. Another music app's sound is recorded the same way: Deezer's processes, Spotifast's player processes
   (`soloist.exe`), Apple Music's audio helper (`AMPLibraryAgent.exe`) or Pear Desktop's processes (`YouTube Music.exe`).
+  A browser's is all of its sound (Chrome's and Edge's audio process, Firefox's main process), every tab's.
 * **Which music app you're playing** (`player = auto`): it reads each supported app's play state from Windows' media
   controls, and how loud each one is through Windows' audio meters (read-only), to see which one you play.
+* **A browser's tab bar**, read-only, while that browser plays: the tabs' names and which tab plays sound (UI
+  Automation, the browser's own tab bar only, never a page), to find Spotify's web player or YouTube Music. Firefox
+  turns on its accessibility support when a program reads it this way. For Firefox it also reads Firefox's install
+  list in the registry (`Software\Mozilla\Firefox\TaskBarIDs`), which names Firefox in Windows' media controls.
 * **Spotify's playback**: it plays and pauses Spotify through Windows' media controls (the ones your keyboard's media
   keys use), pauses a Spotify that was already playing when the game world loads (unless `pause_on_start = false`), and
   reads the song from them and the artists (and whether it is a local file) from Spotify's window (UI Automation,

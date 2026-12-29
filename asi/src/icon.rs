@@ -289,7 +289,7 @@ unsafe fn art(image: usize) {
     let Some((hash, px)) = want else {
         a.shown = None;
         let logo = match LOGO_TEX.load(Ordering::SeqCst) { 0 => icon, l => l };
-        if TEX.swap(logo, Ordering::SeqCst) != logo { log(&format!("icon: no cover: the {} icon again", crate::player::name())); }
+        if TEX.swap(logo, Ordering::SeqCst) != logo { log(&format!("icon: no cover: the {} icon again", crate::player::face().name)); }
         return;
     };
     a.uses += 1;
@@ -460,7 +460,7 @@ pub unsafe extern "system" fn vi_icon_install(_: *const u64) -> u32 {
     }
     let path = crate::our_dir().join("icon_rgba.bin");
     // the app first, then its pixels: a switch after this read only asks for another logo (show_logo)
-    ICON_FOR.store(crate::player::index(), Ordering::SeqCst);
+    ICON_FOR.store(crate::player::face_index(), Ordering::SeqCst); // a browser: its site's logo
     let data = match load_pixels(&path) { Ok(data) => data, Err(e) => { log(&format!("icon: {e}")); return 3; } };
     CUSTOM.store(std::fs::metadata(&path).is_ok_and(|m| m.len() == PIXELS as u64), Ordering::SeqCst);
     use sha2::{Digest, Sha256};
