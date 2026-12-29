@@ -98,7 +98,7 @@ pub static EARLY_STATE: AtomicU32 = AtomicU32::new(0);
 
 /// Our station is the one the player's car radio is tuned to (driver or passenger), playing or not. The helpers read
 /// the station the same way (emitter+0x1c0, no state check: 0x4c0bc3a), so this agrees with them on every frame.
-/// player_station() also wants state 2, which a retune leaves for a frame or two: then the carrier's name got through.
+/// link::heard_station() also wants state 2, which a retune leaves for a frame or two: then the carrier's name got through.
 unsafe fn ours_tuned() -> bool {
     let image = crate::image_base(); if image == 0 { return false; }
     let r = radio_object(image); if r == 0 { return false; }

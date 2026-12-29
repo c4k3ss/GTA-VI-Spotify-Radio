@@ -323,6 +323,23 @@ fn tuned_away(by_radio: bool, wheel_ours: bool, wheel_other: bool, was: bool) ->
 static OWN_BY_WHEEL: AtomicBool = AtomicBool::new(false);
 fn own_by_wheel(by_radio: bool, wheel_ours: bool, was: bool) -> bool { !by_radio && (wheel_ours || was) }
 
+/// The station the player hears on the car radio (driver or passenger), 0 when the radio is off: `radio` is
+/// game::player_radio (None: not in a vehicle, then the game's own answer `current`, R+0xF60, e.g. a scripted radio).
+/// The radio flag R+0x1000 alone is not enough: getting into a parked car it is already 1 while the car radio is still
+/// off (emitter state 0). State 2 marks the player's radio; a car the game had tuned to our station, taken from an NPC
+/// with its radio playing, kept state 1 (2026-12-29 log 70030-70295: the game played our station 4 minutes, silent,
+/// until a retune to VCRR and back), so our station counts at any state but off while the game plays it.
+fn heard_station(radio: Option<(usize, u32)>, current: usize, clone: usize, plays: bool) -> usize {
+    match radio {
+        None => current,
+        Some((st, 2)) => st,
+        Some((st, s)) if s != 0 && plays && clone != 0 && st == clone => st,
+        Some(_) => 0,
+    }
+}
+/// The player's radio counts by heard_station's taken-car rule (state not 2): logged once each time. tick() only.
+static TAKEN: AtomicBool = AtomicBool::new(false);
+
 /// The own-radio time (OWN_AT_MS) after this check: now while the player's radio plays our station, or while the game
 /// plays it and the own radio has not run out. Not while the player's radio is on another station (`other`): the wheel
 /// passing ours plays it too, and must not keep the own radio going; a moment of it (a car exit's first tick) can't end
@@ -363,7 +380,7 @@ fn game_plays_us() -> bool {
 
 /// Our station plays for the player (driver or passenger, or on the headphones) with the radio on, the game goes on
 /// playing it after that (OWN_AT_MS), or (world_radios) the game plays it at any receiver. Same answer as tick() gives;
-/// reads only (and the game's own vehicle -> emitter lookup, see game::player_station).
+/// reads only (and the game's own vehicle -> emitter lookup, see game::player_radio).
 fn want_now() -> bool {
     let image = crate::image_base();
     if image == 0 { return false; }
@@ -371,7 +388,7 @@ fn want_now() -> bool {
     let clone = crate::setup::CLONE.load(Ordering::Relaxed);
     if r == 0 || clone == 0 { return false; }
     let plays = game_plays_us(); // always evaluated: it follows the hit count
-    let (cur, on) = (unsafe { player_station(image, r) }, radio_on(r));
+    let (cur, on) = (heard_station(unsafe { player_radio(image, r) }, current_station(r), clone, plays), radio_on(r));
     let by_radio = on && cur == clone;
     let other = on && cur != 0 && cur != clone;
     let (wheel_ours, wheel_other) = wheel_since(crate::songs::WHEEL.load(Ordering::Relaxed), WHEEL_TAKEN.load(Ordering::Relaxed));
@@ -686,10 +703,18 @@ impl Link {
         let image = crate::image_base();
         let r = if image != 0 { radio_object(image) } else { 0 };
         let clone = crate::setup::CLONE.load(Ordering::Relaxed);
-        // the player's car radio, driver or passenger (current_station alone is 0 for a passenger)
-        let (cur, on) = if r != 0 { (unsafe { player_station(image, r) }, radio_on(r)) } else { (0, false) };
-        let by_radio = clone != 0 && cur == clone && on;
         let plays = clone != 0 && game_plays_us(); // game_plays_us always runs once set up: it follows the hit count
+        // the player's car radio, driver or passenger (current_station alone is 0 for a passenger)
+        let radio = if r != 0 { unsafe { player_radio(image, r) } } else { None };
+        let (cur, on) = if r != 0 { (heard_station(radio, current_station(r), clone, plays), radio_on(r)) } else { (0, false) };
+        let by_radio = clone != 0 && cur == clone && on;
+        let taken = match radio { Some((_, s)) if by_radio && s != 2 => Some(s), _ => None };
+        if TAKEN.swap(taken.is_some(), Ordering::Relaxed) != taken.is_some() {
+            if let Some(s) = taken {
+                log(&format!("link: the car's radio plays the station without the game's mark for the player's radio (state {s}, \
+                              a car the game had tuned to it): it counts as the player's radio"));
+            }
+        }
         let other = on && cur != 0 && cur != clone; // the player's radio on another station
         let (now, prev) = (uptime_ms(), TICK_AT_MS.load(Ordering::Relaxed));
         let w = crate::songs::WHEEL.load(Ordering::Relaxed);
@@ -1228,6 +1253,19 @@ fn session_counts(seen: bool, since_seen: Option<Duration>, running: impl FnOnce
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn heard_station_takes_a_car_tuned_to_ours() {
+        let (ours, vcrr) = (0x1000, 0x2000);
+        assert_eq!(heard_station(None, vcrr, ours, false), vcrr); // not in a vehicle: the game's own answer
+        assert_eq!(heard_station(Some((ours, 2)), 0, ours, false), ours); // the player's radio
+        assert_eq!(heard_station(Some((vcrr, 2)), 0, ours, true), vcrr);
+        assert_eq!(heard_station(Some((ours, 1)), 0, ours, true), ours); // a taken car on ours, the game playing it
+        assert_eq!(heard_station(Some((ours, 1)), 0, ours, false), 0); // not playing (yet)
+        assert_eq!(heard_station(Some((vcrr, 1)), 0, ours, true), 0); // another station at state 1: as before
+        assert_eq!(heard_station(Some((ours, 0)), 0, ours, true), 0); // a parked car, radio off: another radio plays ours
+        assert_eq!(heard_station(Some((0, 1)), 0, 0, true), 0); // not set up
+    }
 
     #[test]
     fn a_browser_plays_only_with_its_music_tab() {

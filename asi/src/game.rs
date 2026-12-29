@@ -14,7 +14,9 @@ pub const O_PLAYER_VEH: usize = 0xF90; // the player's vehicle (driver or passen
 pub const FN_VEH_EMITTER: usize = 0x643e10; // (vehicle, u8 flags (bit 0 = "player drives"), u8 0) -> radio emitter
 pub const EM_STATION: usize = 0x1c0;      // emitter -> station
 pub const EM_STATE: usize = 0x38c;        // u32: 2 = playing (the player's car radio on); 0 = off (e.g. getting into a
-                                          // parked car: the radio stays off until it starts); NPC car radios sit at 1
+                                          // parked car: the radio stays off until it starts); NPC car radios sit at 1,
+                                          // and (2026-12-29 log, it seems) stay at 1 in a car the player takes from
+                                          // one while its radio plays, until a retune (link::heard_station)
 
 pub const ST_ASSET: usize = 0x360; // station -> asset record; asset+8 = u32 name hash
 
@@ -45,13 +47,11 @@ pub unsafe fn player_emitter(image: usize, r: usize) -> usize {
     f(veh, 1, 0)
 }
 
-/// The station the player hears on the car radio (driver or passenger), 0 when the radio is off or not in a vehicle.
-/// The radio flag R+0x1000 alone is not enough: getting into a parked car it is already 1 while the car radio is
-/// still off (emitter state 0). Without a vehicle emitter: the game's own answer (R+0xF60, e.g. a scripted radio).
-pub unsafe fn player_station(image: usize, r: usize) -> usize {
+/// The player's car radio (driver or passenger): (the station it is tuned to, its emitter state, EM_STATE); None when
+/// not in a vehicle. link::heard_station makes the station the player hears of it.
+pub unsafe fn player_radio(image: usize, r: usize) -> Option<(usize, u32)> {
     let em = player_emitter(image, r);
-    if em != 0 { return if rd(em + EM_STATE) == 2 { rq(em + EM_STATION) } else { 0 }; }
-    current_station(r)
+    if em == 0 { None } else { Some((rq(em + EM_STATION), rd(em + EM_STATE))) }
 }
 /// The station the player's car radio is tuned to, playing or not (emitter+0x1c0, as the wheel's song text helpers read
 /// it); without a vehicle emitter, R+0xF60.
