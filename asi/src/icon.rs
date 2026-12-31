@@ -19,7 +19,7 @@ use crate::{hook, log, probe};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use windows_sys::Win32::System::Memory::{VirtualAlloc, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE};
+use windows_sys::Win32::System::Memory::{VirtualAlloc, MEM_COMMIT, MEM_RESERVE, MEM_RESET, PAGE_READWRITE};
 
 pub const FN_TLS_INIT: usize = 0x55db994;   // sub_1455DB994(): the calling thread's static TLS block
 pub const G_TLS_INDEX: usize = 0x6e08b2c;   // u32: the title's static TLS slot
@@ -84,8 +84,14 @@ static KEEP: Mutex<()> = Mutex::new(());
 static OURS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// Covers (art.rs): each its own pixel buffer and texture, kept for when the cover comes back (the next song of the
 /// album). larp reads a texture's pixels when a view is made over them, at the next frame's submission at the latest;
-/// once MAX_COVERS are kept, the one shown longest ago gets the new cover's pixels and a new texture over them (its
-/// pixels were read MAX_COVERS covers ago, a minute or more). The buffer written is never the one on the wheel.
+/// once MAX_COVERS are kept, the one shown longest ago makes room: the new cover gets fresh memory and a new texture
+/// over it, in its slot. Fresh, because a renderer can keep a picture by the memory it lives in: VODKA's Native renderer
+/// showed a buffer's first cover for every new texture over that buffer (2026-12-29: Pardon My Back showed the
+/// session's first cover, written to buffer 0 thirty-two covers before). The old buffer is never freed (nor is the
+/// texture over it); its pages are only given back as RAM (MEM_RESET, still readable; Native keeps looking over the
+/// memory of textures it holds, which brings them back), up to RETIRED_MAX buffers, past which the old buffer is written
+/// again (right on Legacy, its pixels read MAX_COVERS covers ago, a minute or more).
+/// The buffer written is never the one on the wheel.
 struct Cover { hash: u64, buf: usize, tex: usize, used: u64 }
 struct Art {
     want: Option<Option<(u64, Vec<u8>)>>, // asked for, not shown yet: Some(None) = the Spotify icon
@@ -93,9 +99,12 @@ struct Art {
     covers: Vec<Cover>,
     uses: u64,
     at: Option<Instant>,
+    retired: usize,                        // cover buffers left behind for fresh memory (RETIRED_MAX)
 }
-static ART: Mutex<Art> = Mutex::new(Art { want: None, shown: None, covers: Vec::new(), uses: 0, at: None });
+static ART: Mutex<Art> = Mutex::new(Art { want: None, shown: None, covers: Vec::new(), uses: 0, at: None, retired: 0 });
 const MAX_COVERS: usize = 32; // 8 MB of pixels
+/// Most cover buffers left behind for fresh memory: 128 MB of address space and commit, none of it RAM.
+const RETIRED_MAX: usize = 512;
 /// Covers go up at most this often.
 const ART_EVERY: Duration = Duration::from_millis(250);
 
@@ -314,10 +323,28 @@ unsafe fn art(image: usize) {
         a.covers.len() - 1
     } else {
         // the one shown longest ago, never the one on the wheel
-        match a.covers.iter().enumerate().filter(|(_, c)| c.tex != shown).min_by_key(|(_, c)| c.used) {
+        let i = match a.covers.iter().enumerate().filter(|(_, c)| c.tex != shown).min_by_key(|(_, c)| c.used) {
             Some((i, _)) => i,
             None => return,
+        };
+        // the new cover in fresh memory (see Cover); without any, the old buffer is written again
+        if a.retired < RETIRED_MAX {
+            let buf = VirtualAlloc(std::ptr::null(), 0x40000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as usize;
+            if buf != 0 {
+                let old = a.covers[i].buf;
+                VirtualAlloc(old as *const core::ffi::c_void, 0x40000, MEM_RESET, PAGE_READWRITE);
+                a.covers[i].buf = buf;
+                a.retired += 1;
+                if a.retired == 1 {
+                    log(&format!("icon: {MAX_COVERS} covers kept; each new one gets fresh memory from now on (a renderer can keep \
+                                  a picture by its memory), the old buffers' RAM given back"));
+                }
+                if a.retired == RETIRED_MAX {
+                    log(&format!("icon: {RETIRED_MAX} cover buffers left behind; old buffers are written again from now on"));
+                }
+            }
         }
+        i
     };
     let c = &mut a.covers[slot];
     // the slot's old cover goes (a failed creation below leaves the slot empty, never with pixels it does not show)
