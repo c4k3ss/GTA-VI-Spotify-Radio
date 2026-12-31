@@ -39,6 +39,7 @@ pub mod art;
 pub mod update;
 mod toml_file;
 pub mod close;
+pub mod menus;
 pub mod pad;
 pub mod player;
 mod hidpad;

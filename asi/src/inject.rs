@@ -2032,7 +2032,9 @@ pub(crate) fn restore_on_close(held: bool) -> bool {
     if saved_owner(&t).is_some_and(|o| o != std::process::id()) { return false; } // another game's, see saved_line
     let t0 = Instant::now();
     let hand_back = saved_hand_back(&t);
-    let pause = if hand_back { Some(false) } else { pause_playing_spotify(if held { PAUSE_HELD } else { PAUSE_UNHELD }) };
+    let limit = if held { PAUSE_HELD } else { PAUSE_UNHELD };
+    // handed back playing: one that pause_in_menus paused for the game's pause menu plays again (link.rs MENU_PAUSED)
+    let pause = if hand_back { if crate::link::menu_paused() { press_spotify(limit, true); } Some(false) } else { pause_playing_spotify(limit) };
     // also when it was not playing: the link thread, which sees closing() too, may have paused it just before
     if held && !hand_back && pause.is_some() { std::thread::sleep(PAUSE_TAIL); }
     FEED.store(false, Ordering::SeqCst);
@@ -2059,7 +2061,10 @@ pub(crate) fn restore_on_close(held: bool) -> bool {
 /// The game is closing (close.rs's thread): pause Spotify if it is playing (the media session, as link.rs does), waiting
 /// `limit` at most in all. Some(true) = paused, Some(false) = it was not playing (or refused), None = no answer in time,
 /// or a call failed.
-pub(crate) fn pause_playing_spotify(limit: Duration) -> Option<bool> {
+pub(crate) fn pause_playing_spotify(limit: Duration) -> Option<bool> { press_spotify(limit, false) }
+
+/// pause_playing_spotify, or with `play` the other way round: play Spotify if it is paused. Some(true) = done.
+fn press_spotify(limit: Duration, play: bool) -> Option<bool> {
     use windows::Media::Control::{GlobalSystemMediaTransportControlsSessionManager as Manager,
                                   GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status};
     let t0 = Instant::now();
@@ -2078,25 +2083,29 @@ pub(crate) fn pause_playing_spotify(limit: Duration) -> Option<bool> {
         for i in 0..sessions.Size()? {
             let s = sessions.GetAt(i)?;
             if !s.SourceAppUserModelId().map(|id| crate::player::active().is_session(&id.to_string())).unwrap_or(false) { continue; }
-            if s.GetPlaybackInfo()?.PlaybackStatus()? != Status::Playing { return Ok(Some(false)); }
+            if (s.GetPlaybackInfo()?.PlaybackStatus()? == Status::Playing) == play { return Ok(Some(false)); }
             // a browser whose media controls show another tab: pausing would pause that tab, its music plays on
             if !crate::link::control_ok() {
-                log(&format!("close: {app}'s media controls may not be its music tab's; not paused", app = crate::player::name()));
+                log(&format!("close: {app}'s media controls may not be its music tab's; not {}", if play { "played" } else { "paused" },
+                             app = crate::player::name()));
                 return Ok(Some(false));
             }
-            let op = s.TryPauseAsync()?;
+            let op = if play { s.TryPlayAsync()? } else { s.TryPauseAsync()? };
             if !done(&|| op.Status().map(|s| s.0)) { return Ok(None); }
             return op.GetResults().map(Some);
         }
         Ok(Some(false))
     })();
     match r {
-        Ok(Some(paused)) => {
-            if paused { log(&format!("close: {app} was still playing for the station; paused ({} ms)", t0.elapsed().as_millis(),
-                                    app = crate::player::name())); }
-            Some(paused)
+        Ok(Some(done)) => {
+            if done && play { log(&format!("close: {app} was paused for the game's pause menu; playing again, handed back ({} ms)",
+                                           t0.elapsed().as_millis(), app = crate::player::name())); }
+            else if done { log(&format!("close: {app} was still playing for the station; paused ({} ms)", t0.elapsed().as_millis(),
+                                        app = crate::player::name())); }
+            Some(done)
         }
-        Ok(None) => { log(&format!("close: {app} did not answer within {} ms; not paused", limit.as_millis(), app = crate::player::name())); None }
-        Err(e) => { log(&format!("close: pausing {app} failed: {e}", app = crate::player::name())); None }
+        Ok(None) => { log(&format!("close: {app} did not answer within {} ms; not {}", limit.as_millis(), if play { "played" } else { "paused" },
+                                   app = crate::player::name())); None }
+        Err(e) => { log(&format!("close: {} {app} failed: {e}", if play { "playing" } else { "pausing" }, app = crate::player::name())); None }
     }
 }

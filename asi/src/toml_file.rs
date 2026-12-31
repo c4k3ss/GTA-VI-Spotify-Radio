@@ -40,6 +40,9 @@ pub(crate) const TEMPLATE: &str = "\
 # Once you've tuned in, the music plays on unheard while you're away from the station, like the game's own stations.
 # continuous_playback = false
 
+# Pause the music while the game's pause menu or map is open (the radio and weapon wheels don't pause it).
+# pause_in_menus = false
+
 # Updates: on, ask or off for stable releases (off: no updates at all); off, on or ask for release candidates.
 # auto_update = on
 # auto_update_rc = off

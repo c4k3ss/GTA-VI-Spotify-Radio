@@ -33,6 +33,10 @@ use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
 use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
 static STOP: AtomicBool = AtomicBool::new(false);
+/// pause_in_menus paused the followed app for the game's pause menu or map and has not resumed it (Link::menu_paused).
+/// Read by the close thread: an app to be handed back playing at a close plays again (inject.rs restore_on_close).
+static MENU_PAUSED: AtomicBool = AtomicBool::new(false);
+pub(crate) fn menu_paused() -> bool { MENU_PAUSED.load(Ordering::SeqCst) }
 /// After the player leaves our station Spotify plays on (lowered, inaudible) this long before it is paused. Short: the
 /// song moves on unheard meanwhile (30 s skipped half a minute of a song each time the wheel passed the station).
 const GRACE: Duration = Duration::from_secs(5);
@@ -176,6 +180,11 @@ struct Link {
     tabs_media: [String; crate::player::COUNT], // per browser: the media controls' song when its tabs were last read
     why_no_control: &'static str,   // why the station may not press the followed browser's media controls (log)
     no_control_told: bool,          // the log said so once
+    pause_in_menus: bool,           // vi_radio.toml, default false (menus.rs)
+    still: crate::menus::Still,     // the game's clock standing still: its pause menu or map is open
+    clock_ok: Option<bool>,         // the clock's code checked (None: not yet)
+    menu_paused: bool,              // pause_in_menus paused the app and has not resumed it yet (also MENU_PAUSED)
+    menu_refused_told: bool,        // the log said the app refused a pause_in_menus pause or play (once until it works)
 }
 
 /// How long a song with no track number is looked for in Spotify's bar as a local file.
@@ -221,7 +230,8 @@ fn run() {
                        apps: crate::player::Apps::new(), picker: crate::player::Picker::new(), peaks: [0.0; crate::player::COUNT], actives: [false; crate::player::COUNT],
                        peaks_at: None, held_told: false, early_for: None, early_at: None, tabs: crate::tabs::Tabs::new(),
                        sites: [None; crate::player::COUNT], worst: false, worst_reads: (0, 0), music_title: String::new(),
-                       tabs_media: std::array::from_fn(|_| String::new()), why_no_control: "", no_control_told: false };
+                       tabs_media: std::array::from_fn(|_| String::new()), why_no_control: "", no_control_told: false,
+                       pause_in_menus: false, still: crate::menus::Still::default(), clock_ok: None, menu_paused: false, menu_refused_told: false };
     // local files measured before they play (only an app with a local-file index of ours, player.rs)
     if l.loud.is_on() && crate::player::active().local_files { crate::files::start(l.loud.file_keys()); }
     l.pause_on_start = toml_bool(&toml, "pause_on_start").unwrap_or(true);
@@ -229,6 +239,9 @@ fn run() {
     l.continuous = toml_bool(&toml, "continuous_playback").unwrap_or(false);
     if l.continuous { log(&format!("link: continuous_playback = true: once the station has played, {app} plays on (unheard) while you are away from it",
                                       app = crate::player::name())); }
+    l.pause_in_menus = toml_bool(&toml, "pause_in_menus").unwrap_or(false);
+    if l.pause_in_menus { log(&format!("link: pause_in_menus = true: {app} pauses while the game's pause menu or map is open, and plays on when you're back",
+                                          app = crate::player::name())); }
     if toml_bool(&toml, "controller_skip").unwrap_or(true) { crate::pad::start(); } else { log("link: controller_skip = false: no skipping from the controller"); }
     let world = toml_bool(&toml, "world_radios").unwrap_or(false);
     WORLD_RADIOS.store(world, Ordering::Relaxed);
@@ -562,6 +575,7 @@ impl Link {
         self.music_title.clear();
         self.why_no_control = "";
         self.no_control_told = false;
+        self.set_menu_paused(false); // the app switched to was not paused for a menu
         self.picker.switched();
         self.peaks = [0.0; crate::player::COUNT];
         self.peaks_at = None;
@@ -699,6 +713,24 @@ impl Link {
         if s != self.last_state { log(&format!("link: {s}")); self.last_state = s; }
     }
 
+    fn set_menu_paused(&mut self, v: bool) {
+        self.menu_paused = v;
+        MENU_PAUSED.store(v, Ordering::SeqCst);
+        self.menu_refused_told = false;
+    }
+
+    /// pause_in_menus: the game's pause menu or map is open (menus.rs: its clock has stood still for STILL_MS). Read at
+    /// every tick, so the stillness is timed from the ticks' own reads.
+    fn game_paused(&mut self, image: usize) -> bool {
+        if !self.pause_in_menus || image == 0 { return false; }
+        let ok = *self.clock_ok.get_or_insert_with(|| {
+            let ok = unsafe { crate::menus::clock_found(image) };
+            if !ok { log("link: pause_in_menus: the game's clock is not where build 1.0.2.1 keeps it; menus do not pause the music"); }
+            ok
+        });
+        ok && self.still.paused(unsafe { crate::menus::clock(image) }, uptime_ms())
+    }
+
     fn tick(&mut self) -> windows::core::Result<()> {
         let image = crate::image_base();
         let r = if image != 0 { radio_object(image) } else { 0 };
@@ -749,6 +781,8 @@ impl Link {
         let grace = inj && session && !crate::close::closing() && !want && self.ours_playing
             && (self.continuous || self.left_at.map(|t| t.elapsed() < grace_len).unwrap_or(false));
         self.last_want = want;
+        // pause_in_menus: the game is paused (not while it closes: then the station's own close handling decides)
+        let held = self.game_paused(image) && !crate::close::closing();
         // item 3: Spotify through the game while our station plays (lowers / restores Spotify's own output)
         // hand_back as it will be once this tick has looked at Spotify (below): a new take decides it from the last look
         let hand_back = !self.pause_on_start && if want && !self.ours_playing { self.last_playing } else { self.was_playing };
@@ -887,6 +921,7 @@ impl Link {
             // checked right before each skip: the calls above (or an earlier skip) take time, the player can tune away
             if !crate::pad::fresh(at) { log(&format!("pad: {what} dropped (pressed too long ago)")); continue; }
             if !want_now() { log(&format!("pad: skip ignored (the game is not playing the {app} station)", app = crate::player::name())); continue; }
+            if held { log(&format!("pad: {what} ignored (the game is paused)")); continue; }
             if !control_ok() { log(&format!("pad: {what} ignored ({why})", why = self.why_no_control)); continue; }
             sent = true;
             let op = match k {
@@ -943,8 +978,63 @@ impl Link {
         // the station takes Spotify: was it already playing? (pause_on_start = false hands it back so)
         if want && !self.ours_playing { self.was_playing = playing; }
         if want && playing { self.ours_playing = true; }
-        // closing() again: the media calls above can take a while, and a close meanwhile has put the volume back
-        if want && !playing && !crate::close::closing() {
+        // pause_in_menus (menus.rs): the game paused pauses the app that plays for the station, until it runs again, where
+        // the station still keeps it; one to be handed back playing plays again in any case (also on a close meanwhile)
+        let hand_back_now = self.was_playing && !self.pause_on_start;
+        let keep = (!crate::close::closing() && (want || grace)) || hand_back_now;
+        match crate::menus::step(held, self.menu_paused, playing, self.ours_playing, keep) {
+            crate::menus::Step::Pause if !control_ok() => self.no_control("pause"),
+            // a close since `held` was taken: the close thread decides (it may have handed the app back already)
+            crate::menus::Step::Pause if crate::close::closing() => {}
+            crate::menus::Step::Pause => {
+                let app = crate::player::name();
+                if s.TryPauseAsync()?.join()? {
+                    self.set_menu_paused(true);
+                    playing = false;
+                    log(&format!("link: the game is paused (pause menu or map): {app} paused until it runs again"));
+                    // a close during that call may have found nothing to hand back (MENU_PAUSED was not set yet)
+                    if crate::close::closing() && hand_back_now && s.TryPlayAsync()?.join()? {
+                        self.set_menu_paused(false);
+                        playing = true;
+                        log(&format!("link: the game window is closing: {app} playing again, handed back"));
+                    }
+                } else if !self.menu_refused_told {
+                    self.menu_refused_told = true;
+                    log(&format!("link: the game is paused: {app} refused to pause"));
+                }
+            }
+            // not while another app plays and is heard (player = auto): resumed, this one would win the station back
+            crate::menus::Step::Resume if self.picker.other_live() => self.set_menu_paused(false),
+            // asked again at the next ticks while the station keeps it
+            crate::menus::Step::Resume if !control_ok() => self.no_control("play"),
+            crate::menus::Step::Resume => {
+                let app = crate::player::name();
+                if s.TryPlayAsync()?.join()? {
+                    self.set_menu_paused(false);
+                    playing = true;
+                    log(&format!("link: the game runs again: {app} resumed"));
+                    // a close during that call may have put the volume back with the app still paused: not handed back,
+                    // it would play on after the game
+                    if crate::close::closing() && !hand_back_now && s.TryPauseAsync()?.join()? {
+                        playing = false;
+                        log(&format!("link: the game window is closing: {app} paused again"));
+                    }
+                } else if !self.menu_refused_told {
+                    self.menu_refused_told = true;
+                    log(&format!("link: the game runs again: {app} refused to play; asked again while the station keeps it"));
+                }
+            }
+            crate::menus::Step::Forget => self.set_menu_paused(false),
+            crate::menus::Step::Nothing => {}
+        }
+        if playing != self.last_playing {
+            self.last_playing = playing;
+            crate::dance::MUSIC.store(playing, Ordering::Relaxed);
+        }
+        if held {
+            // the game is paused: no play, no hand back, nothing made not ours until it runs again
+        } else if want && !playing && !crate::close::closing() {
+            // closing() again: the media calls above can take a while, and a close meanwhile has put the volume back
             // not while another app plays and is heard (player = auto): resumed, this one would win the station back
             if self.picker.other_live() {
                 if !self.held_told {

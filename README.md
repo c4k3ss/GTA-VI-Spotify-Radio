@@ -133,6 +133,10 @@ station or out of the car, and coming back you hear whatever is playing now. Whe
 paused (unless it was already playing before the station took it and `pause_on_start = false`). While the game runs,
 Spotify then plays only through the station.
 
+**Pause in menus:** with `pause_in_menus = true` in `vi_radio.toml`, Spotify pauses while the game's pause menu or map
+is open, and plays on where it was when you're back in the game. The radio and weapon wheels and the phone don't pause
+it. Without it (the default), Spotify keeps playing unheard while the game is paused.
+
 **Album cover:** `album_art = true` in `vi_radio.toml` shows the cover of the song that's playing as the station's icon
 (the one Spotify gives Windows for its media controls, cropped square). A song without a cover shows the app's logo.
 
@@ -169,7 +173,7 @@ only), **Apple Music** (its Windows app from the Microsoft Store) and **YouTube 
 [Pear Desktop](https://github.com/pear-devs/pear-desktop) (an open-source desktop app for YouTube Music), with that
 app's name and logo on the wheel (YouTube Music's for Pear Desktop).
 Everything above works the same way for them unless it says Spotify only: the music through the game, the song and
-artist on the wheel, the album cover, skipping, following the radio, `continuous_playback`, `pause_on_start`,
+artist on the wheel, the album cover, skipping, following the radio, `continuous_playback`, `pause_in_menus`, `pause_on_start`,
 `volume_db`, the dancing, and the volume put back when you close the game.
 
 **Which app it plays:** by default (`player = auto`) the station follows the app you played last. Start a song in
