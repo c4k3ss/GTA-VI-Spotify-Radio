@@ -90,7 +90,8 @@ Settings go in a `vi_radio.toml` text file next to `vi_radio.asi`, one per line,
 optional; the ones below are explained where they matter. If there's no such file, the mod makes one at the first
 start that lists every setting with a `#` in front (a line starting with `#` does nothing): remove the `#` to use one.
 Edit it in Notepad, for example (UTF-8 and UTF-16 both work); if it can't be read, `vi_radio.log` says so, the defaults
-are used and nothing updates.
+are used and nothing updates. VISE can move `vi_radio.asi` from `mods` to its
+`plugins` folder; move `vi_radio.toml` there with it.
 
 Keep Spotify's **Normalize volume** on (Settings > Playback, level *Normal*): songs then come out as loud as the
 game's. With normalization off everything plays louder.
@@ -234,8 +235,10 @@ Larp-More-Better, Tequila, VODKA, VODKA continued and YOTIKZ have been tried.
 | larp | 1.3.0 | v0.3.1 | Works; can crash the game after a long session (fixed in v0.3.2-rc.1) | c4k3ss (maintainer) |
 | Larp-More-Better | 0.8.1 | v0.3.3 | Works | [hoeangg](../../issues/41) |
 | Larp-More-Better | 0.6.2 | v0.3.3-rc.2 | Works; boomboxes and portable radios showed the wrong song name (should be fixed in v0.3.3-rc.3) | [A6uh](../../issues/26) |
+| Tequila | 1.0.0 | v0.4.0-rc.2 | Works (loaded by VISE, from its `plugins` folder) | [RBSyukri](../../issues/60) |
 | Tequila | 0.7.2 | v0.3.5 | Works (loaded by ViceASI, with BetterSettings) | [RBSyukri](../../issues/51) |
 | VODKA | 0.9.1 | v0.4.0-rc.1 | Works with Spotify, Deezer, Spotifast and Apple Music; switching between Spotify, Apple Music and Deezer | c4k3ss (maintainer) |
+| VODKA continued | 1.1.4 | v0.4.0-rc.3 | Works on the Native renderer (from the `mods` folder); before rc.3, covers past the 32nd in a session could show an older one first | c4k3ss (maintainer) |
 | VODKA continued | 1.1.3 | v0.4.0-rc.1 | Works with Spotify (loaded by VISE, and from the `mods` folder); Apple Music wasn't found where Windows lists it as AppleMusic.exe (to be fixed in rc.2) | [brandymarx21](../../issues/55) |
 | VODKA | 0.9.1 | v0.3.4-rc.2 | Works | c4k3ss (maintainer) |
 | VODKA | 0.9.0 | v0.3.4-rc.2 | Works | c4k3ss (maintainer) |
