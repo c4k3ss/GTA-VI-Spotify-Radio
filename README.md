@@ -108,6 +108,13 @@ go back, while the radio plays the Spotify station (**Circle** and **Square** on
 with your keyboard's media keys (Next / Previous Track). The wheel follows. `controller_skip = false` in
 `vi_radio.toml` turns the controller buttons off.
 
+**Volume from the controller:** with `controller_volume = hold` in `vi_radio.toml` (off by default), hold d-pad left
+(the radio wheel) and keep **B** pressed to make the Spotify station louder or **X** to make it quieter (**Circle** and
+**Square** on a DualSense or DualShock 4): 2 dB after 0.4 seconds, then 2 dB more every 0.3 seconds. A short press still
+skips, once you let go of the button (with `controller_skip = false` it does nothing). It starts from `volume_db`, stays
+between -20 and +10, works while the station plays and lasts until the game closes; `vi_radio.log` shows the value to put
+into `volume_db` to keep it.
+
 **Spotify already playing when the game starts:** it is paused once the game world has loaded, so your music only
 plays through the station. To keep it playing on your PC instead, put `pause_on_start = false` in `vi_radio.toml`;
 the station then takes it over while you listen and gives it back playing when you tune away.

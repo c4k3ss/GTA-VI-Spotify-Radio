@@ -87,6 +87,9 @@ static COMP: AtomicU32 = AtomicU32::new(0x3f80_0000);
 static HOLD_UNTIL: AtomicU64 = AtomicU64::new(0);
 /// Output gain (f32 bits), vi_inject_gain.
 static GAIN: AtomicU32 = AtomicU32::new(0x3f80_0000);
+/// GAIN at the end of the last block (f32 bits, NaN = none yet): a change while the station plays (controller_volume)
+/// is ramped over one block, or it would click.
+static GAIN_NOW: AtomicU32 = AtomicU32::new(0x7fc0_0000);
 /// A local file's loudness gain as applied now (dB, f32 bits), ramping to loud::target_db().
 static NORM_DB: AtomicU32 = AtomicU32::new(0);
 /// Headroom of the carrier song last written over (f32 bits, NaN = none yet), for the log.
@@ -314,6 +317,13 @@ pub fn push(data: Option<&[f32]>, frames: usize, now: f64) {
 /// A captured packet that, given `comp`, would be far too loud to be a song (PEAK_MAX).
 fn too_loud(d: &[f32], comp: f32) -> bool { d.iter().fold(0f32, |m, x| m.max(x.abs())) * comp > PEAK_MAX }
 
+/// A block's gain, as its first sample's and the step from sample to sample: from the volume the last block ended at
+/// (`was`, NaN = there was none) to `g`, with the local-file gain (dB) going from `cur` to `next`.
+fn ramp(was: f32, g: f32, cur: f32, next: f32) -> (f32, f32) {
+    let g0 = if was.is_nan() { g } else { was } * 10f32.powf(cur / 20.0);
+    (g0, (g * 10f32.powf(next / 20.0) - g0) / FRAMES as f32)
+}
+
 /// Build the 256-frame block for one tick from the ring (or silence).
 unsafe fn build(blk: &mut [f32; FRAMES * 3]) {
     let w = W.load(Ordering::Acquire);
@@ -337,8 +347,7 @@ unsafe fn build(blk: &mut [f32; FRAMES * 3]) {
         let next = if want > cur { (cur + step).min(want) } else { (cur - step).max(want) };
         NORM_DB.store(next.to_bits(), Ordering::Relaxed);
         let g = f(&GAIN);
-        let g0 = g * 10f32.powf(cur / 20.0);
-        let dg = (g * 10f32.powf(next / 20.0) - g0) / FRAMES as f32;
+        let (g0, dg) = ramp(f32::from_bits(GAIN_NOW.swap(g.to_bits(), Ordering::Relaxed)), g, cur, next);
         for k in 0..FRAMES {
             let gk = g0 + dg * k as f32;
             let at = ((r as usize + k) & (NFR - 1)) * 2;
@@ -350,6 +359,7 @@ unsafe fn build(blk: &mut [f32; FRAMES * 3]) {
     } else {
         blk.fill(0.0);
         NORM_DB.store(want.to_bits(), Ordering::Relaxed); // nothing playing: no ramp to hear
+        GAIN_NOW.store(GAIN.load(Ordering::Relaxed), Ordering::Relaxed);
     }
     R.store(r, Ordering::Relaxed);
     let q = w.wrapping_sub(r).min(NFR as u32);
@@ -865,6 +875,22 @@ mod tests {
     use super::{parse_saved, saved_hand_back, saved_owner};
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use windows::Win32::Media::Audio::{ISimpleAudioVolume, ISimpleAudioVolume_Impl};
+
+    #[test]
+    fn a_volume_change_is_ramped_over_one_block() {
+        use super::{ramp, FRAMES};
+        let end = |(from, step): (f32, f32)| from + step * FRAMES as f32;
+        // the volume as it was, and the first block: the local-file gain's ramp alone
+        let (g, cur, next) = (0.7f32, -3.0f32, -2.9f32);
+        let g0 = g * 10f32.powf(cur / 20.0);
+        let alone = (g0, (g * 10f32.powf(next / 20.0) - g0) / FRAMES as f32);
+        assert_eq!(ramp(g, g, cur, next), alone);
+        assert_eq!(ramp(f32::NAN, g, cur, next), alone);
+        // changed: from where the last block ended to the new volume, with no jump (a click) between two samples
+        let r = ramp(1.0, 2.0, -4.0, -4.0);
+        assert_eq!(r.0, end(ramp(1.0, 1.0, -4.0, -4.0)));
+        assert!((end(r) - 2.0 * 10f32.powf(-4.0 / 20.0)).abs() < 1e-5, "{r:?}");
+    }
 
     #[test]
     fn overlap_episodes_are_logged() {

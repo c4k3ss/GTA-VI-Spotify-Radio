@@ -180,7 +180,10 @@ fn run() {
     if l.pause_on_start { l.start_check = Some(Instant::now() + START_CHECK); } else { log("link: pause_on_start = false: Spotify playing outside the game is left alone"); }
     l.continuous = toml_bool(&toml, "continuous_playback").unwrap_or(false);
     if l.continuous { log("link: continuous_playback = true: once the station has played, Spotify plays on (unheard) while you are away from it"); }
-    if toml_bool(&toml, "controller_skip").unwrap_or(true) { crate::pad::start(); } else { log("link: controller_skip = false: no skipping from the controller"); }
+    let skip = toml_bool(&toml, "controller_skip").unwrap_or(true);
+    if !skip { log("link: controller_skip = false: no skipping from the controller"); }
+    crate::pad::start(skip, crate::pad::volume_on(toml_value(&toml, "controller_volume").as_deref()));
+    let mut volume = volume_db(&toml).unwrap_or(0.0); // the station's now (controller_volume changes it below)
     let world = toml_bool(&toml, "world_radios").unwrap_or(false);
     WORLD_RADIOS.store(world, Ordering::Relaxed);
     log(if world { "link: world_radios = true: radios in the world tuned to the station play Spotify too" }
@@ -200,6 +203,12 @@ fn run() {
             std::thread::sleep(Duration::from_millis(50));
             #[cfg(feature = "dev")] crate::rec::drain();
             crate::songs::report();
+            // controller_volume (pad.rs): only while our station plays, else dropped; here, not in tick(), to be heard at once
+            if let Some(db) = crate::pad::take_volume(volume, VOLUME_DB).filter(|_| want_now()) {
+                volume = db;
+                crate::inject::set_volume_db(db);
+                log(&format!("pad: the station's volume is now {db:+.1} dB (volume_db = {db:.1} in vi_radio.toml keeps it)"));
+            }
             if want_now() != l.last_want || l.read_due() || l.art.due() || crate::pad::pending() { break; }
         }
     }
