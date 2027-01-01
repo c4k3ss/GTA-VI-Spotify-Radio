@@ -35,7 +35,7 @@
   file is measured beforehand and turned down to the same level
 * **Follows the radio** - tune to it (in a car, on headphones, or on a radio like the one in your apartment) and
   Spotify plays, tune away or switch the radio off and it pauses (or, with `continuous_playback = true`, plays on unheard, like a live station)
-* **Song and artists on the wheel** - the title and every artist of what's playing, live
+* **Song and artists on the wheel** - the title and artists of what's playing, live (every artist on Spotify)
 * **Album cover (optional)** - the station's icon on the wheel can show the cover of the song that's playing
 * **Dances to the beat** - your character's in-car dance follows the real tempo of the song
 * **One file** - `vi_radio.asi`, loaded from your runtime's `mods` folder or through an .asi loader
@@ -185,10 +185,10 @@ playing, or else to the first one open (Spotify, Spotifast, Apple Music, Pear De
 only once it plays music), and starts it when you tune in. To keep the station on one app whatever else plays, put
 `player = spotify`, `deezer`, `spotifast`, `applemusic`, `pear`, `chrome`, `edge` or `firefox` in `vi_radio.toml`.
 
-**Spotify only:** every artist of a song (the other apps show the artist they give Windows' media controls) and the
-loudness matching of local files. For now the other apps play songs as they send them; in our tests they came out
-within about 2 dB of the game's own stations (Apple Music a little quieter). If one has a setting that evens out song
-loudness, turn it on.
+**Spotify only:** every artist of a song, in the Spotify app and in Spotify's web player (the other apps show the
+artist they give Windows' media controls), and the loudness matching of local files, in the Spotify app. For now the
+other apps play songs as they send them; in our tests they came out within about 2 dB of the game's own stations
+(Apple Music a little quieter). If one has a setting that evens out song loudness, turn it on.
 
 **In a browser:** Spotify's web player (open.spotify.com) and YouTube Music (music.youtube.com) in **Chrome**, **Edge**
 or **Firefox** play on the station too, with Spotify's or YouTube Music's name and logo on the wheel. Only those two
